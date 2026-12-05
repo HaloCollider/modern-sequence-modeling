@@ -1,0 +1,189 @@
+% Shared TikZ / PGFPlots style library for
+% "Modern Sequence Modeling: From State Dynamics to Continuous Foundation Models"
+\usepackage{amsmath,amssymb,amsfonts,bm}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{
+  arrows.meta,
+  positioning,
+  calc,
+  fit,
+  shapes.geometric,
+  shapes.multipart,
+  backgrounds,
+  decorations.pathreplacing,
+  decorations.markings,
+  matrix,
+  patterns
+}
+
+% --- Muted Academic Color Palette (Colorblind-conscious, Print-friendly) ---
+\definecolor{dlBlue}{HTML}{1F4E79}
+\definecolor{dlBlueFill}{HTML}{EBF3FA}
+\definecolor{dlTeal}{HTML}{1B6B63}
+\definecolor{dlTealFill}{HTML}{E6F4F2}
+\definecolor{dlAmber}{HTML}{B26A00}
+\definecolor{dlAmberFill}{HTML}{FDF4E3}
+\definecolor{dlCoral}{HTML}{A63A3A}
+\definecolor{dlCoralFill}{HTML}{FAEBEB}
+\definecolor{dlPurple}{HTML}{5B3E8C}
+\definecolor{dlPurpleFill}{HTML}{F2EEF9}
+\definecolor{dlSlate}{HTML}{334155}
+\definecolor{dlSlateFill}{HTML}{F1F5F9}
+\definecolor{dlGray}{HTML}{64748B}
+\definecolor{dlLightGray}{HTML}{CBD5E1}
+
+% --- Standard Architecture & Diagram TikZ Styles ---
+\tikzset{
+  font=\sffamily\small,
+  >=Stealth,
+  % Main neural module blocks
+  dlblock/.style={
+    rectangle,
+    rounded corners=3pt,
+    draw=dlBlue,
+    fill=dlBlueFill,
+    line width=0.85pt,
+    minimum width=2.4cm,
+    minimum height=0.85cm,
+    align=center,
+    inner sep=5pt,
+    text=dlSlate
+  },
+  dlblockTeal/.style={
+    dlblock,
+    draw=dlTeal,
+    fill=dlTealFill
+  },
+  dlblockAmber/.style={
+    dlblock,
+    draw=dlAmber,
+    fill=dlAmberFill
+  },
+  dlblockCoral/.style={
+    dlblock,
+    draw=dlCoral,
+    fill=dlCoralFill
+  },
+  dlblockPurple/.style={
+    dlblock,
+    draw=dlPurple,
+    fill=dlPurpleFill
+  },
+  dlblockNeutral/.style={
+    dlblock,
+    draw=dlSlate,
+    fill=dlSlateFill
+  },
+  % Operator circles (+, x, softmax, concat)
+  dlop/.style={
+    circle,
+    draw=dlSlate,
+    fill=white,
+    line width=0.85pt,
+    minimum size=0.62cm,
+    inner sep=1pt,
+    font=\small\bfseries,
+    text=dlSlate
+  },
+  % Container / grouping box
+  dlgroup/.style={
+    rectangle,
+    rounded corners=5pt,
+    draw=dlGray,
+    dashed,
+    line width=0.75pt,
+    fill=dlSlateFill,
+    fill opacity=0.35,
+    text opacity=1,
+    inner sep=10pt
+  },
+  % Solid container
+  dlframe/.style={
+    rectangle,
+    rounded corners=4pt,
+    draw=dlLightGray,
+    line width=0.9pt,
+    fill=white,
+    inner sep=10pt
+  },
+  % Arrows & tensor annotations
+  dlarrow/.style={
+    ->,
+    draw=dlSlate,
+    line width=0.9pt,
+    rounded corners=3pt
+  },
+  dlresarrow/.style={
+    ->,
+    draw=dlBlue,
+    line width=1.15pt,
+    rounded corners=4pt
+  },
+  dlbackarrow/.style={
+    ->,
+    draw=dlCoral,
+    dashed,
+    line width=0.9pt,
+    rounded corners=3pt
+  },
+  tensoredge/.style={
+    font=\footnotesize\ttfamily,
+    text=dlGray,
+    fill=white,
+    inner sep=1.5pt
+  },
+  dlcaption/.style={
+    font=\footnotesize\sffamily\bfseries,
+    text=dlSlate
+  },
+  % Graphical model nodes
+  gmobs/.style={
+    circle,
+    draw=dlSlate,
+    fill=dlLightGray!70,
+    line width=0.85pt,
+    minimum size=0.9cm,
+    font=\small
+  },
+  gmlatent/.style={
+    circle,
+    draw=dlSlate,
+    fill=white,
+    line width=0.85pt,
+    minimum size=0.9cm,
+    font=\small
+  },
+  gmparam/.style={
+    circle,
+    fill=dlSlate,
+    minimum size=4pt,
+    inner sep=0pt
+  }
+}
+
+% --- PGFPlots Academic Styling ---
+\pgfplotsset{
+  dlplot/.style={
+    width=7.4cm,
+    height=5.2cm,
+    axis lines=left,
+    grid=major,
+    grid style={draw=dlLightGray!60, line width=0.4pt},
+    tick label style={font=\footnotesize\sffamily, text=dlSlate},
+    label style={font=\small\sffamily, text=dlSlate},
+    legend style={
+      font=\footnotesize\sffamily,
+      draw=dlLightGray,
+      fill=white,
+      fill opacity=0.92,
+      rounded corners=2pt,
+      inner sep=3pt
+    },
+    every axis plot/.append style={line width=1.35pt}
+  }
+}

@@ -1,0 +1,82 @@
+% Publication-grade LaTeX Book Preamble for Quarto PDF Output
+\usepackage{amsmath,amssymb,amsfonts,amsthm,mathtools}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{scrlayer-scrpage}
+
+% Place the full-bleed cover at the top of the title page without stretching it.
+\renewcommand{\maketitle}{%
+  \begin{titlepage}
+    \AddToHookNext{shipout/background}{%
+      \put(0,0){\raisebox{-\height}{\includegraphics[width=\paperwidth]{assets/cover.png}}}%
+    }%
+    \null
+  \end{titlepage}%
+}
+
+% Matching palette for links and accents
+\definecolor{dlBlue}{HTML}{1F4E79}
+\definecolor{dlSlate}{HTML}{334155}
+\definecolor{dlGray}{HTML}{64748B}
+
+\AtBeginDocument{%
+  \hypersetup{
+    colorlinks=true,
+    linkcolor=dlBlue,
+    citecolor=dlBlue,
+    urlcolor=dlBlue
+  }%
+}
+
+% Ensure unnumbered sections (e.g., Notes and Further Reading, Exercises, Laboratory)
+% create their own hyperref anchors so PDF TOC links land on the exact heading.
+\makeatletter
+\newcommand{\@starheadinganchor}[1]{%
+  \ifstr{#1}{chapter}{}{\ifdefined\phantomsection\phantomsection\fi}%
+}
+\AddtoDoHook{heading/branch/star}{\@starheadinganchor}
+\makeatother
+
+% Clean scholarly running headers (native KOMA-Script) with clickable links
+\clearpairofpagestyles
+\lehead{\small\itshape\color{dlGray}\headmark}
+\rohead{\small\itshape\color{dlGray}\headmark}
+\cfoot*{\small\pagemark}
+\KOMAoptions{headsepline=0.4pt}
+
+\DeclareRobustCommand{\hdrlink}[2]{%
+  \ifx\relax#1\relax #2\else\hyperlink{#1}{#2}\fi
+}
+\makeatletter
+\AtBeginDocument{%
+  \renewcommand*{\chaptermark}[1]{%
+    \protected@edef\@hdrdest{\@currentHref}%
+    \protected@edef\@hdrnum{\chaptermarkformat}%
+    \protected@edef\@hdrmark{\noexpand\hdrlink{\@hdrdest}{\@hdrnum\unexpanded{#1}}}%
+    \expandafter\markboth\expandafter{\@hdrmark}{}%
+  }%
+  \renewcommand*{\sectionmark}[1]{%
+    \protected@edef\@hdrdest{\@currentHref}%
+    \protected@edef\@hdrnum{\sectionmarkformat}%
+    \protected@edef\@hdrmark{\noexpand\hdrlink{\@hdrdest}{\@hdrnum\unexpanded{#1}}}%
+    \expandafter\markright\expandafter{\@hdrmark}%
+  }%
+}
+\makeatother
+
+% Consistent math operators
+\DeclareMathOperator*{\argmin}{arg\,min}
+\DeclareMathOperator*{\argmax}{arg\,max}
+\DeclareMathOperator{\softmax}{softmax}
+\DeclareMathOperator{\ReLU}{ReLU}
+\DeclareMathOperator{\GELU}{GELU}
+\DeclareMathOperator{\SiLU}{SiLU}
+\DeclareMathOperator{\tr}{tr}
+\DeclareMathOperator{\diag}{diag}
+\DeclareMathOperator{\Var}{Var}
+\DeclareMathOperator{\Cov}{Cov}
+\DeclareMathOperator{\KL}{D_{\mathrm{KL}}}
+\DeclareMathOperator{\LN}{LN}
+\DeclareMathOperator{\RMSNorm}{RMSNorm}

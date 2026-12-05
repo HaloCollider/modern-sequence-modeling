@@ -1,0 +1,74 @@
+project:
+  type: book
+  output-dir: _book
+
+book:
+  title: "Modern Sequence Modeling"
+  subtitle: "From State Dynamics to Continuous Foundation Models"
+  cover-image: assets/cover.png
+  cover-image-alt: "Modern Sequence Modeling: From State Dynamics to Continuous Foundation Models"
+  date: "2026"
+  repo-url: https://github.com/HaloCollider/modern-sequence-modeling
+  downloads: [pdf]
+  chapters:
+    - index.qmd
+    - part: "Continuous Streams"
+      chapters:
+        - chapters/ch01-causal-sequence-modeling.qmd
+        - chapters/ch02-input-representations.qmd
+    - part: "Temporal Operators"
+      chapters:
+        - chapters/ch03-causal-attention.qmd
+        - chapters/ch04-linear-recurrences.qmd
+        - chapters/ch05-state-space-models.qmd
+        - chapters/ch06-delta-rule.qmd
+        - chapters/ch07-online-memory.qmd
+        - chapters/ch08-hybrid-architectures.qmd
+        - chapters/ch09-chunkwise-parallelism.qmd
+    - part: "Foundation Models"
+      chapters:
+        - chapters/ch10-multivariate-panels.qmd
+        - chapters/ch11-pretraining-objectives.qmd
+        - chapters/ch12-scaling-continuous-models.qmd
+    - references.qmd
+
+bibliography: references.bib
+link-citations: true
+
+crossref:
+  chapters: true
+  eq-prefix: "Eq."
+  fig-prefix: "Figure"
+  sec-prefix: "Section"
+  thm-prefix: "Theorem"
+  def-prefix: "Definition"
+  prp-prefix: "Proposition"
+  lem-prefix: "Lemma"
+  cor-prefix: "Corollary"
+  exm-prefix: "Example"
+  tbl-prefix: "Table"
+
+format:
+  html:
+    theme:
+      - cosmo
+      - styles/book.scss
+    html-math-method: katex
+    default-image-extension: svg
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: false
+  pdf:
+    documentclass: scrbook
+    pdf-engine: pdflatex
+    default-image-extension: pdf
+    include-in-header: styles/preamble.tex
+    fontsize: 10.5pt
+    geometry:
+      - margin=1in
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    colorlinks: true
+    keep-tex: false

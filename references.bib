@@ -1,0 +1,665 @@
+% Comprehensive verified bibliography for
+% "Modern Sequence Modeling: From State Dynamics to Continuous Foundation Models"
+
+% --- Part I: Filtering, Stochastic Processes, Continuous Inputs, Scoring Rules ---
+
+@article{kalman1960new,
+  author  = {Kalman, Rudolph Emil},
+  title   = {A New Approach to Linear Filtering and Prediction Problems},
+  journal = {Journal of Basic Engineering},
+  volume  = {82},
+  number  = {1},
+  pages   = {35--45},
+  year    = {1960}
+}
+
+@book{durbin2012time,
+  author    = {Durbin, James and Koopman, Siem Jan},
+  title     = {Time Series Analysis by State Space Methods},
+  edition   = {2nd},
+  publisher = {Oxford University Press},
+  year      = {2012}
+}
+
+@book{hamilton1994time,
+  author    = {Hamilton, James D.},
+  title     = {Time Series Analysis},
+  publisher = {Princeton University Press},
+  year      = {1994}
+}
+
+@book{haykin2002adaptive,
+  author    = {Haykin, Simon},
+  title     = {Adaptive Filter Theory},
+  edition   = {4th},
+  publisher = {Prentice Hall},
+  year      = {2002}
+}
+
+@article{gneiting2007strictly,
+  author  = {Gneiting, Tilmann and Raftery, Adrian E.},
+  title   = {Strictly Proper Scoring Rules, Prediction, and Estimation},
+  journal = {Journal of the American Statistical Association},
+  volume  = {102},
+  number  = {477},
+  pages   = {359--378},
+  year    = {2007}
+}
+
+@article{koenker1978regression,
+  author  = {Koenker, Roger and Bassett, Gilbert},
+  title   = {Regression Quantiles},
+  journal = {Econometrica},
+  volume  = {46},
+  number  = {1},
+  pages   = {33--50},
+  year    = {1978}
+}
+
+@inproceedings{kim2022revin,
+  author    = {Kim, Taesung and Kim, Jinhee and Tae, Yunwon and Park, Cheonbok and Choi, Jang-Ho and Choo, Jaegul},
+  title     = {Reversible Instance Normalization for Accurate Time-Series Forecasting against Distribution Shift},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2022}
+}
+
+@inproceedings{nie2023patchtst,
+  author    = {Nie, Yuqi and Nguyen, Nam H. and Sinthong, Phanwadee and Kalagnanam, Jayant},
+  title     = {A Time Series is Worth 64 Words: Long-term Forecasting with Transformers},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2023}
+}
+
+@inproceedings{liu2024itransformer,
+  author    = {Liu, Yong and Hu, Tengge and Zhang, Haoran and Wu, Haixu and Wang, Shiyu and Ma, Lintao and Long, Mingsheng},
+  title     = {{iTransformer}: Inverted Transformers Are Effective for Time Series Forecasting},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2024}
+}
+
+@inproceedings{das2024timesfm,
+  author    = {Das, Abhimanyu and Kong, Weihao and Sen, Rajat and Zhou, Yichen},
+  title     = {A Decoder-Only Foundation Model for Time-Series Forecasting},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2024}
+}
+
+@article{ansari2024chronos,
+  author  = {Ansari, Abdul Fatir and Stella, Lorenzo and Turkmen, Caner and Zhang, Xiyuan and Mercado, Pedro and Shen, Huibin and Shchur, Oleksandr and Rangapuram, Syama Sundar and Arango, Sebastian Pineda and Kapoor, Shubham and Zschiegner, Jasper and Maddix, Danielle C. and Wang, Hao and Mahoney, Michael W. and Torkkola, Kari and Wilson, Andrew Gordon and Bohlke-Schneider, Michael and Wang, Yuyang},
+  title   = {Chronos: Learning the Language of Time Series},
+  journal = {Transactions on Machine Learning Research},
+  year    = {2024}
+}
+
+@inproceedings{woo2024moirai,
+  author    = {Woo, Gerald and Liu, Chenghao and Kumar, Akshat and Xiong, Caiming and Savarese, Silvio and Sahoo, Doyen},
+  title     = {Unified Training of Universal Time Series Forecasting Transformers},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2024}
+}
+
+@inproceedings{zeng2023dlinear,
+  author    = {Zeng, Ailing and Chen, Muxi and Zhang, Lei and Xu, Qiang},
+  title     = {Are Transformers Effective for Time Series Forecasting?},
+  booktitle = {AAAI Conference on Artificial Intelligence},
+  year      = {2023}
+}
+
+@article{salinas2020deepar,
+  author  = {Salinas, David and Flunkert, Valentin and Gasthaus, Jan and Januschowski, Tim},
+  title   = {{DeepAR}: Probabilistic Forecasting with Autoregressive Recurrent Networks},
+  journal = {International Journal of Forecasting},
+  volume  = {36},
+  number  = {3},
+  pages   = {1181--1191},
+  year    = {2020}
+}
+
+@inproceedings{rasul2021autoregressive,
+  author    = {Rasul, Kashif and Seward, Calvin and Schuster, Ingmar and Vollgraf, Roland},
+  title     = {Autoregressive Denoising Diffusion Models for Multivariate Probabilistic Time Series Forecasting},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2021}
+}
+
+@inproceedings{van2017vqvae,
+  author    = {van den Oord, Aaron and Vinyals, Oriol and Kavukcuoglu, Koray},
+  title     = {Neural Discrete Representation Learning},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year      = {2017}
+}
+
+@inproceedings{tancik2020fourier,
+  author    = {Tancik, Matthew and Srinivasan, Pratul and Mildenhall, Ben and Fridovich-Keil, Sara and Raghavan, Nithin and Singhal, Utkarsh and Ramamoorthi, Ravi and Barron, Jonathan and Ng, Ren},
+  title     = {Fourier Features Let Networks Learn High Frequency Functions in Low Dimensional Domains},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year      = {2020}
+}
+
+@inproceedings{shukla2021mtan,
+  author    = {Shukla, Satya Narayan and Marlin, Benjamin M.},
+  title     = {Multi-Time Attention Networks for Irregularly Sampled Time Series},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2021}
+}
+
+@inproceedings{rubanova2019latent,
+  author    = {Rubanova, Yulia and Chen, Ricky T. Q. and Duvenaud, David K.},
+  title     = {Latent Ordinary Differential Equations for Irregularly-Sampled Time Series},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year      = {2019}
+}
+
+% --- Part II: Causal Attention, Position, Sinks, MLA, Sparse Attention ---
+
+@inproceedings{vaswani2017attention,
+  author    = {Vaswani, Ashish and Shazeer, Noam and Parmar, Niki and Uszkoreit, Jakob and Jones, Llion and Gomez, Aidan N. and Kaiser, {\L}ukasz and Polosukhin, Illia},
+  title     = {Attention Is All You Need},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year      = {2017}
+}
+
+@article{su2024roformer,
+  author  = {Su, Jianlin and Ahmed, Murtadha and Lu, Yu and Pan, Shengfeng and Bo, Wen and Liu, Yunfeng},
+  title   = {{RoFormer}: Enhanced Transformer with Rotary Position Embedding},
+  journal = {Neurocomputing},
+  volume  = {568},
+  pages   = {127063},
+  year    = {2024}
+}
+
+@inproceedings{press2022alibi,
+  author    = {Press, Ofir and Smith, Noah A. and Lewis, Mike},
+  title     = {Train Short, Test Long: Attention with Linear Biases Enables Input Length Extrapolation},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2022}
+}
+
+@inproceedings{kazemnejad2023nope,
+  author    = {Kazemnejad, Amirhossein and Padhi, Inkit and Natesan Ramamurthy, Karthikeyan and Das, Payel and Reddy, Siva},
+  title     = {The Impact of Positional Encoding on Length Generalization in Transformers},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year      = {2023}
+}
+
+@inproceedings{peng2024yarn,
+  author    = {Peng, Bowen and Quesnelle, Jeffrey and Fan, Honglu and Shippole, Enrico},
+  title     = {{YaRN}: Efficient Context Window Extension of Large Language Models},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2024}
+}
+
+@inproceedings{xiao2024streamingllm,
+  author    = {Xiao, Guangxuan and Tian, Yuandong and Chen, Beidi and Han, Song and Lewis, Mike},
+  title     = {Efficient Streaming Language Models with Attention Sinks},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2024}
+}
+
+@inproceedings{ainslie2023gqa,
+  author    = {Ainslie, Joshua and Lee-Thorp, James and de Jong, Michiel and Zemlyanskiy, Yury and Lebr{\'o}n, Federico and Sanghai, Sumit},
+  title     = {{GQA}: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints},
+  booktitle = {Conference on Empirical Methods in Natural Language Processing (EMNLP)},
+  year      = {2023}
+}
+
+@article{deepseek2024v2,
+  author  = {{DeepSeek-AI}},
+  title   = {{DeepSeek-V2}: A Strong, Economical, and Efficient Mixture-of-Experts Language Model},
+  journal = {arXiv preprint arXiv:2405.04434},
+  year    = {2024}
+}
+
+@article{deepseek2024v3,
+  author  = {{DeepSeek-AI}},
+  title   = {{DeepSeek-V3} Technical Report},
+  journal = {arXiv preprint arXiv:2412.19437},
+  year    = {2024}
+}
+
+@inproceedings{yuan2025nsa,
+  author    = {Yuan, Jingyang and Gao, Huazuo and Dai, Damai and Luo, Junyu and Zhao, Liang and Zhang, Zhengyan and Xie, Zhenda and Wei, Y. X. and Wang, Lean and Xiao, Zhiping and Wang, Yuqing and Ruan, Chong and Zhang, Ming and Liang, Wenfeng and Zeng, Wangding},
+  title     = {Native Sparse Attention: Hardware-Aligned and Natively Trainable Sparse Attention},
+  booktitle = {Annual Meeting of the Association for Computational Linguistics (ACL)},
+  year      = {2025}
+}
+
+@article{beltagy2020longformer,
+  author    = {Beltagy, Iz and Peters, Matthew E. and Cohan, Arman},
+  title     = {Longformer: The Long-Document Transformer},
+  journal   = {arXiv preprint arXiv:2004.05150},
+  year      = {2020}
+}
+
+@inproceedings{sun2024yoco,
+  author    = {Sun, Yutao and Dong, Li and Zhu, Yi and Huang, Shaohan and Wang, Wenhui and Ma, Shuming and Zhang, Quanlu and Wang, Jianyong and Wei, Furu},
+  title     = {You Only Cache Once: Decoder-Decoder Architectures for Language Models},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year      = {2024}
+}
+
+@inproceedings{brandon2024cla,
+  author    = {Brandon, William and Mishra, Mayank and Nrusimha, Aniruddha and Panda, Rameswar and Ragan-Kelley, Jonathan},
+  title     = {Reducing Transformer Key-Value Cache Size with Cross-Layer Attention},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year      = {2024}
+}
+
+@inproceedings{dao2022flashattention,
+  author    = {Dao, Tri and Fu, Daniel Y. and Ermon, Stefano and Rudra, Atri and R{\'e}, Christopher},
+  title     = {{FlashAttention}: Fast and Memory-Efficient Exact Attention with {IO}-Awareness},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year      = {2022}
+}
+
+@inproceedings{dao2024flashattention2,
+  author    = {Dao, Tri},
+  title     = {{FlashAttention-2}: Faster Attention with Better Parallelism and Work Partitioning},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2024}
+}
+
+% --- Part II: Linear Attention, Fast Weights, RetNet, RFA, ABC, GLA, RWKV ---
+
+@article{schmidhuber1992learning,
+  author  = {Schmidhuber, J{\"u}rgen},
+  title   = {Learning to Control Fast-Weight Memories: An Alternative to Dynamic Recurrent Networks},
+  journal = {Neural Computation},
+  volume  = {4},
+  number  = {1},
+  pages   = {131--139},
+  year    = {1992}
+}
+
+@inproceedings{katharopoulos2020transformers,
+  author    = {Katharopoulos, Angelos and Vyas, Apoorv and Pappas, Nikolaos and Fleuret, Fran{\c{c}}ois},
+  title     = {Transformers are {RNNs}: Fast Autoregressive Transformers with Linear Attention},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2020}
+}
+
+@inproceedings{choromanski2021performer,
+  author    = {Choromanski, Krzysztof and Likhosherstov, Valerii and Dohan, David and Song, Xingyou and Gane, Andreea and Sarlos, Tamas and Hawkins, Peter and Davis, Jared and Mohiuddin, Afroz and Kaiser, {\L}ukasz and Belanger, David and Colwell, Lucy and Weller, Adrian},
+  title     = {Rethinking Attention with Performers},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2021}
+}
+
+@inproceedings{peng2021rfa,
+  author    = {Peng, Hao and Pappas, Nikolaos and Yogatama, Dani and Schwartz, Roy and Smith, Noah A. and Kong, Lingpeng},
+  title     = {Random Feature Attention},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2021}
+}
+
+@inproceedings{peng2022abc,
+  author    = {Peng, Hao and Kasai, Jungo and Pappas, Nikolaos and Yogatama, Dani and Wu, Zhaofeng and Kong, Lingpeng and Schwartz, Roy and Smith, Noah A.},
+  title     = {{ABC}: Attention with Bounded-Memory Control},
+  booktitle = {Annual Meeting of the Association for Computational Linguistics (ACL)},
+  year      = {2022}
+}
+
+@article{sun2023retnet,
+  author  = {Sun, Yutao and Dong, Li and Huang, Shaohan and Ma, Shuming and Xia, Yuqing and Xue, Jilong and Wang, Jianyong and Wei, Furu},
+  title   = {Retentive Network: A Successor to Transformer for Large Language Models},
+  journal = {arXiv preprint arXiv:2307.08621},
+  year    = {2023}
+}
+
+@inproceedings{yang2024gla,
+  author    = {Yang, Songlin and Wang, Bailin and Shen, Yikang and Panda, Rameswar and Kim, Yoon},
+  title     = {Gated Linear Attention Transformers with Hardware-Efficient Training},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2024}
+}
+
+@inproceedings{peng2023rwkv,
+  author    = {Peng, Bo and Alcaide, Eric and Anthony, Quentin and Albalak, Alon and Arcadinho, Samuel and Biderman, Stella and Cao, Huanqi and Cheng, Xin and Chung, Michael and Grella, Matteo and Kranth, Kranthi Kiran GV and He, Xuzheng and Hou, Haowen and Lin, Jiaju and Kazienko, Przemyslaw and Kocon, Jan and Kong, Jiaming and Koptyra, Bartlomiej and Lau, Hayden and Mantri, Krishna Sri Ipsit and Mom, Ferdinand and Saito, Atsushi and Song, Guangyu and Tang, Xiangru and Wang, Bolun and Wind, Johan S. and Wo{\'z}niak, Stanis{\l}aw and Zhang, Ruichong and Zhang, Zhenyuan and Zhao, Qihang and Zhou, Peng and Zhou, Qing and Zhu, Jian and Zhu, Rui-Jie},
+  title     = {{RWKV}: Reinventing {RNNs} for the Transformer Era},
+  booktitle = {Findings of the Association for Computational Linguistics (EMNLP)},
+  year      = {2023}
+}
+
+@inproceedings{peng2024eagle,
+  author    = {Peng, Bo and Goldstein, Daniel and Anthony, Quentin and Albalak, Alon and Alcaide, Eric and Biderman, Stella and Cheah, Eugene and Du, Xingjian and Ferdinan, Teddy and Hou, Haowen and Kazienko, Przemyslaw and Kranth, Kranthi Kiran GV and Koco{\'n}, Jan and Koptyra, Bartlomiej and Krishna, Satyapriya and McClelland Jr., Ronald and Muennighoff, Niklas and Obeid, Fares and Saito, Atsushi and Song, Guangyu and Tu, Haoqin and Wo{\'z}niak, Stanis{\l}aw and Zhang, Ruichong and Zhao, Bingchen and Zhao, Qihang and Zhou, Peng and Zhu, Jian and Zhu, Rui-Jie},
+  title     = {Eagle and Finch: {RWKV} with Matrix-Valued States and Dynamic Recurrence},
+  booktitle = {Conference on Language Modeling (COLM)},
+  year      = {2024}
+}
+
+@article{peng2025rwkv7,
+  author  = {Peng, Bo and Zhang, Ruichong and Goldstein, Daniel and Alcaide, Eric and Du, Xingjian and Hou, Haowen and Lin, Jiaju and Liu, Jiaxing and Lu, Janna and Merrill, William and Song, Guangyu and Tan, Kaifeng and Utpala, Saiteja and Wilce, Nathan and Wind, Johan S. and Wu, Tianyi and Wuttke, Daniel and Zhou-Zheng, Christian},
+  title   = {{RWKV-7} ``Goose'' with Expressive Dynamic State Evolution},
+  journal = {arXiv preprint arXiv:2503.14456},
+  year    = {2025}
+}
+
+@inproceedings{qin2024hgrn2,
+  author    = {Qin, Zhen and Yang, Songlin and Sun, Weixuan and Shen, Xuyang and Li, Dong and Sun, Weigao and Zhong, Yiran},
+  title     = {{HGRN2}: Gated Linear {RNNs} with State Expansion},
+  booktitle = {Conference on Language Modeling (COLM)},
+  year      = {2024}
+}
+
+@article{welch1974lower,
+  author  = {Welch, Lloyd R.},
+  title   = {Lower Bounds on the Maximum Cross Correlation of Signals},
+  journal = {IEEE Transactions on Information Theory},
+  volume  = {20},
+  number  = {3},
+  pages   = {397--399},
+  year    = {1974}
+}
+
+% --- Part II: SSMs, Mamba, SSD ---
+
+@inproceedings{gu2020hippo,
+  author    = {Gu, Albert and Dao, Tri and Ermon, Stefano and Rudra, Atri and R{\'e}, Christopher},
+  title     = {{HiPPO}: Recurrent Memory with Optimal Polynomial Projections},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year      = {2020}
+}
+
+@inproceedings{gu2022s4,
+  author    = {Gu, Albert and Goel, Karan and R{\'e}, Christopher},
+  title     = {Efficiently Modeling Long Sequences with Structured State Spaces},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2022}
+}
+
+@inproceedings{gu2024mamba,
+  author    = {Gu, Albert and Dao, Tri},
+  title     = {Mamba: Linear-Time Sequence Modeling with Selective State Spaces},
+  booktitle = {Conference on Language Modeling (COLM)},
+  year      = {2024}
+}
+
+@inproceedings{dao2024mamba2,
+  author    = {Dao, Tri and Gu, Albert},
+  title     = {Transformers are {SSMs}: Generalized Models and Efficient Algorithms Through Structured State Space Duality},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2024}
+}
+
+@article{blelloch1990prefix,
+  author  = {Blelloch, Guy E.},
+  title   = {Prefix Sums and Their Applications},
+  journal = {Technical Report CMU-CS-90-190, Carnegie Mellon University},
+  year    = {1990}
+}
+
+% --- Part II: Delta Rule, Householder, WY Transform, State Tracking, Recall ---
+
+@inproceedings{schlag2021linear,
+  author    = {Schlag, Imanol and Irie, Kazuki and Schmidhuber, J{\"u}rgen},
+  title     = {Linear Transformers Are Secretly Fast Weight Programmers},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2021}
+}
+
+@inproceedings{yang2024deltanet,
+  author    = {Yang, Songlin and Wang, Bailin and Zhang, Yu and Shen, Yikang and Kim, Yoon},
+  title     = {Parallelizing Linear Transformers with the Delta Rule over Sequence Length},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year      = {2024}
+}
+
+@inproceedings{yang2025gateddeltanet,
+  author    = {Yang, Songlin and Kautz, Jan and Hatamizadeh, Ali},
+  title     = {Gated Delta Networks: Improving {Mamba2} with Delta Rule},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2025}
+}
+
+@article{bischof1987wy,
+  author  = {Bischof, Christian and Van Loan, Charles},
+  title   = {The {WY} Representation for Products of Householder Matrices},
+  journal = {SIAM Journal on Scientific and Statistical Computing},
+  volume  = {8},
+  number  = {1},
+  pages   = {s2--s13},
+  year    = {1987}
+}
+
+@article{joffrain2006accumulating,
+  author  = {Joffrain, Thierry and Low, Tze Meng and Quintana-Ort{\'i}, Enrique S. and van de Geijn, Robert and Van Zee, Field G.},
+  title   = {Accumulating Householder Transformations, Revisited},
+  journal = {ACM Transactions on Mathematical Software},
+  volume  = {32},
+  number  = {2},
+  pages   = {169--179},
+  year    = {2006}
+}
+
+@inproceedings{merrill2024illusion,
+  author    = {Merrill, William and Petty, Jackson and Sabharwal, Ashish},
+  title     = {The Illusion of State in State-Space Models},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2024}
+}
+
+@inproceedings{grazzi2025negative,
+  author    = {Grazzi, Riccardo and Siems, Julien and Zela, Arber and Franke, J{\"o}rg K. H. and Hutter, Frank and Pontil, Massimiliano},
+  title     = {Unlocking State-Tracking in Linear {RNNs} Through Negative Eigenvalues},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2025}
+}
+
+@inproceedings{arora2024zoology,
+  author    = {Arora, Simran and Eyuboglu, Sabri and Timalsina, Aman and Johnson, Isys and Poli, Michael and Zou, James and Rudra, Atri and R{\'e}, Christopher},
+  title     = {Zoology: Measuring and Improving Recall in Efficient Language Models},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2024}
+}
+
+@inproceedings{jelassi2024repeat,
+  author    = {Jelassi, Samy and Brandfonbrener, David and Kakade, Sham M. and Malach, Eran},
+  title     = {Repeat After Me: Transformers are Better than State Space Models at Copying},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2024}
+}
+
+@inproceedings{poli2024mad,
+  author    = {Poli, Michael and Thomas, Armin W. and Nguyen, Eric and Ponnusamy, Pragaash and Deiseroth, Bj{\"o}rn and Kersting, Kristian and Suzuki, Taiji and Hie, Brian and Ermon, Stefano and R{\'e}, Christopher and Zhang, Ce and Massaroli, Stefano},
+  title     = {Mechanistic Design and Scaling of Hybrid Architectures},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2024}
+}
+
+% --- Part II: Test-Time Training, Titans, Online RLS / MesaNet ---
+
+@article{sun2024ttt,
+  author  = {Sun, Yu and Li, Xinhao and Dalal, Karan and Xu, Jiarui and Vikram, Arjun and Zhang, Genzhi and Dubois, Yann and Chen, Xinlei and Wang, Xiaolong and Koyejo, Sanmi and Hashimoto, Tatsunori and Guestrin, Carlos},
+  title   = {Learning to (Learn at Test Time): {RNNs} with Expressive Hidden States},
+  journal = {arXiv preprint arXiv:2407.04620},
+  year    = {2024}
+}
+
+@inproceedings{behrouz2025titans,
+  author    = {Behrouz, Ali and Zhong, Peilin and Mirrokni, Vahab},
+  title     = {Titans: Learning to Memorize at Test Time},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year      = {2025}
+}
+
+@article{wang2025testtimeregression,
+  author  = {Wang, Ke Alexander and Shi, Jiaxin and Fox, Emily B.},
+  title   = {Test-Time Regression: A Unifying Framework for Designing Sequence Models with Associative Memory},
+  journal = {arXiv preprint arXiv:2501.12352},
+  year    = {2025}
+}
+
+@inproceedings{vonoswald2026mesanet,
+  author    = {von Oswald, Johannes and Schlegel, Nino and Meulemans, Alexander and Kobayashi, Seijin and Zucchet, Nicolas and Schug, Simon and J{\"a}ger, Johannes and Sacramento, Jo{\~a}o and Grewe, Benjamin F.},
+  title     = {{MesaNet}: Sequence Modeling by Locally Optimal Test-Time Training},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2026}
+}
+
+@article{widrow1960adaptive,
+  author  = {Widrow, Bernard and Hoff, Marcian E.},
+  title   = {Adaptive Switching Circuits},
+  journal = {IRE WESCON Convention Record},
+  volume  = {4},
+  pages   = {96--104},
+  year    = {1960}
+}
+
+% --- Part II: Hybrids, Stability, Induction Heads, MoE ---
+
+@article{lieber2024jamba,
+  author    = {Lieber, Opher and Lenz, Barak and Bata, Hofit and Cohen, Gal and Osin, Jhonathan and Dalmedigos, Itay and Safahi, Erez and Meirom, Shaked and Belinkov, Yonatan and Shalev-Shwartz, Shai and Abend, Omri and Alon, Raz and Asida, Tomer and Bergman, Amir and Glozman, Roman and Gokhman, Michael and Manevich, Avashalom and Ratner, Nir and Rozen, Noam and Shwartz, Erez and Zusman, Mor and Shoham, Yoav},
+  title     = {Jamba: A Hybrid Transformer-Mamba Language Model},
+  journal   = {arXiv preprint arXiv:2403.19887},
+  year      = {2024}
+}
+
+@article{glorioso2024zamba,
+  author  = {Glorioso, Paolo and Anthony, Quentin and Tokpanov, Yury and Whittington, James and Pilault, Jonathan and Ibrahim, Adam and Millidge, Beren},
+  title   = {Zamba: A Compact 7B {SSM} Hybrid Model},
+  journal = {arXiv preprint arXiv:2405.16712},
+  year    = {2024}
+}
+
+@article{de2024griffin,
+  author  = {De, Soham and Smith, Samuel L. and Fernando, Anushan and Botev, Aleksandar and Cristian-Muraru, George and Gu, Albert and Haroun, Ruba and Berrada, Leonard and Chen, Yutian and Srinivasan, Srivatsan and Desjardins, Guillaume and Doucet, Arnaud and Budden, David and Teh, Yee Whye and Pascanu, Razvan and De Freitas, Nando and Gulcehre, Caglar},
+  title   = {Griffin: Mixing Gated Linear Recurrences with Local Attention for Efficient Language Models},
+  journal = {arXiv preprint arXiv:2402.19427},
+  year    = {2024}
+}
+
+@inproceedings{ren2025samba,
+  author    = {Ren, Liliang and Liu, Yang and Lu, Yadong and Shen, Yelong and Liang, Chen and Chen, Weizhu},
+  title     = {Samba: Simple Hybrid State Space Models for Efficient Unlimited Context Language Modeling},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2025}
+}
+
+@article{olsson2022induction,
+  author  = {Olsson, Catherine and Elhage, Nelson and Nanda, Neel and Joseph, Nicholas and DasSarma, Nova and Henighan, Tom and Mann, Ben and Askell, Amanda and Bai, Yuntao and Chen, Anna and Conerly, Tom and DasSarma, Dawn and Drain, Dawn and Ganguli, Deep and Hatfield-Dodds, Zac and Hernandez, Danny and Jones, Andy and Kernion, Jackson and Lovitt, Liane and Ndousse, Kamal and Amodei, Dario and Brown, Tom and Clark, Jack and Kaplan, Jared and McCandlish, Sam and Olah, Chris},
+  title   = {In-Context Learning and Induction Heads},
+  journal = {Transformer Circuits Thread},
+  year    = {2022}
+}
+
+@inproceedings{dehghani2023qknorm,
+  author    = {Dehghani, Mostafa and Djolonga, Josip and Mustafa, Basil and Padlewski, Piotr and Heek, Jonathan and Gilmer, Justin and Steiner, Andreas Peter and Caron, Mathilde and Geirhos, Robert and Alabdulmohsin, Ibrahim and Jenatton, Rodolphe and Beyer, Lucas and Tschannen, Michael and Arnab, Anurag and Wang, Xiao and Riquelme Ruiz, Carlos and Minderer, Matthias and Puigcerver, Joan and Evci, Utku and Kumar, Manoj and Steenkiste, Sjoerd van and Elsayed, Gamaleldin F. and Mahendran, Aravindh and Yu, Fisher and Oliver, Avital and Huot, Fantine and Bastings, Jasmijn and Collier, Mark and Gritsenko, Alexey A. and Birodkar, Vighnesh and Vasconcelos, Cristina Nader and Tay, Yi and Mensink, Thomas and Kolesnikov, Alexander and Pavetic, Filip and Tran, Dustin and Kipf, Thomas and Lucic, Mario and Zhai, Xiaohua and Keysers, Daniel and Harmsen, Jeremiah J. and Houlsby, Neil},
+  title     = {Scaling Vision Transformers to 22 Billion Parameters},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2023}
+}
+
+@article{wang2024auxfree,
+  author  = {Wang, Lean and Gao, Huazuo and Zhao, Chenggang and Sun, Xu and Dai, Damai},
+  title   = {Auxiliary-Loss-Free Load Balancing Strategy for Mixture-of-Experts},
+  journal = {arXiv preprint arXiv:2408.15664},
+  year    = {2024}
+}
+
+% --- Part III: Multivariate, Conditioning, Multi-Task, Flow Matching, Scaling Laws ---
+
+@inproceedings{perez2018film,
+  author    = {Perez, Ethan and Strub, Florian and de Vries, Harm and Dumoulin, Vincent and Courville, Aaron},
+  title     = {{FiLM}: Visual Reasoning with a General Conditioning Layer},
+  booktitle = {AAAI Conference on Artificial Intelligence},
+  year      = {2018}
+}
+
+@inproceedings{peebles2023dit,
+  author    = {Peebles, William and Xie, Saining},
+  title     = {Scalable Diffusion Models with Transformers},
+  booktitle = {IEEE/CVF International Conference on Computer Vision (ICCV)},
+  year      = {2023}
+}
+
+@inproceedings{lipman2023flow,
+  author    = {Lipman, Yaron and Chen, Ricky T. Q. and Ben-Hamu, Heli and Nickel, Maximilian and Le, Matthew},
+  title     = {Flow Matching for Generative Modeling},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2023}
+}
+
+@inproceedings{kendall2018uncertainty,
+  author    = {Kendall, Alex and Gal, Yarin and Cipolla, Roberto},
+  title     = {Multi-Task Learning Using Uncertainty to Weigh Losses for Scene Geometry and Semantics},
+  booktitle = {IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR)},
+  year      = {2018}
+}
+
+@inproceedings{chen2018gradnorm,
+  author    = {Chen, Zhao and Badrinarayanan, Vijay and Lee, Chen-Yu and Rabinovich, Andrew},
+  title     = {{GradNorm}: Gradient Normalization for Adaptive Loss Balancing in Deep Multitask Networks},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year      = {2018}
+}
+
+@inproceedings{yu2020pcgrad,
+  author    = {Yu, Tianhe and Kumar, Saurabh and Gupta, Abhishek and Levine, Sergey and Hausman, Karol and Finn, Chelsea},
+  title     = {Gradient Surgery for Multi-Task Learning},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year      = {2020}
+}
+
+@inproceedings{hoffmann2022chinchilla,
+  author    = {Hoffmann, Jordan and Borgeaud, Sebastian and Mensch, Arthur and Buchatskaya, Elena and Cai, Trevor and Rutherford, Eliza and de Las Casas, Diego and Hendricks, Lisa Anne and Welbl, Johannes and Clark, Aidan and Hennigan, Tom and Noland, Eric and Millican, Katie and van den Driessche, George and Damoc, Bogdan and Guy, Aurelia and Osindero, Simon and Simonyan, Karen and Elsen, Erich and Rae, Jack W. and Vinyals, Oriol and Sifre, Laurent},
+  title     = {Training Compute-Optimal Large Language Models},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year      = {2022}
+}
+
+@inproceedings{yao2025tsfmscaling,
+  author    = {Yao, Qingren and Yang, Chao-Han Huck and Jiang, Renhe and Liang, Yuxuan and Jin, Ming and Pan, Shirui},
+  title     = {Towards Neural Scaling Laws for Time Series Foundation Models},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year      = {2025}
+}
+
+@article{edwards2024scalingts,
+  author  = {Edwards, Thomas D. P. and Alvey, James and Alsing, Justin and Nguyen, Nam H. and Wandelt, Benjamin D.},
+  title   = {Scaling-Laws for Large Time-Series Models},
+  journal = {arXiv preprint arXiv:2405.13867},
+  year    = {2024}
+}
+
+@inproceedings{muennighoff2023scaling,
+  author    = {Muennighoff, Niklas and Rush, Alexander M. and Barak, Boaz and Le Scao, Teven and Piktus, Aleksandra and Tazi, Nouamane and Pyysalo, Sampo and Wolf, Thomas and Raffel, Colin},
+  title     = {Scaling Data-Constrained Language Models},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year      = {2023}
+}
+
+@article{bergmeir2018note,
+  author  = {Bergmeir, Christoph and Hyndman, Rob J. and Koo, Bonsoo},
+  title   = {A Note on the Validity of Cross-Validation for Evaluating Autoregressive Time Series Prediction},
+  journal = {Computational Statistics \& Data Analysis},
+  volume  = {120},
+  pages   = {70--83},
+  year    = {2018}
+}
+
+@article{diebold1995comparing,
+  author  = {Diebold, Francis X. and Mariano, Roberto S.},
+  title   = {Comparing Predictive Accuracy},
+  journal = {Journal of Business \& Economic Statistics},
+  volume  = {13},
+  number  = {3},
+  pages   = {253--263},
+  year    = {1995}
+}
+
+@article{williams2009roofline,
+  author  = {Williams, Samuel and Waterman, Andrew and Patterson, David},
+  title   = {Roofline: An Insightful Visual Performance Model for Multicore Architectures},
+  journal = {Communications of the ACM},
+  volume  = {52},
+  number  = {4},
+  pages   = {65--76},
+  year    = {2009}
+}
+
+@article{han2024channel,
+  author  = {Han, Lu and Ye, Han-Jia and Zhan, De-Chuan},
+  title   = {The Capacity and Robustness Trade-Off: Revisiting the Channel Independent Strategy for Multivariate Time Series Forecasting},
+  journal = {IEEE Transactions on Knowledge and Data Engineering},
+  year      = {2024}
+}
