@@ -1,0 +1,124 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}
+
+  % --- Explicit Clean Coordinate Grid for Parametric Hierarchy ---
+  % Top Tier (y = 6.2)
+  \node[dlblockPurple, minimum width=4.8cm, minimum height=1.55cm] (kalman) at (4.0, 6.2) {%
+    \textbf{Discrete-Time Kalman Filter (Ch.\ 1)}\\[3pt]
+    {\footnotesize Posterior $(\widehat{\mathbf{z}}_{t \mid t}, \boldsymbol{\Sigma}_{t \mid t})$, exact gain $\mathbf{K}_t^{\mathrm{kal}}$}\\[1pt]
+    {\footnotesize State: $O(d_v d_k + d_k^2)$}%
+  };
+
+  \node[dlblockTeal, minimum width=5.0cm, minimum height=1.55cm] (rls) at (12.6, 6.2) {%
+    \textbf{Online RLS \& MesaNet (Ch.\ 7)}\\[3pt]
+    {\footnotesize $\mathbf{S}_t = \mathbf{B}_t (\widetilde{\mathbf{H}}_t + \lambda \mathbf{I})^{-1}$, covariance $\mathbf{P}_t$}\\[1pt]
+    {\footnotesize Exact Sherman-Morrison or CG readout}%
+  };
+
+  % Middle Tier (y = 3.1)
+  \node[dlblock, minimum width=6.1cm, minimum height=1.55cm] (delta) at (8.3, 3.1) {%
+    \textbf{DeltaNet, Gated DeltaNet \& RWKV-7 (Ch.\ 6)}\\[3pt]
+    {\footnotesize $\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1}(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top) + \beta_t \mathbf{v}_t \mathbf{k}_t^\top$}\\[1pt]
+    {\footnotesize First-order LMS error correction, $O(d_v d_k)$ state}%
+  };
+
+  % Bottom Tier (y = 0.0) -- evenly spaced with generous horizontal gaps
+  \node[dlblockNeutral, minimum width=4.65cm, minimum height=1.55cm] (linrec) at (2.4, 0.0) {%
+    \textbf{Linear Recurrences \& SSMs (Ch.\ 4--5)}\\[3pt]
+    {\footnotesize RetNet, Mamba-2 (SSD), GLA}\\[1pt]
+    {\footnotesize $\mathbf{S}_t = \mathbf{G}_t \odot \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$ (open-loop)}%
+  };
+
+  \node[dlblockAmber, minimum width=4.45cm, minimum height=1.55cm] (ttt) at (8.3, 0.0) {%
+    \textbf{TTT-Linear \& TTT-MLP (Ch.\ 7)}\\[3pt]
+    {\footnotesize $\mathbf{W}_t = \mathbf{W}_{t-1} - \eta_t \nabla_{\mathbf{W}} \ell_{\mathrm{mem}}$}\\[1pt]
+    {\footnotesize Nonlinear $f(\cdot; \mathbf{W}_t)$ lifts rank-$d_k$ bound}%
+  };
+
+  \node[dlblockCoral, minimum width=4.65cm, minimum height=1.55cm] (titans) at (16.85, 0.0) {%
+    \textbf{Titans Neural Memory (Ch.\ 7)}\\[3pt]
+    {\footnotesize $\mathbf{M}_t = \eta_t \mathbf{M}_{t-1} - \theta_t \nabla_{\mathbf{W}} \ell_{\mathrm{mem}}$}\\[1pt]
+    {\footnotesize $\mathbf{W}_t = (1 - \alpha_t)\mathbf{W}_{t-1} + \mathbf{M}_t$ (momentum)}%
+  };
+
+  % --- Background Frame around Parametric Hierarchy ---
+  \coordinate (pbox_top) at (8.3, 7.65);
+  \begin{scope}[on background layer]
+    \node[
+      dlgroup,
+      draw=dlSlate, line width=0.85pt,
+      fill=dlSlateFill, fill opacity=0.22,
+      fit=(kalman)(rls)(delta)(linrec)(ttt)(titans)(pbox_top),
+      inner xsep=16pt, inner ysep=14pt
+    ] (parambox) {};
+  \end{scope}
+
+  \node[anchor=north west, font=\footnotesize\sffamily\bfseries, text=dlSlate]
+    at ($(parambox.north west)+(10pt,-6pt)$)
+    {Parametric Fixed-Size $O(1)$ State Hierarchy: From Bayesian Filtering to Neural Online Optimization};
+
+  % --- Reference Ceiling Box cleanly to the left of parambox ---
+  \node[
+    dlblockNeutral, dashed, draw=dlGray, fill=white,
+    minimum width=3.55cm, minimum height=2.05cm
+  ] (attn) at (-5.15, 3.1) {%
+    \textbf{Causal Attention (Ch.\ 3)}\\[3pt]
+    {\footnotesize Non-parametric kernel}\\[1pt]
+    {\footnotesize cache $\mathcal{M}_t = \{(\mathbf{k}_j,\mathbf{v}_j)\}_{j \le t}$}\\[1pt]
+    {\footnotesize $O(T)$ retrieval ceiling}%
+  };
+
+  % --- Directed Lineage & Equivalence Arrows (Clean Orthogonal & Straight Paths) ---
+
+  % 1. Kalman <-> RLS/MesaNet (exact equivalence!)
+  \draw[<->, draw=dlTeal, line width=1.35pt]
+    (kalman.east) --
+    node[above, yshift=3pt, font=\footnotesize\sffamily\bfseries, text=dlTeal, align=center]
+      {Exact Isomorphism\\(Sec.\ 7.4)}
+    node[below, yshift=-3pt, font=\scriptsize\sffamily, text=dlSlate, align=center]
+      {Variance-inflated walk /\\prior-tempered precision}
+    (rls.west);
+
+  % 2. Kalman -> DeltaNet (clean L-path into delta.north west side via top)
+  \draw[dlarrow, draw=dlPurple, dashed, line width=1.0pt]
+    ($(kalman.south)+(1.45,0)$) -- ++(0,-0.85) -| ($(delta.north)+(-1.65,0)$);
+  \node[font=\footnotesize\sffamily, text=dlPurple, align=right, anchor=east]
+    at (5.25, 4.75) {Frozen scalar covariance\\$\boldsymbol{\Sigma}_{t \mid t-1} \to \gamma_t \mathbf{I}$};
+
+  % 3. RLS -> DeltaNet (symmetric clean L-path into delta.north east side)
+  \draw[dlarrow, draw=dlBlue, line width=1.05pt]
+    ($(rls.south)+(-1.45,0)$) -- ++(0,-0.85) -| ($(delta.north)+(1.65,0)$);
+  \node[font=\footnotesize\sffamily, text=dlBlue, align=left, anchor=west]
+    at (11.35, 4.75) {Isotropic covariance\\$\mathbf{P}_t \to \beta_t \mathbf{I}$ (LMS)};
+
+  % 4. DeltaNet -> Linear Recurrences (drop innovation feedback)
+  \draw[dlarrow, draw=dlGray, line width=1.05pt]
+    ($(delta.south)+(-1.8,0)$) -- ++(0,-0.62) -| (linrec.north);
+  \node[font=\footnotesize\sffamily, text=dlSlate, align=center, anchor=south]
+    at (4.4, 1.78) {Drop innovation $-\mathbf{S}_{t-1}\mathbf{k}_t \to \mathbf{0}$};
+
+  % 5. DeltaNet <-> TTT (straight vertical centered at x = 8.3)
+  \draw[<->, draw=dlAmber, line width=1.05pt]
+    (delta.south) -- (ttt.north);
+  \node[font=\footnotesize\sffamily, text=dlAmber, align=left, anchor=west]
+    at (8.55, 1.55) {Linear $f$: exact match\\MLP $f$: nonlinear lift};
+
+  % 6. TTT -> Titans (wide 4.0cm horizontal span, label cleanly centered)
+  \draw[dlarrow, draw=dlCoral, line width=1.05pt]
+    (ttt.east) --
+    node[above, yshift=4pt, font=\footnotesize\sffamily, text=dlCoral, align=center]
+      {Add momentum $\mathbf{M}_t$\\\& decay $\alpha_t$}
+    (titans.west);
+
+  % 7. Attention <-> Parametric box comparison (wide clean horizontal span)
+  \draw[<->, draw=dlGray, dashed, line width=1.0pt]
+    (attn.east) --
+    node[above, yshift=4pt, font=\scriptsize\sffamily, text=dlGray, align=center]
+      {$O(T)$ vs.\ $O(1)$\\tradeoff}
+    (parambox.west |- attn.east);
+
+\end{tikzpicture}
+\end{document}

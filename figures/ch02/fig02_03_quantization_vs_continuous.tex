@@ -1,0 +1,189 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}
+
+% =========================================================================
+% PANEL (a): Total Quantization MSE vs. Bin Budget V
+% =========================================================================
+\begin{loglogaxis}[
+  name=ax1,
+  dlplot,
+  width=7.4cm,
+  height=6.0cm,
+  xlabel={Vocabulary / Bin Budget $V$},
+  ylabel={Total Quantization MSE},
+  xmin=14, xmax=20000,
+  ymin=2e-8, ymax=6.5e-1,
+  xtick={16, 64, 256, 1024, 4096, 16384},
+  xticklabels={$16$, $64$, $256$, $1024$, $4096$, $16384$},
+  ytick={1e-7, 1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1},
+  title={\textbf{(a) Scaling Across Bin Budget $V$}},
+  title style={font=\small\sffamily, text=dlSlate, yshift=2pt},
+  legend style={
+    at={(0.5, -0.24)},
+    anchor=north,
+    legend columns=2,
+    column sep=5pt,
+    row sep=1.5pt,
+    font=\scriptsize\sffamily,
+    draw=dlLightGray,
+    fill=white,
+    cells={anchor=west}
+  }
+]
+
+% Student-t3, Fixed R = 5
+\addplot[color=dlCoral, dashed, mark=square*, mark size=1.4pt, line width=1.25pt] coordinates {
+  (16, 1.1666e-01) (32, 9.2327e-02) (64, 8.6243e-02) (128, 8.4722e-02)
+  (256, 8.4342e-02) (512, 8.4247e-02) (1024, 8.4223e-02) (2048, 8.4217e-02)
+  (4096, 8.4215e-02) (8192, 8.4215e-02) (16384, 8.4215e-02)
+};
+\addlegendentry{$t_3$, fixed $R{=}5$}
+
+% Student-t3, Optimal R*(V)
+\addplot[color=dlCoral, solid, mark=*, mark size=1.5pt, line width=1.45pt] coordinates {
+  (16, 1.1593e-01) (32, 7.3275e-02) (64, 4.6217e-02) (128, 2.9129e-02)
+  (256, 1.8353e-02) (512, 1.1563e-02) (1024, 7.2842e-03) (2048, 4.5888e-03)
+  (4096, 2.8908e-03) (8192, 1.8211e-03) (16384, 1.1472e-03)
+};
+\addlegendentry{$t_3$, opt.\ $R^*(V)$}
+
+% Student-t3, Panter-Dite companded
+\addplot[color=dlTeal, densely dotted, mark=diamond*, mark size=1.5pt, line width=1.35pt] coordinates {
+  (16, 8.0153e-02) (32, 2.0038e-02) (64, 5.0095e-03) (128, 1.2524e-03)
+  (256, 3.1310e-04) (512, 7.8274e-05) (1024, 1.9569e-05) (2048, 4.8921e-06)
+  (4096, 1.2230e-06) (8192, 3.0576e-07) (16384, 7.6440e-08)
+};
+\addlegendentry{$t_3$, Panter--Dite}
+
+% Gaussian, Fixed R = 5
+\addplot[color=dlBlue, dashed, line width=1.20pt] coordinates {
+  (16, 3.2552e-02) (32, 8.1381e-03) (64, 2.0345e-03) (128, 5.0866e-04)
+  (256, 1.2720e-04) (512, 3.1828e-05) (1024, 7.9860e-06) (2048, 2.0255e-06)
+  (4096, 5.3539e-07) (8192, 1.6286e-07) (16384, 6.9731e-08)
+};
+\addlegendentry{$\mathcal{N}(0,1)$, fixed $R{=}5$}
+
+% Gaussian, Optimal R*(V)
+\addplot[color=dlBlue, solid, mark=triangle*, mark size=1.5pt, line width=1.45pt] coordinates {
+  (16, 1.0403e-02) (32, 3.3132e-03) (64, 1.0120e-03) (128, 3.0014e-04)
+  (256, 8.7071e-05) (512, 2.4830e-05) (1024, 6.9844e-06) (2048, 1.9427e-06)
+  (4096, 5.3529e-07) (8192, 1.4634e-07) (16384, 3.9735e-08)
+};
+\addlegendentry{$\mathcal{N}(0,1)$, opt.\ $R^*(V)$}
+
+% Continuous BF16 reference line
+\addplot[color=dlAmber, dashdotted, line width=1.25pt] coordinates {
+  (14, 2.6e-06) (20000, 2.6e-06)
+};
+\addlegendentry{Continuous BF16}
+
+% Clean non-overlapping annotations inside plot bounds
+\node[font=\scriptsize\sffamily, text=dlCoral, anchor=south] at (axis cs:1800, 1.20e-1)
+  {clip floor $8.4 \times 10^{-2}$};
+\node[font=\scriptsize\sffamily, text=dlCoral, rotate=-14] at (axis cs:1900, 1.55e-2)
+  {$\Theta(V^{-2/3})$};
+\node[font=\scriptsize\sffamily, text=dlBlue, rotate=-37] at (axis cs:105, 1.1e-4)
+  {$\Theta(\ln V / V^2)$};
+\node[font=\scriptsize\sffamily, text=dlAmber, anchor=south west] at (axis cs:17, 3.5e-6)
+  {BF16 floor};
+
+\end{loglogaxis}
+
+% =========================================================================
+% PANEL (b): Granular vs. Tail-Clipping Decomposition at V = 1024
+% =========================================================================
+\begin{loglogaxis}[
+  name=ax2,
+  at={(ax1.east)},
+  anchor=west,
+  xshift=2.10cm,
+  dlplot,
+  width=7.4cm,
+  height=6.0cm,
+  xlabel={Clipping Half-Range $R$ (in units of $\sigma$)},
+  ylabel={Distortion Component (MSE)},
+  xmin=1.4, xmax=260,
+  ymin=4e-7, ymax=6.5e-1,
+  xtick={2, 5, 10, 25, 50, 100, 200},
+  xticklabels={$2$, $5$, $10$, $25$, $50$, $100$, $200$},
+  ytick={1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1},
+  title={\textbf{(b) Granular vs.\ Tail-Clipping ($V = 1024$)}},
+  title style={font=\small\sffamily, text=dlSlate, yshift=2pt},
+  legend style={
+    at={(0.5, -0.24)},
+    anchor=north,
+    legend columns=2,
+    column sep=5pt,
+    row sep=1.5pt,
+    font=\scriptsize\sffamily,
+    draw=dlLightGray,
+    fill=white,
+    cells={anchor=west}
+  }
+]
+
+% Granular error R^2 / (3 V^2)
+\addplot[color=dlSlate, dotted, line width=1.35pt] coordinates {
+  (1.5, 7.153e-07) (2.0, 1.272e-06) (3.0, 2.861e-06) (5.0, 7.947e-06)
+  (10.0, 3.179e-05) (20.0, 1.272e-04) (50.0, 7.947e-04) (100.0, 3.179e-03)
+  (250.0, 1.987e-02)
+};
+\addlegendentry{Granular $\frac{R^2}{3V^2}$}
+
+% Student-t3 Overload
+\addplot[color=dlCoral, dashed, line width=1.15pt] coordinates {
+  (1.5, 2.617e-01) (2.0, 2.026e-01) (3.0, 1.385e-01) (5.0, 8.421e-02)
+  (8.0, 5.289e-02) (12.0, 3.532e-02) (20.0, 2.121e-02) (35.0, 1.212e-02)
+  (60.0, 7.073e-03) (87.4, 4.856e-03) (120.0, 3.537e-03) (180.0, 2.358e-03)
+  (250.0, 1.698e-03)
+};
+\addlegendentry{$t_3$ overload ($\sim R^{-1}$)}
+
+% Student-t3 Total
+\addplot[color=dlCoral, solid, line width=1.50pt] coordinates {
+  (1.5, 2.617e-01) (2.0, 2.026e-01) (2.5, 1.647e-01) (3.0, 1.385e-01)
+  (4.0, 1.048e-01) (5.0, 8.422e-02) (8.0, 5.291e-02) (12.0, 3.536e-02)
+  (20.0, 2.134e-02) (35.0, 1.251e-02) (60.0, 8.218e-03) (87.4, 7.284e-03)
+  (120.0, 8.114e-03) (180.0, 1.266e-02) (250.0, 2.157e-02)
+};
+\addlegendentry{$t_3$ total MSE}
+
+% Gaussian Overload
+\addplot[color=dlBlue, dashed, line width=1.15pt] coordinates {
+  (1.5, 4.569e-02) (2.0, 1.154e-02) (2.5, 2.399e-03) (3.0, 4.069e-04)
+  (3.5, 5.589e-05) (4.0, 6.180e-06) (4.49, 5.759e-07)
+};
+\addlegendentry{$\mathcal{N}(0,1)$ overload}
+
+% Gaussian Total
+\addplot[color=dlBlue, solid, line width=1.50pt] coordinates {
+  (1.5, 4.569e-02) (2.0, 1.154e-02) (2.5, 2.401e-03) (3.0, 4.097e-04)
+  (3.5, 5.978e-05) (4.0, 1.127e-05) (4.49, 6.985e-06) (5.0, 7.986e-06)
+  (6.0, 1.144e-05) (8.0, 2.035e-05) (12.0, 4.578e-05) (20.0, 1.272e-04)
+  (35.0, 3.894e-04) (60.0, 1.144e-03) (87.4, 2.428e-03) (120.0, 4.578e-03)
+  (180.0, 1.030e-02) (250.0, 1.987e-02)
+};
+\addlegendentry{$\mathcal{N}(0,1)$ total MSE}
+
+% Optimal minima highlights
+\addplot[only marks, mark=*, mark size=2.4pt, color=dlBlue] coordinates {(4.49, 6.985e-06)};
+\addplot[only marks, mark=*, mark size=2.4pt, color=dlCoral] coordinates {(87.4, 7.284e-03)};
+
+\node[font=\scriptsize\sffamily\bfseries, text=dlBlue, anchor=west]
+  at (axis cs:6.8, 3.0e-6) {$R^*_{\mathcal{N}} \approx 4.49$};
+\draw[->, draw=dlBlue, line width=0.7pt] (axis cs:6.7, 3.5e-6) -- (axis cs:4.75, 6.2e-6);
+
+\node[font=\scriptsize\sffamily\bfseries, text=dlCoral, anchor=south]
+  at (axis cs:87.4, 3.0e-2) {$R^*_{t_3} \approx 87.4$};
+\draw[->, draw=dlCoral, line width=0.7pt] (axis cs:87.4, 2.8e-2) -- (axis cs:87.4, 9.5e-3);
+
+\node[font=\scriptsize\sffamily, text=dlSlate, rotate=32] at (axis cs:32, 1.7e-4)
+  {$\propto R^2$};
+
+\end{loglogaxis}
+
+\end{tikzpicture}
+\end{document}

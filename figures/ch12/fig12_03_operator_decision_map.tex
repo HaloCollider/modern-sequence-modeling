@@ -1,0 +1,126 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[
+  archcard/.style={
+    rectangle,
+    rounded corners=4pt,
+    draw=#1,
+    fill=#1Fill,
+    line width=1.05pt,
+    align=left,
+    inner sep=6pt,
+    text=dlSlate,
+    font=\scriptsize\sffamily
+  }
+]
+  % =========================================================================
+  % Shaded Regime Quadrants (Background Plane: x in [0, 15.6], y in [0, 10.2])
+  % =========================================================================
+  \fill[dlBlueFill!45] (0, 5.1) rectangle (5.2, 10.2);
+  \fill[dlSlateFill!55] (0, 0) rectangle (5.2, 5.1);
+  \fill[dlTealFill!40] (5.2, 0) rectangle (15.6, 3.3);
+  \fill[dlPurpleFill!35] (5.2, 3.3) rectangle (15.6, 6.9);
+  \fill[dlCoralFill!35] (5.2, 6.9) rectangle (15.6, 10.2);
+
+  % Regime boundary dashed lines
+  \draw[dlGray, dashed, line width=0.85pt] (5.2, 0) -- (5.2, 10.2);
+  \draw[dlGray, dashed, line width=0.85pt] (0, 5.1) -- (5.2, 5.1);
+  \draw[dlGray, dashed, line width=0.85pt] (5.2, 3.3) -- (15.6, 3.3);
+  \draw[dlGray, dashed, line width=0.85pt] (5.2, 6.9) -- (15.6, 6.9);
+
+  % Threshold labels along regime dividers (placed clear of every arrow)
+  \node[font=\scriptsize\sffamily\bfseries, text=dlSlate, fill=white, fill opacity=0.94, text opacity=1, inner sep=2.5pt, rotate=90]
+    at (5.2, 5.05) {KV-Cache Bandwidth Wall ($T \gg d_k$)};
+  \node[font=\scriptsize\sffamily\bfseries, text=dlSlate, fill=white, fill opacity=0.94, text opacity=1, inner sep=2.5pt]
+    at (11.65, 3.30) {$\mathsf{TC}^0$ Barrier and Superposition Limit ($K > d_k$)};
+  \node[font=\scriptsize\sffamily\bfseries, text=dlSlate, fill=white, fill opacity=0.94, text opacity=1, inner sep=2.5pt]
+    at (10.45, 6.90) {Exact Long-Range Copy Lower Bound ($\Omega(T)$ bits)};
+
+  % =========================================================================
+  % Axes & Axis Labels
+  % =========================================================================
+  \draw[->, dlSlate, line width=1.15pt] (0, 0) -- (15.95, 0);
+  \draw[->, dlSlate, line width=1.15pt] (0, 0) -- (0, 10.55);
+
+  % X-axis endpoint descriptors & main label
+  \node[font=\scriptsize\sffamily, text=dlGray, anchor=north west] at (0.15, -0.14)
+    {Short window ($T \le 4\text{k}$), stationary};
+  \node[font=\scriptsize\sffamily, text=dlGray, anchor=north east] at (15.50, -0.14)
+    {Ultra-long stream ($T \gg 32\text{k}$), abrupt shifts};
+  \node[font=\small\sffamily\bfseries, text=dlSlate, anchor=north] at (7.80, -0.62)
+    {Streaming Context Length $T$, Latency Budget, and Regime-Switch Rate};
+
+  % Y-axis endpoint descriptors & main label
+  \node[font=\scriptsize\sffamily, text=dlGray, rotate=90, anchor=south west] at (-0.16, 0.20)
+    {Smooth filtering, low-SNR CI};
+  \node[font=\scriptsize\sffamily, text=dlGray, rotate=90, anchor=south east] at (-0.16, 10.00)
+    {Exact recall, high $\kappa$, dense panel};
+  \node[font=\small\sffamily\bfseries, text=dlSlate, rotate=90, anchor=south] at (-0.78, 5.10)
+    {Exact Retrieval, State-Tracking, and Cross-Variate Coupling Demand};
+
+  % =========================================================================
+  % Architecture Cards Located in Their Optimal Operational Regimes
+  % =========================================================================
+  % 1. Causal Attention / MLA (Top-Left, vertically aligned with Hybrid card)
+  \node[archcard=dlBlue, text width=4.15cm] (attn) at (2.55, 8.60) {
+    \textbf{\color{dlBlue}Causal Attention / MLA (Ch.~3)}\\[2pt]
+    $\bullet$ Nonparametric $O(T)$ exact lookup\\
+    $\bullet$ Dense cross-variate / any-variate\\
+    $\bullet$ MLA cache: \texttt{[B,T,d\_c+d\_r]}\\
+    $\bullet$ \textit{Limit:} $O(T)$ decode memory wall
+  };
+
+  % 2. Patched CI Backbone (Bottom-Left)
+  \node[archcard=dlSlate, text width=4.15cm] (ci) at (2.55, 2.55) {
+    \textbf{\color{dlSlate}Patched CI Backbone (Ch.~2, 10)}\\[2pt]
+    $\bullet$ Patch length $P$ cuts $T \to N_p$\\
+    $\bullet$ Channel-independent sharing ($\times N$)\\
+    $\bullet$ Causal rolling RevIN front-end\\
+    $\bullet$ \textit{Limit:} Misses cross-series lead-lag
+  };
+
+  % 3. Mamba-2 (SSD) (Bottom-Right)
+  \node[archcard=dlTeal, text width=5.85cm] (mamba2) at (10.10, 1.62) {
+    \textbf{\color{dlTeal}Mamba-2 / SSD (Ch.~5, 9)}\\[2pt]
+    $\bullet$ Scalar decay $\alpha_t \mathbf{I}$, state \texttt{[B,n\_h,d\_v,d\_k]}\\
+    $\bullet$ Peak Tensor-Core chunkwise throughput\\
+    $\bullet$ Adaptive timescale $\Delta_t$ smoothing\\
+    $\bullet$ \textit{Limit:} $\mathsf{TC}^0$ cap; no selective key erasure
+  };
+
+  % 4. Gated DeltaNet (Middle-Right, left card)
+  \node[archcard=dlPurple, text width=4.15cm] (gdn) at (7.85, 5.10) {
+    \textbf{\color{dlPurple}Gated DeltaNet (Ch.~6, 9)}\\[2pt]
+    $\bullet$ $\alpha_t(\mathbf{I}-\beta_t \mathbf{k}_t\mathbf{k}_t^\top)$, $\beta_t \in [0,2]$\\
+    $\bullet$ Selective erasure and state tracking\\
+    $\bullet$ WY/UT chunkwise GEMM\\
+    $\bullet$ \textit{Limit:} Slow LMS when $\kappa \gg 1$
+  };
+
+  % 5. Online RLS / MesaNet & Titans (Middle-Right, right card)
+  \node[archcard=dlAmber, text width=4.25cm] (rls) at (13.05, 5.10) {
+    \textbf{\color{dlAmber}Online RLS / Titans (Ch.~7)}\\[2pt]
+    $\bullet$ Preconditioned $\mathbf{P}_t$ (Kalman equiv.)\\
+    $\bullet$ Fast tracking under correlated keys\\
+    $\bullet$ Nonlinear MLP memory (Titans)\\
+    $\bullet$ \textit{Limit:} Higher step cost; outlier spikes
+  };
+
+  % 6. Hybrid + Axial Space-Time Backbone (Top-Right)
+  \node[archcard=dlCoral, text width=8.85cm] (hybrid) at (10.45, 8.60) {
+    \textbf{\color{dlCoral}Interleaved Hybrid and Axial Space-Time (Ch.~8, 10, 11)}\\[2pt]
+    $\bullet$ 3:1 or 7:1 Gated DeltaNet / Mamba-2 with periodic MLA or sliding attention\\
+    $\bullet$ Breaks $O(1)$-vs-$O(T)$ Pareto frontier; $4\times$--$8\times$ smaller KV cache\\
+    $\bullet$ Axial cross-entity attention paired with multi-head auxiliary pre-training
+  };
+
+  % Clean progression arrows routed clear of all divider text labels and flush to borders
+  \draw[->, dlSlate, line width=0.95pt] (mamba2.north -| 7.55,0) -- (gdn.south -| 7.55,0);
+  \draw[->, dlSlate, line width=0.95pt] (gdn.east) -- (rls.west);
+  \draw[->, dlSlate, line width=0.95pt] (gdn.north -| 6.80,0) -- (hybrid.south -| 6.80,0);
+  \draw[->, dlSlate, line width=0.95pt] (rls.north -| 14.10,0) -- (hybrid.south -| 14.10,0);
+  \draw[->, dlSlate, line width=0.95pt] (attn.east) -- (hybrid.west);
+\end{tikzpicture}
+\end{document}

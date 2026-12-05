@@ -1,0 +1,157 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}
+
+  % --- Explicit Clean Grid Coordinates (generous horizontal gaps, zero collisions) ---
+  % Column 1 (x = 0): Outer Parameters (top) and Input Stream (bottom)
+  \node[dlblock, minimum width=3.35cm, minimum height=1.3cm] (theta) at (0, 2.05) {%
+    \textbf{Outer Parameters $\boldsymbol{\theta}$}\\[2pt]
+    {\footnotesize $\mathbf{W}_0, \mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V, \boldsymbol{\theta}_{\mathrm{gate}}$}%
+  };
+
+  \node[dlblockNeutral, minimum width=3.35cm, minimum height=1.05cm] (input) at (0, -0.85) {%
+    \textbf{Embedded Stream $\mathbf{u}_t$}\\[1pt]
+    {\footnotesize $\mathbf{u}_t \in \mathbb{R}^{d}$}%
+  };
+
+  % Column 2 (x = 5.45): Projections & Gates (2.35cm clear gap from input)
+  \node[dlblock, minimum width=2.85cm, minimum height=1.3cm] (proj) at (5.45, -0.85) {%
+    \textbf{Projections \& Gates}\\[2pt]
+    {\footnotesize $\mathbf{q}_t, \mathbf{k}_t, \mathbf{v}_t, \eta_t, \alpha_t$}%
+  };
+
+  % Columns 3, 4, 5 (x = 10.6, 15.9, 20.6): Inner Loop 2x3 Grid (wide gaps for tensor tags)
+  % Top row (y = 1.75)
+  \node[dlblockTeal, minimum width=2.95cm, minimum height=1.05cm] (fpred) at (10.6, 1.75) {%
+    \textbf{Inner Forward}\\[1pt]
+    {\footnotesize $\hat{\mathbf{v}}_t = f(\mathbf{k}_t; \mathbf{W}_{t-1})$}%
+  };
+
+  \node[dlblockAmber, minimum width=3.15cm, minimum height=1.05cm] (lmem) at (15.9, 1.75) {%
+    \textbf{Self-Supervised Loss}\\[1pt]
+    {\footnotesize $\ell_{\mathrm{mem}}(\mathbf{W}_{t-1}; \mathbf{k}_t, \mathbf{v}_t)$}%
+  };
+
+  \node[dlblockCoral, minimum width=2.85cm, minimum height=1.05cm] (igrad) at (20.6, 1.75) {%
+    \textbf{Inner Gradient}\\[1pt]
+    {\footnotesize $\mathbf{g}_t = \nabla_{\mathbf{W}} \ell_{\mathrm{mem}}$}%
+  };
+
+  % Bottom row (y = -0.85)
+  \node[dlblockNeutral, minimum width=2.65cm, minimum height=1.05cm] (wprev) at (10.6, -0.85) {%
+    \textbf{Prior State}\\[1pt]
+    {\footnotesize $\mathbf{W}_{t-1}$}%
+  };
+
+  \node[dlblockPurple, minimum width=3.25cm, minimum height=1.05cm] (wupd) at (15.9, -0.85) {%
+    \textbf{Online Memory Update}\\[1pt]
+    {\footnotesize $\mathbf{W}_t = \mathbf{W}_{t-1} - \eta_t \mathbf{g}_t$}%
+  };
+
+  \node[dlblockTeal, minimum width=2.9cm, minimum height=1.05cm] (readout) at (20.6, -0.85) {%
+    \textbf{Test-Time Readout}\\[1pt]
+    {\footnotesize $\mathbf{o}_t = f(\mathbf{q}_t; \mathbf{W}_t)$}%
+  };
+
+  % Column 6 (x = 25.0): Outer Loss
+  \node[dlblockCoral, minimum width=2.75cm, minimum height=1.3cm] (louter) at (25.0, 0.45) {%
+    \textbf{Outer Loss}\\[2pt]
+    {\footnotesize $\mathcal{L}_{\mathrm{outer}}(\mathbf{o}_{1:T})$}%
+  };
+
+  % --- Invisible Helper Anchors to size Containers Generously ---
+  \coordinate (inner_top) at (15.9, 3.55);
+  \coordinate (inner_bot) at (15.9, -2.45);
+  \coordinate (outer_top) at (12.5, 4.35);
+  \coordinate (outer_bot) at (12.5, -3.65);
+
+  % --- Background Containers ---
+  \begin{scope}[on background layer]
+    \node[
+      rectangle, rounded corners=5pt,
+      draw=dlTeal, line width=0.95pt,
+      fill=dlTealFill, fill opacity=0.30,
+      fit=(fpred)(lmem)(igrad)(wprev)(wupd)(readout)(inner_top)(inner_bot),
+      inner xsep=15pt, inner ysep=10pt
+    ] (innerbox) {};
+
+    \node[
+      dlgroup,
+      draw=dlBlue, line width=0.9pt,
+      fill=dlBlueFill, fill opacity=0.16,
+      fit=(theta)(input)(proj)(innerbox)(louter)(outer_top)(outer_bot),
+      inner xsep=18pt, inner ysep=12pt
+    ] (outerbox) {};
+  \end{scope}
+
+  % Container Titles
+  \node[anchor=north west, font=\footnotesize\sffamily\bfseries, text=dlTeal]
+    at ($(innerbox.north west)+(8pt,-6pt)$)
+    {Inner Loop: Test-Time Memory Optimization (Fast State $\mathbf{W}_t$, $t = 1, \dots, T$)};
+
+  \node[anchor=north west, font=\footnotesize\sffamily\bfseries, text=dlBlue]
+    at ($(outerbox.north west)+(10pt,-6pt)$)
+    {Outer Loop: Offline Meta-Training across Sequences (Slow Parameters $\boldsymbol{\theta}$)};
+
+  % --- Edges & Explicit Tensor Shapes (Dedicated Non-Crossing Channels) ---
+
+  % 1. Embedded Stream -> Projections (generous 2.35cm span)
+  \draw[dlarrow] (input.east) -- node[tensoredge, above, yshift=3pt] {[B, T, d]} (proj.west);
+
+  % 2. Outer Parameters -> Projections
+  \draw[dlarrow, draw=dlBlue] (theta.south) -- ++(0,-0.45) -| ($(proj.north)+(-0.65,0)$);
+
+  % 3. Outer Parameters -> W_0 init (clean upper-mid horizontal lane above proj, completely clear of proj!)
+  \draw[dlarrow, draw=dlBlue, dashed, line width=0.95pt]
+    (theta.east) -- (7.65, 2.05) -- (7.65, -0.85) -- (wprev.west);
+  \node[tensoredge, text=dlBlue] at (4.65, 2.05) {$\mathbf{W}_0$ init};
+
+  % 4. Projections -> v_t (upper rail at y = 2.85, safely below innerbox title)
+  \draw[dlarrow]
+    ($(proj.north)+(0.55,0)$) |- (15.9, 2.85) -- (lmem.north);
+  \node[tensoredge] at (12.2, 2.85) {$\mathbf{v}_t$: [B, n\_h, d\_v]};
+
+  % 5. Projections -> k_t (exits proj.east -> rises at x = 8.25 into fpred.west)
+  \draw[dlarrow]
+    ($(proj.east)+(0,0.32)$) -- (8.25, -0.53) |- (fpred.west);
+  \node[tensoredge] at (8.25, 0.85) {$\mathbf{k}_t$: [B, n\_h, d\_k]};
+
+  % 6. Projections -> eta_t, alpha_t (bottom-inner rail at y = -2.12 into wupd.south)
+  \draw[dlarrow]
+    ($(proj.south)+(0.35,0)$) |- (15.9, -2.12) -- (wupd.south);
+  \node[tensoredge] at (10.5, -2.12) {$\eta_t, \alpha_t$: [B, n\_h, 1]};
+
+  % 7. Projections -> q_t (lowest rail at y = -3.15 into readout.south)
+  \draw[dlarrow]
+    ($(proj.south)+(-0.35,0)$) |- (20.6, -3.15) -- (readout.south);
+  \node[tensoredge] at (13.3, -3.15) {$\mathbf{q}_t$: [B, n\_h, d\_k]};
+
+  % 8. Inner loop core flow
+  \draw[dlarrow] (wprev.north) -- node[tensoredge, right, xshift=4pt] {[B, n\_h, d\_v, d\_k]} (fpred.south);
+  \draw[dlarrow] (fpred.east) -- node[tensoredge, above, yshift=3pt] {[B, n\_h, d\_v]} (lmem.west);
+  \draw[dlarrow] (lmem.east) -- (igrad.west);
+  \draw[dlarrow] (igrad.south) -- ++(0,-0.48) -| (wupd.north);
+  \node[tensoredge] at (18.4, 0.75) {$\mathbf{g}_t$};
+
+  \draw[dlarrow] (wprev.east) -- (wupd.west);
+  \draw[dlarrow] (wupd.east) -- node[tensoredge, above, yshift=3pt] {$\mathbf{W}_t$} (readout.west);
+
+  % 9. Recurrent state carry W_t -> W_{t-1}
+  \draw[dlarrow, draw=dlPurple, dashed, line width=0.95pt]
+    ($(wupd.east)+(0.42,0)$) |- (13.3, -1.68) -| (wprev.south);
+  \node[tensoredge, text=dlPurple] at (13.3, -1.68) {carry $\mathbf{W}_t \to t+1$};
+
+  % 10. Readout -> Outer Loss
+  \draw[dlarrow] (readout.east) -| (louter.south);
+  \node[tensoredge, anchor=north west] at (22.25, -1.02) {$\mathbf{o}_t$: [B, n\_h, T, d\_v]};
+
+  % 11. Outer Meta-Gradient Feedback along very bottom
+  \draw[dlbackarrow, line width=1.1pt]
+    (louter.east) -- ++(0.55,0) |- (12.5, -4.35) -| ($(theta.west)+(-0.6,0)$) -- (theta.west);
+  \node[tensoredge, text=dlCoral] at (12.5, -4.35)
+    {Meta-gradient $\nabla_{\boldsymbol{\theta}} \mathcal{L}_{\mathrm{outer}}$ (differentiating through inner-loop trajectory)};
+
+\end{tikzpicture}
+\end{document}

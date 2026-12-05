@@ -1,0 +1,229 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[node distance=0.45cm and 0.5cm]
+
+% =========================================================================
+% PANEL A: Interleaved Full-Attention Hybrid (Jamba / Gated DeltaNet-H)
+% =========================================================================
+\begin{scope}[local bounding box=panelA]
+  \node[dlcaption, font=\small\sffamily\bfseries, text=dlBlue] (titleA) at (0, 9.45)
+    {(a) Interleaved Full Hybrid ($r{:}1$)};
+  \node[font=\scriptsize\sffamily, text=dlGray] at (0, 9.02)
+    {Jamba / Gated DeltaNet-H};
+
+  % Bottom input
+  \node[font=\scriptsize\sffamily, text=dlSlate] (inA) at (0, 0.25)
+    {$\mathbf{u}^{(\ell)}$};
+
+  % Block 1: Rec + FFN
+  \node[dlblockTeal, minimum width=2.85cm, minimum height=0.68cm, font=\scriptsize\sffamily]
+    (recA1) at (0, 1.40) {Gated DeltaNet / SSM\\[-1pt]\tiny Fixed state $\mathbf{S}^{(\ell+1)}$};
+  \node[dlblockAmber, minimum width=2.85cm, minimum height=0.52cm, font=\scriptsize\sffamily]
+    (ffnA1) at (0, 2.42) {FFN / Sparse MoE};
+
+  % Ellipsis showing r fixed-state layers
+  \node[font=\small\bfseries, text=dlTeal] (dotsA) at (0, 3.28) {$\vdots$};
+  \node[font=\scriptsize\sffamily, text=dlTeal, right=0.14cm of dotsA]
+    {$r$ layers};
+
+  % Block r: Rec + FFN
+  \node[dlblockTeal, minimum width=2.85cm, minimum height=0.68cm, font=\scriptsize\sffamily]
+    (recAr) at (0, 4.25) {Gated DeltaNet / SSM\\[-1pt]\tiny Fixed state $\mathbf{S}^{(\ell+r)}$};
+  \node[dlblockAmber, minimum width=2.85cm, minimum height=0.52cm, font=\scriptsize\sffamily]
+    (ffnAr) at (0, 5.27) {FFN / Sparse MoE};
+
+  % Block r+1: Full Attention + FFN
+  \node[dlblock, minimum width=2.85cm, minimum height=0.72cm, font=\scriptsize\sffamily]
+    (attnA) at (0, 6.45) {\textbf{Full Causal GQA}\\[-1pt]\tiny Exact global retrieval};
+  \node[dlblockAmber, minimum width=2.85cm, minimum height=0.52cm, font=\scriptsize\sffamily]
+    (ffnAtop) at (0, 7.50) {FFN / Sparse MoE};
+
+  % Top output
+  \node[font=\scriptsize\sffamily, text=dlSlate] (outA) at (0, 8.48)
+    {$\mathbf{u}^{(\ell+r+1)}$};
+
+  % Vertical residual stream arrows
+  \draw[dlresarrow] (inA) -- (recA1) node[midway, right=2pt, tensoredge] {[B,T,d]};
+  \draw[dlresarrow] (recA1) -- (ffnA1);
+  \draw[dlresarrow] (ffnA1) -- (dotsA);
+  \draw[dlresarrow] (dotsA) -- (recAr);
+  \draw[dlresarrow] (recAr) -- (ffnAr);
+  \draw[dlresarrow] (ffnAr) -- (attnA);
+  \draw[dlresarrow] (attnA) -- (ffnAtop);
+  \draw[dlresarrow] (ffnAtop) -- (outA) node[midway, right=2pt, tensoredge] {[B,T,d]};
+
+  % Side state/KV annotations
+  \node[font=\tiny\ttfamily, text=dlTeal, align=center] (stA) at (-2.55, 4.25)
+    {State\\{[B,n\_h,d\_v,d\_k]}};
+  \draw[dlarrow, dlTeal, dashed] (stA.east) -- (recAr.west);
+
+  \node[font=\tiny\ttfamily, text=dlBlue, align=center] (kvA) at (-2.55, 6.45)
+    {KV Cache\\{[B,n\_kv,T,d\_k]}};
+  \draw[dlarrow, dlBlue, dashed] (kvA.east) -- (attnA.west);
+
+  % Macro-block brace on right (pushed cleanly clear of labels)
+  \draw[decorate, decoration={brace, amplitude=5pt, raise=3pt}, dlGray, line width=0.8pt]
+    (1.78, 7.80) -- (1.78, 1.00)
+    node[midway, right=8pt, font=\scriptsize\sffamily, text=dlSlate, align=left]
+    {$\times \frac{L}{r+1}$\\macro-\\blocks};
+
+  % Bottom summary box
+  \node[rectangle, rounded corners=3pt, draw=dlBlue!50, fill=dlBlueFill!60,
+        text width=4.9cm, align=center, font=\scriptsize\sffamily, inner sep=5pt, text=dlSlate]
+    (sumA) at (-0.20, -0.88)
+    {\textbf{KV Ratio:} $\frac{1}{r+1}\frac{n_{\mathrm{kv}}}{n_h}$ \quad\textbf{Scope:} Global $T$\\[2pt]
+     Distinct weights \& KV per attn layer};
+\end{scope}
+
+% =========================================================================
+% PANEL B: Shared-Attention Hybrid (Zamba pattern)
+% =========================================================================
+\begin{scope}[xshift=7.45cm, local bounding box=panelB]
+  \node[dlcaption, font=\small\sffamily\bfseries, text=dlPurple] (titleB) at (0.40, 9.45)
+    {(b) Shared-Attention Hybrid};
+  \node[font=\scriptsize\sffamily, text=dlGray] at (0.40, 9.02)
+    {Zamba (tied attention parameters)};
+
+  % Input embedding u^(0)
+  \node[font=\scriptsize\sffamily, text=dlSlate] (inB) at (-1.15, 0.25)
+    {$\mathbf{u}^{(0)}$};
+
+  % First SSM stack
+  \node[dlblockTeal, minimum width=2.25cm, minimum height=0.82cm, font=\scriptsize\sffamily]
+    (ssmB1) at (-1.15, 1.70) {SSM Stack 1\\[-1pt]\tiny $r$ Mamba blocks};
+
+  % Addition node 1
+  \node[dlop, minimum size=0.52cm, font=\scriptsize\bfseries] (addB1) at (-1.15, 3.45) {$+$};
+
+  % Second SSM stack
+  \node[dlblockTeal, minimum width=2.25cm, minimum height=0.82cm, font=\scriptsize\sffamily]
+    (ssmB2) at (-1.15, 5.15) {SSM Stack 2\\[-1pt]\tiny $r$ Mamba blocks};
+
+  % Addition node 2
+  \node[dlop, minimum size=0.52cm, font=\scriptsize\bfseries] (addB2) at (-1.15, 7.10) {$+$};
+
+  % Top output
+  \node[font=\scriptsize\sffamily, text=dlSlate] (outB) at (-1.15, 8.48)
+    {$\mathbf{u}^{(L)}$};
+
+  % Lightweight per-call linear projections (cleanly centered between spine and shared block)
+  \node[dlblockNeutral, minimum width=1.10cm, minimum height=0.46cm, font=\tiny\sffamily]
+    (proj1) at (0.58, 3.45) {Lin$_1$};
+  \node[dlblockNeutral, minimum width=1.10cm, minimum height=0.46cm, font=\tiny\sffamily]
+    (proj2) at (0.58, 7.10) {Lin$_2$};
+
+  % Shared Global Attention Module pushed further right for clear routing
+  \node[dlblockPurple, minimum width=2.40cm, minimum height=2.25cm, font=\scriptsize\sffamily]
+    (sharedAttn) at (2.80, 5.15) {\textbf{Shared Global}\\\textbf{Attention + MLP}\\[3pt]
+      \tiny Tied weights $\boldsymbol{\Theta}_{\mathrm{GSA}}$\\[-1pt]
+      \tiny Separate KV$_m$ per call};
+
+  % Main vertical residual spine
+  \draw[dlresarrow] (inB) -- (ssmB1);
+  \draw[dlresarrow] (ssmB1) -- (addB1);
+  \draw[dlresarrow] (addB1) -- (ssmB2);
+  \draw[dlresarrow] (ssmB2) -- (addB2);
+  \draw[dlresarrow] (addB2) -- (outB) node[midway, right=2pt, tensoredge] {[B,T,d]};
+
+  % Skip bus carrying u^(0) for concatenation [u^(l) || u^(0)]
+  \coordinate (bus0) at (-2.70, 0.25);
+  \draw[dlarrow, dlPurple, dashed] (inB.west) -- (bus0) -- (-2.70, 6.08) -- (-1.15, 6.08);
+  \draw[dlarrow, dlPurple, dashed] (-2.70, 2.58) -- (-1.15, 2.58);
+  \node[font=\tiny\sffamily, text=dlPurple, rotate=90] at (-2.94, 3.25)
+    {skip concat $\mathbf{u}^{(0)}$};
+
+  % Call 1 into shared attention and back via Lin_1
+  \draw[dlarrow, dlPurple] (-1.15, 2.58) -- (2.80, 2.58) -- (sharedAttn.south);
+  \node[tensoredge] at (0.65, 2.80) {[B,T,2d]};
+  \draw[dlarrow, dlPurple] (sharedAttn.west |- 0, 4.45) -- (1.38, 4.45) |- (proj1.east);
+  \draw[dlarrow, dlSlate] (proj1.west) -- (addB1.east);
+
+  % Call 2 into shared attention and back via Lin_2
+  \draw[dlarrow, dlPurple] (-1.15, 6.08) -- (1.60, 6.08)
+    node[midway, above=2pt, tensoredge] {[B,T,2d]};
+  \draw[dlarrow, dlPurple] (sharedAttn.north) -- (2.80, 7.10) -- (proj2.east);
+  \draw[dlarrow, dlSlate] (proj2.west) -- (addB2.east);
+
+  % KV cache note cleanly below call 1 wire
+  \node[font=\tiny\ttfamily, text=dlPurple, align=center] (kvB) at (2.80, 1.35)
+    {KV$_1,\dots,$KV$_M$\\{[M,B,n\_kv,T,d\_k]}};
+  \draw[dlarrow, dlPurple, dotted] (kvB.north) -- (2.80, 2.50);
+
+  % Bottom summary box
+  \node[rectangle, rounded corners=3pt, draw=dlPurple!50, fill=dlPurpleFill!60,
+        text width=5.6cm, align=center, font=\scriptsize\sffamily, inner sep=5pt, text=dlSlate]
+    (sumB) at (0.45, -0.88)
+    {\textbf{KV Ratio:} $\frac{M}{L}\frac{n_{\mathrm{kv}}}{n_h}$ \quad\textbf{Scope:} Global $T$\\[2pt]
+     Ties attn \emph{weights}, not per-depth KV states};
+\end{scope}
+
+% =========================================================================
+% PANEL C: Local-Window Hybrid (Samba / Griffin pattern)
+% =========================================================================
+\begin{scope}[xshift=15.05cm, local bounding box=panelC]
+  \node[dlcaption, font=\small\sffamily\bfseries, text=dlCoral] (titleC) at (0.45, 9.45)
+    {(c) Local-Window Hybrid};
+  \node[font=\scriptsize\sffamily, text=dlGray] at (0.45, 9.02)
+    {Samba / Griffin (bounded cache $W$)};
+
+  % Bottom input
+  \node[font=\scriptsize\sffamily, text=dlSlate] (inC) at (0, 0.25)
+    {$\mathbf{u}^{(\ell)}$};
+
+  % Rec layer 1
+  \node[dlblockTeal, minimum width=2.85cm, minimum height=0.68cm, font=\scriptsize\sffamily]
+    (recC1) at (0, 1.40) {Mamba / RG-LRU\\[-1pt]\tiny Global compressed state};
+  \node[dlblockAmber, minimum width=2.85cm, minimum height=0.52cm, font=\scriptsize\sffamily]
+    (ffnC1) at (0, 2.42) {Gated MLP};
+
+  % Rec layer 2
+  \node[dlblockTeal, minimum width=2.85cm, minimum height=0.68cm, font=\scriptsize\sffamily]
+    (recC2) at (0, 3.62) {Mamba / RG-LRU\\[-1pt]\tiny ($r{=}1$ Samba, $r{=}2$ Griffin)};
+  \node[dlblockAmber, minimum width=2.85cm, minimum height=0.52cm, font=\scriptsize\sffamily]
+    (ffnC2) at (0, 4.64) {Gated MLP};
+
+  % Sliding Window Attention
+  \node[dlblockCoral, minimum width=2.85cm, minimum height=0.78cm, font=\scriptsize\sffamily]
+    (swaC) at (0, 5.95) {\textbf{Sliding-Window Attn}\\[-1pt]\tiny Local window $W$ (+ sinks)};
+  \node[dlblockAmber, minimum width=2.85cm, minimum height=0.52cm, font=\scriptsize\sffamily]
+    (ffnC3) at (0, 7.12) {Gated MLP};
+
+  % Top output
+  \node[font=\scriptsize\sffamily, text=dlSlate] (outC) at (0, 8.48)
+    {$\mathbf{u}^{(\ell+r+1)}$};
+
+  % Arrows
+  \draw[dlresarrow] (inC) -- (recC1) node[midway, right=2pt, tensoredge] {[B,T,d]};
+  \draw[dlresarrow] (recC1) -- (ffnC1);
+  \draw[dlresarrow] (ffnC1) -- (recC2);
+  \draw[dlresarrow] (recC2) -- (ffnC2);
+  \draw[dlresarrow] (ffnC2) -- (swaC);
+  \draw[dlresarrow] (swaC) -- (ffnC3);
+  \draw[dlresarrow] (ffnC3) -- (outC) node[midway, right=2pt, tensoredge] {[B,T,d]};
+
+  % Ring buffer annotation
+  \node[font=\tiny\ttfamily, text=dlCoral, align=center] (ringC) at (2.68, 5.95)
+    {Ring Buffer\\{[B,n\_kv,W,d\_k]}};
+  \draw[dlarrow, dlCoral, dashed] (ringC.west) -- (swaC.east);
+
+  % Recurrent state annotation
+  \node[font=\tiny\ttfamily, text=dlTeal, align=center] (stC) at (2.68, 1.40)
+    {Fixed State\\{[B,n\_h,d\_v,d\_k]}};
+  \draw[dlarrow, dlTeal, dashed] (stC.west) -- (recC1.east);
+
+  % Bottom summary box (strictly 2 lines matching Panels A and B)
+  \node[rectangle, rounded corners=3pt, draw=dlCoral!50, fill=dlCoralFill!60,
+        text width=5.9cm, align=center, font=\scriptsize\sffamily, inner sep=5pt, text=dlSlate]
+    (sumC) at (0.65, -0.88)
+    {\textbf{KV Ratio:} $\frac{W}{(r+1)T}\frac{n_{\mathrm{kv}}}{n_h}\!\to\! 0$ \;\;\textbf{Scope:} Local $W$\\[2pt]
+     Strictly $O(1)$ memory for $T \gg W$; no long lookup};
+\end{scope}
+
+% Subtle vertical dividers between panels
+\draw[dlLightGray, line width=0.8pt, dashed] (3.62, -1.48) -- (3.62, 9.75);
+\draw[dlLightGray, line width=0.8pt, dashed] (12.18, -1.48) -- (12.18, 9.75);
+
+\end{tikzpicture}
+\end{document}

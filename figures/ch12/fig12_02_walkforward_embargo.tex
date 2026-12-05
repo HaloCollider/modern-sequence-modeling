@@ -1,0 +1,150 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[
+  lbl/.style={font=\footnotesize\sffamily\bfseries, text=dlSlate},
+  note/.style={font=\scriptsize\sffamily, text=dlSlate}
+]
+  % =========================================================================
+  % Main Time Axis Header (generous clearance above tick labels)
+  % =========================================================================
+  \node[lbl, anchor=west] at (0, 6.75)
+    {(a) Strictly Causal Walk-Forward Folds Across a Pooled Panel $[N, T_{\mathrm{total}}, C]$};
+  \draw[->, dlSlate, line width=0.95pt] (1.45, 5.75) -- (15.0, 5.75)
+    node[right, font=\footnotesize\sffamily\bfseries, text=dlSlate] {$t$};
+
+  % Vertical reference cutoffs for Fold k
+  \draw[dlLightGray, dashed, line width=0.7pt] (6.35, 5.75) -- (6.35, 3.25);
+  \draw[dlLightGray, dashed, line width=0.7pt] (7.35, 5.75) -- (7.35, 3.25);
+  \draw[dlLightGray, dashed, line width=0.7pt] (8.25, 5.75) -- (8.25, 3.25);
+  \draw[dlLightGray, dashed, line width=0.7pt] (11.00, 5.75) -- (11.00, 3.25);
+
+  % Time tick labels along top axis
+  \foreach \x/\lab in {1.55/$1$, 6.35/$t_k^{\mathrm{tr}}-H$, 7.35/$t_k^{\mathrm{tr}}$, 8.25/$t_k^{\mathrm{val}}$, 11.00/$t_k^{\mathrm{end}}$, 14.15/$t_{k+1}^{\mathrm{end}}$} {
+    \draw[dlSlate, line width=0.75pt] (\x, 5.66) -- (\x, 5.84);
+    \node[font=\scriptsize\sffamily, text=dlSlate, above=4pt] at (\x, 5.84) {\lab};
+  }
+
+  % =========================================================================
+  % Fold k Track
+  % =========================================================================
+  \node[lbl, anchor=east] at (1.30, 4.84) {Fold $k$};
+
+  % Train window: x = 1.55 to 6.35
+  \filldraw[fill=dlBlueFill, draw=dlBlue, line width=0.85pt, rounded corners=2pt]
+    (1.55, 4.46) rectangle (6.35, 5.22);
+  \node[note, align=center] at (3.95, 4.84)
+    {\textbf{Training Window}\\targets $\mathbf{y}_{t+1:t+H} \le t_k^{\mathrm{tr}}$};
+
+  % Purge gap of width H: x = 6.35 to 7.35
+  \filldraw[fill=dlCoralFill, draw=dlCoral, line width=0.85pt, rounded corners=2pt]
+    (6.35, 4.46) rectangle (7.35, 5.22);
+  \node[font=\scriptsize\sffamily\bfseries, text=dlCoral, align=center] at (6.85, 4.84) {Purge\\$H$};
+
+  % Embargo gap of width E: x = 7.35 to 8.25
+  \filldraw[fill=dlAmberFill, draw=dlAmber, line width=0.85pt, rounded corners=2pt]
+    (7.35, 4.46) rectangle (8.25, 5.22);
+  \node[font=\scriptsize\sffamily\bfseries, text=dlAmber, align=center] at (7.80, 4.84) {Emb.\\$E$};
+
+  % Validation window: x = 8.25 to 11.00
+  \filldraw[fill=dlTealFill, draw=dlTeal, line width=0.85pt, rounded corners=2pt]
+    (8.25, 4.46) rectangle (11.00, 5.22);
+  \node[note, align=center] at (9.625, 4.84) {\textbf{Validation Fold $k$}\\$[N, T_{\mathrm{val}}, C]$};
+
+  % Held-out future for Fold k
+  \filldraw[fill=dlSlateFill, draw=dlLightGray, dashed, line width=0.75pt, rounded corners=2pt]
+    (11.00, 4.46) rectangle (14.65, 5.22);
+  \node[font=\scriptsize\sffamily, text=dlGray] at (12.825, 4.84) {Held-out future};
+
+  % Causal State Warm-up Bar underneath Fold k (generous left/right padding)
+  \filldraw[fill=dlPurpleFill, draw=dlPurple, line width=0.85pt, rounded corners=2pt]
+    (2.85, 3.58) rectangle (8.25, 4.08);
+  \node[font=\scriptsize\sffamily, text=dlPurple] at (5.55, 3.83)
+    {Read-only causal warm-up $W_{\mathrm{warm}}$ (no grad)};
+  % Arrow passing warmed state S_t and causal stats into Validation Fold k
+  \draw[->, dlPurple, line width=1.1pt, rounded corners=3pt]
+    (8.25, 3.83) -- (9.10, 3.83) -- (9.10, 4.44);
+  \node[tensoredge, anchor=west] at (9.28, 3.83)
+    {$\mathbf{S}_t\text{:}\,[N,n_h,d_v,d_k],\ (\hat{\boldsymbol{\mu}}_t,\hat{\boldsymbol{\sigma}}_t)$};
+
+  % =========================================================================
+  % Fold k+1 Track
+  % =========================================================================
+  \node[lbl, anchor=east] at (1.30, 2.52) {Fold $k+1$};
+
+  % Expanded Train window: x = 1.55 to 9.50
+  \filldraw[fill=dlBlueFill, draw=dlBlue, line width=0.85pt, rounded corners=2pt]
+    (1.55, 2.14) rectangle (9.50, 2.90);
+  \node[note, align=center] at (5.525, 2.52)
+    {\textbf{Expanded Training Window} (step $+\Delta_{\mathrm{fold}}$)\\parameters re-estimated $\boldsymbol{\theta}_{k+1}^*$};
+
+  % Purge gap H: x = 9.50 to 10.50
+  \filldraw[fill=dlCoralFill, draw=dlCoral, line width=0.85pt, rounded corners=2pt]
+    (9.50, 2.14) rectangle (10.50, 2.90);
+  \node[font=\scriptsize\sffamily\bfseries, text=dlCoral, align=center] at (10.00, 2.52) {Purge\\$H$};
+
+  % Embargo E: x = 10.50 to 11.40
+  \filldraw[fill=dlAmberFill, draw=dlAmber, line width=0.85pt, rounded corners=2pt]
+    (10.50, 2.14) rectangle (11.40, 2.90);
+  \node[font=\scriptsize\sffamily\bfseries, text=dlAmber, align=center] at (10.95, 2.52) {Emb.\\$E$};
+
+  % Validation window k+1: x = 11.40 to 14.15
+  \filldraw[fill=dlTealFill, draw=dlTeal, line width=0.85pt, rounded corners=2pt]
+    (11.40, 2.14) rectangle (14.15, 2.90);
+  \node[note, align=center] at (12.775, 2.52) {\textbf{Validation Fold $k+1$}\\$[N, T_{\mathrm{val}}, C]$};
+
+  % Warm-up bar for Fold k+1 (generous padding)
+  \filldraw[fill=dlPurpleFill, draw=dlPurple, line width=0.85pt, rounded corners=2pt]
+    (7.05, 1.38) rectangle (11.40, 1.86);
+  \node[font=\scriptsize\sffamily, text=dlPurple] at (9.225, 1.62)
+    {Read-only causal warm-up $W_{\mathrm{warm}}$};
+  \draw[->, dlPurple, line width=1.05pt, rounded corners=3pt]
+    (11.40, 1.62) -- (12.15, 1.62) -- (12.15, 2.12);
+
+  % =========================================================================
+  % Bottom Detail Panels: Horizon-Overlap Leakage & Synchronous Panel Cutoff
+  % =========================================================================
+  \draw[dlLightGray, line width=0.8pt] (0, 0.96) -- (15.0, 0.96);
+
+  % Left sub-box: Horizon Overlap Mechanism
+  \node[lbl, anchor=west] at (0, 0.58) {(b) Horizon-Overlap Purge Rule ($t + H \le t_k^{\mathrm{tr}}$)};
+  \draw[draw=dlLightGray, fill=dlSlateFill!50, rounded corners=4pt, line width=0.75pt]
+    (0, -1.95) rectangle (7.45, 0.30);
+
+  % Cutoff line inside box (b)
+  \draw[dlCoral, dashed, line width=1.0pt] (4.70, -1.80) -- (4.70, 0.18);
+  \node[font=\scriptsize\sffamily\bfseries, text=dlCoral, anchor=west] at (4.80, 0.04) {Cutoff $t_k^{\mathrm{tr}}$};
+
+  % Valid training sample
+  \filldraw[fill=dlBlue, draw=dlBlue] (1.30, -0.45) circle (2.4pt);
+  \draw[->, dlBlue, line width=1.15pt] (1.38, -0.45) -- (4.42, -0.45);
+  \node[font=\scriptsize\sffamily, text=dlBlue, anchor=east] at (1.20, -0.45) {Valid $t$};
+  \node[font=\scriptsize\sffamily, text=dlBlue, above=3pt] at (2.90, -0.45) {label $\mathbf{y}_{t+1:t+H}$ inside train};
+
+  % Leaking sample (must be purged)
+  \filldraw[fill=dlCoral, draw=dlCoral] (2.90, -1.18) circle (2.4pt);
+  \draw[->, dlCoral, line width=1.15pt] (2.98, -1.18) -- (6.20, -1.18);
+  \node[font=\scriptsize\sffamily, text=dlCoral, anchor=east] at (2.80, -1.18) {Purged $t'$};
+  \node[font=\scriptsize\sffamily, text=dlCoral, anchor=west] at (4.82, -1.55) {target crosses $t_k^{\mathrm{tr}}$};
+
+  % Right sub-box: Cross-Entity Synchronous Cutoff & Causal Normalization
+  \node[lbl, anchor=west] at (7.85, 0.58) {(c) Cross-Entity Synchronous Cutoff and Normalization};
+  \draw[draw=dlLightGray, fill=dlSlateFill!50, rounded corners=4pt, line width=0.75pt]
+    (7.85, -1.95) rectangle (15.0, 0.30);
+
+  % Three entities synchronized at cutoff
+  \draw[dlTeal, dashed, line width=1.0pt] (11.55, -1.80) -- (11.55, 0.18);
+  \node[font=\scriptsize\sffamily\bfseries, text=dlTeal, anchor=west] at (11.65, 0.04) {Shared $t_k^{\mathrm{tr}}$};
+
+  \foreach \y/\ent in {-0.30/Entity $1$, -0.78/Entity $i$, -1.26/Entity $N$} {
+    \node[font=\scriptsize\sffamily, text=dlSlate, anchor=east] at (9.18, \y) {\ent};
+    \draw[dlBlue, line width=2.2pt] (9.28, \y) -- (11.50, \y);
+    \draw[dlTeal!70, dotted, line width=1.8pt] (11.62, \y) -- (14.65, \y);
+  }
+  % Forbidden diagonal arrow crossed out
+  \draw[->, dlCoral, dashed, line width=0.95pt] (13.20, -0.34) -- (10.90, -0.76);
+  \node[font=\scriptsize\sffamily\bfseries, text=dlCoral, fill=white, inner sep=2pt, anchor=east]
+    at (14.84, -1.67) {Forbidden: $j(t') \to i(t),\ t' > t$};
+\end{tikzpicture}
+\end{document}

@@ -1,0 +1,104 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}
+  \begin{loglogaxis}[
+    dlplot,
+    width=12.4cm,
+    height=7.0cm,
+    xmin=0.2, xmax=1600,
+    ymin=0.5, ymax=2400,
+    xlabel={Arithmetic Intensity $I$ (FLOPs / byte)},
+    ylabel={Attainable Performance $P$ (TFLOP/s)},
+    xtick={0.25, 1, 4, 16, 64, 256, 1024},
+    xticklabels={$0.25$, $1$, $4$, $16$, $64$, $256$, $1024$},
+    ytick={1, 10, 67, 100, 300, 989},
+    yticklabels={$1$, $10$, $67$, $100$, $300$, $989$},
+    legend style={
+      at={(0.5,-0.18)},
+      anchor=north,
+      legend columns=2,
+      column sep=12pt,
+      row sep=3pt,
+      font=\scriptsize\sffamily,
+      fill=white,
+      draw=dlLightGray,
+      rounded corners=3pt,
+      inner sep=5pt
+    },
+    legend cell align=left
+  ]
+
+    % --- Shaded memory-bandwidth-bound region ---
+    \addplot[draw=none, fill=dlSlateFill, fill opacity=0.45, forget plot]
+      coordinates {(0.2, 0.5) (295.2, 0.5) (295.2, 989) (0.2, 0.67)} -- cycle;
+
+    % --- H100 BF16 Tensor Core Roofline (3.35 TB/s HBM3, 989 TFLOP/s BF16 TC) ---
+    \addplot[dlBlue, line width=1.65pt, domain=0.2:295.2, samples=2] {3.35 * x};
+    \addlegendentry{H100 BF16 Tensor Core Roof ($989$ TFLOP/s, $3.35$ TB/s)}
+    \addplot[dlBlue, line width=1.65pt, domain=295.2:1600, samples=2, forget plot] {989};
+
+    % --- H100 FP32 SIMT Vector Roofline (67 TFLOP/s) ---
+    \addplot[dlCoral, dashed, line width=1.3pt, domain=20.0:1600, samples=2] {67};
+    \addlegendentry{H100 FP32 SIMT Vector Roof ($67$ TFLOP/s)}
+
+    % --- Vertical ridge-point guide lines ---
+    \draw[dlBlue!55, dotted, line width=0.85pt] (axis cs:295.2, 0.5) -- (axis cs:295.2, 989);
+    \node[font=\scriptsize\sffamily, text=dlBlue, anchor=west, align=left]
+      at (axis cs:325, 14) {BF16 TC ridge\\$I^* = 295$};
+
+    \draw[dlCoral!55, dotted, line width=0.8pt] (axis cs:20.0, 0.5) -- (axis cs:20.0, 67);
+    \node[font=\scriptsize\sffamily, text=dlCoral, anchor=west]
+      at (axis cs:23.5, 40) {SIMT ridge $I_{\mathrm{SIMT}}^* = 20$};
+
+    % --- HBM3 slope label cleanly positioned above slope line ---
+    \node[font=\scriptsize\sffamily\bfseries, text=dlSlate, rotate=30]
+      at (axis cs:1.85, 10.2) {HBM3 Bandwidth ($3.35$ TB/s)};
+
+    % --- Operating Point 1: Materialized Blelloch Prefix Scan ---
+    \addplot[only marks, mark=square*, mark size=3.4pt, color=dlCoral]
+      coordinates {(0.50, 1.68)};
+    \addlegendentry{Blelloch Prefix Scan (HBM states, $I \approx 0.5$)}
+    \node[font=\scriptsize\sffamily, text=dlCoral, align=left, anchor=west]
+      at (axis cs:0.68, 1.35) {Blelloch Scan\\($0.5$ FLOPs/B, $1.7$ TFLOP/s)};
+
+    % --- Operating Point 2: SRAM-Fused Selective Scan (Mamba-1, N_s=16, SIMT) ---
+    \addplot[only marks, mark=diamond*, mark size=3.9pt, color=dlAmber]
+      coordinates {(12.0, 40.2)};
+    \addlegendentry{SRAM-Fused Scan (SIMT vector, $N_s = 16$)}
+    \node[font=\scriptsize\sffamily, text=dlAmber, align=right, anchor=east]
+      at (axis cs:8.0, 74.0) {SRAM-Fused Scan\\(SIMT-capped)};
+    \draw[dlAmber!75, thin] (axis cs:8.2, 62.0) -- (axis cs:11.2, 43.5);
+
+    % --- Trajectory: Chunkwise Dual Matmul (d_k = d_v = 128, BF16 TC, checkpointed state) ---
+    \addplot[dlTeal, line width=1.5pt, mark=*, mark size=3.1pt, mark options={fill=dlTeal}]
+      coordinates {(14.4, 48.2) (48.0, 160.8) (85.3, 285.9)};
+    \addlegendentry{Chunkwise Dual Form ($B_c \in \{16, 64, 128\}$)}
+
+    % Clean non-overlapping labels for B_c = 16, 64, 128
+    \node[font=\scriptsize\sffamily\bfseries, text=dlTeal, anchor=north west]
+      at (axis cs:15.2, 22.0) {$B_c = 16$};
+    \draw[dlTeal!70, thin] (axis cs:15.4, 27.5) -- (axis cs:14.6, 42.5);
+
+    \node[font=\scriptsize\sffamily\bfseries, text=dlTeal, anchor=south east]
+      at (axis cs:42.0, 178.0) {$B_c = 64$};
+    \node[font=\scriptsize\sffamily\bfseries, text=dlTeal, anchor=north west]
+      at (axis cs:92.0, 260.0) {$B_c = 128$};
+
+    % --- Operating Point 4: Fused Chunkwise Fwd+Bwd (B_c = 128) ---
+    \addplot[only marks, mark=triangle*, mark size=3.9pt, color=dlPurple]
+      coordinates {(192.0, 643.2)};
+    \addlegendentry{Fused Chunkwise Fwd+Bwd ($B_c = 128$)}
+    \node[font=\scriptsize\sffamily, text=dlPurple, align=right, anchor=east]
+      at (axis cs:152.0, 740.0) {Fused Chunkwise\\Fwd+Bwd ($B_c = 128$)};
+
+    % --- Regime labels cleanly centered at top ---
+    \node[font=\scriptsize\sffamily\bfseries, text=dlSlate]
+      at (axis cs:4.5, 1650) {HBM Bandwidth-Bound Regime};
+    \node[font=\scriptsize\sffamily\bfseries, text=dlBlue]
+      at (axis cs:680, 1650) {Compute-Bound};
+
+  \end{loglogaxis}
+\end{tikzpicture}
+\end{document}

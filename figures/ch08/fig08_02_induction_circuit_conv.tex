@@ -1,0 +1,131 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}
+
+% =========================================================================
+% TOP TITLE & INPUT SEQUENCE TIMELINE
+% =========================================================================
+\node[dlcaption, font=\small\sffamily\bfseries] (seqTitle) at (7.85, 8.35)
+  {Single-Layer Induction Circuit via Causal Depthwise Conv1d ($k=4$) and Matrix State $\mathbf{S}_t$};
+
+% Token boxes along top timeline (wide generous spacing)
+\node[dlblockNeutral, minimum width=1.10cm, minimum height=0.62cm, font=\scriptsize\sffamily]
+  (tok0) at (0.55, 7.20) {$\dots$};
+\node[dlblockAmber, minimum width=1.55cm, minimum height=0.62cm, font=\scriptsize\sffamily]
+  (tokjm1) at (2.45, 7.20) {$\mathbf{u}_{j-1} = \mathbf{e}_A$};
+\node[dlblockTeal, minimum width=1.55cm, minimum height=0.62cm, font=\scriptsize\sffamily]
+  (tokj) at (4.85, 7.20) {$\mathbf{u}_{j} = \mathbf{e}_B$};
+\node[dlblockNeutral, minimum width=2.40cm, minimum height=0.62cm, font=\scriptsize\sffamily]
+  (tokmid) at (8.45, 7.20) {$\dots\;\text{lag }\Delta t\;\dots$};
+\node[dlblockAmber, minimum width=1.55cm, minimum height=0.62cm, font=\scriptsize\sffamily]
+  (tokt) at (12.05, 7.20) {$\mathbf{u}_{t} = \mathbf{e}_A$};
+\node[dlblock, minimum width=1.75cm, minimum height=0.62cm, font=\scriptsize\sffamily]
+  (tokhat) at (14.65, 7.20) {$\hat{\mathbf{y}}_{t+1} = \mathbf{e}_B$};
+
+% Position labels above token boxes
+\node[font=\tiny\sffamily, text=dlGray, above=2pt of tokjm1] {step $j{-}1$};
+\node[font=\tiny\sffamily, text=dlGray, above=2pt of tokj] {step $j$ (write)};
+\node[font=\tiny\sffamily, text=dlGray, above=2pt of tokt] {step $t$ (trigger)};
+\node[font=\tiny\sffamily, text=dlBlue, above=2pt of tokhat] {predicted next};
+
+\draw[dlarrow] (tok0) -- (tokjm1);
+\draw[dlarrow] (tokjm1) -- (tokj);
+\draw[dlarrow] (tokj) -- (tokmid);
+\draw[dlarrow] (tokmid) -- (tokt);
+\draw[dlarrow, dlBlue, dashed] (tokt) -- (tokhat);
+
+% =========================================================================
+% PHASE 1 (LEFT): Write Phase at Step j (Key Conv1d + Value Conv1d -> Outer Product)
+% =========================================================================
+\node[dlblockAmber, minimum width=2.80cm, minimum height=0.95cm, font=\scriptsize\sffamily]
+  (convK) at (1.55, 4.70) {\textbf{Key Conv1d} ($k{=}4$)\\[-1pt]\tiny tap $\delta{=}1$: $w_1^{(k)}{=}1,\;w_{\delta\neq 1}^{(k)}{=}0$};
+
+\node[dlblockTeal, minimum width=2.80cm, minimum height=0.95cm, font=\scriptsize\sffamily]
+  (convV) at (4.85, 4.70) {\textbf{Value Conv1d} ($k{=}4$)\\[-1pt]\tiny tap $\delta{=}0$: $w_0^{(v)}{=}1,\;w_{\delta>0}^{(v)}{=}0$};
+
+% Clean routed wires from timeline into Conv1d blocks (labels above dashed group)
+\draw[dlarrow, dlAmber, line width=1.05pt]
+  (tokjm1.south) -- (2.45, 6.22) -- (1.55, 6.22) -- (convK.north);
+\node[font=\tiny\sffamily, text=dlAmber, fill=white, inner sep=1.5pt]
+  at (1.55, 6.45) {lag-1 tap ($\mathbf{u}_{j-1}$)};
+
+\draw[dlarrow, dlGray, dotted, line width=0.8pt]
+  (tokj.south) -- (4.85, 6.00) -- (2.30, 6.00) -- (2.30, 5.18);
+
+\draw[dlarrow, dlTeal, line width=1.05pt]
+  (tokj.south) -- (convV.north);
+\node[font=\tiny\sffamily, text=dlTeal, fill=white, inner sep=1.5pt]
+  at (5.75, 6.25) {lag-0 tap ($\mathbf{u}_{j}$)};
+
+% Outer product node cleanly below and between convK and convV
+\node[dlop, minimum size=0.72cm] (outer) at (3.20, 2.55) {$\otimes$};
+\node[font=\scriptsize\sffamily, text=dlSlate] (outerLbl) at (3.20, 1.82)
+  {$\mathbf{v}_j \mathbf{k}_j^\top = \mathbf{e}_B \mathbf{e}_A^\top$};
+
+% Key enters outer.west; Value enters outer.north (keeping outer.east completely free!)
+\draw[dlarrow, dlAmber] (convK.south) |- (outer.west)
+  node[pos=0.28, left=3pt, tensoredge] {$\mathbf{k}_j=\mathbf{e}_A$};
+\draw[dlarrow, dlTeal] (convV.south) -- (4.85, 3.45) -- (3.20, 3.45) -- (outer.north)
+  node[pos=0.10, right=3pt, tensoredge] {$\mathbf{v}_j=\mathbf{e}_B$};
+
+% =========================================================================
+% PHASE 2 (CENTER): Recurrent Matrix State Storage (outside both dashed groups)
+% =========================================================================
+\node[dlblockTeal, minimum width=3.45cm, minimum height=1.35cm, font=\scriptsize\sffamily]
+  (state) at (8.95, 2.55) {\textbf{Recurrent State $\mathbf{S}_t$}\\[2pt]
+    $\mathbf{S}_t = \mathbf{S}_{t-1}\mathbf{A}_t + \beta_t \mathbf{v}_t \mathbf{k}_t^\top$\\[2pt]
+    \tiny stores $\alpha^{t-j}\,\mathbf{e}_B \mathbf{e}_A^\top$ ($0$ lag-buffer rank)};
+
+\node[tensoredge, below=3pt of state] (stateShape) {[B, n\_h, d\_v, d\_k]};
+
+\draw[dlresarrow, dlTeal] (outer.east) -- (state.west)
+  node[pos=0.42, above=3pt, font=\scriptsize\sffamily, text=dlTeal] {write};
+
+% =========================================================================
+% PHASE 3 (RIGHT): Readout at Step t (Query Conv1d -> Linear Readout)
+% =========================================================================
+\node[dlblockAmber, minimum width=2.80cm, minimum height=0.95cm, font=\scriptsize\sffamily]
+  (convQ) at (13.30, 4.70) {\textbf{Query Conv1d} ($k{=}4$)\\[-1pt]\tiny tap $\delta{=}0$: $w_0^{(q)}{=}1,\;w_{\delta>0}^{(q)}{=}0$};
+
+\draw[dlarrow, dlAmber, line width=1.05pt]
+  (tokt.south) -- (12.05, 6.18) -- (13.30, 6.18) -- (convQ.north);
+\node[font=\tiny\sffamily, text=dlAmber, fill=white, inner sep=1.5pt]
+  at (13.35, 6.45) {lag-0 tap ($\mathbf{u}_{t}$)};
+
+% Matrix-vector contraction readout directly below Query Conv1d
+\node[dlblock, minimum width=2.80cm, minimum height=1.22cm, font=\scriptsize\sffamily]
+  (readout) at (13.30, 2.55) {\textbf{Linear Readout}\\[2pt]
+    $\mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t \propto \mathbf{e}_B$\\[2pt]
+    \tiny exact $A \mapsto B$ retrieval};
+
+% Straight vertical query edge + straight horizontal state edge
+\draw[dlresarrow] (state.east) -- (readout.west);
+\draw[dlarrow, dlAmber] (convQ.south) -- (readout.north)
+  node[midway, right=3pt, tensoredge] {$\mathbf{q}_t=\mathbf{e}_A$};
+
+% Clean output bus on far right returning to predicted token (well clear of title)
+\draw[dlresarrow] (readout.east) -- (15.95, 2.55) -- (15.95, 7.20) -- (tokhat.east);
+\node[tensoredge, rotate=90] at (16.28, 4.85) {[B, n\_h, T, d\_v]};
+
+% Grouping boxes cleanly enclosing Write vs Read phases
+\begin{scope}[on background layer]
+  \node[dlgroup, draw=dlTeal!70, fill=dlTealFill!35, fit=(convK) (convV) (outer) (outerLbl),
+        inner sep=8pt, label={[font=\scriptsize\sffamily\bfseries, text=dlTeal, label distance=3pt]below:Step $j$: Shift-and-Bind Write}] {};
+  \node[dlgroup, draw=dlBlue!70, fill=dlBlueFill!35, fit=(convQ) (readout),
+        inner sep=8pt, label={[font=\scriptsize\sffamily\bfseries, text=dlBlue, label distance=3pt]below:Step $t$: Triggered Recall}] {};
+\end{scope}
+
+% =========================================================================
+% BOTTOM CONTRAST BAR: What Breaks When Short Conv1d Is Ablated
+% =========================================================================
+\node[rectangle, rounded corners=4pt, draw=dlCoral, fill=dlCoralFill, line width=0.85pt,
+      text width=15.6cm, align=left, font=\scriptsize\sffamily, inner sep=7pt, text=dlSlate]
+  (ablation) at (8.05, -0.05)
+  {\textbf{\color{dlCoral}Ablating Short Conv1d:} Without local delay taps, $\mathbf{k}_j = \mathbf{W}_K\mathbf{u}_j$ and $\mathbf{v}_j = \mathbf{W}_V\mathbf{u}_j$ depend solely on $\mathbf{u}_j = \mathbf{e}_B$.
+   A single recurrent layer can only write self-associations $\mathbf{e}_B \mathbf{e}_B^\top$ and cannot form the cross-step binding $\mathbf{e}_B \mathbf{e}_A^\top$.
+   Recovering induction without Conv1d requires spending an entire prior layer (and recurrent state rank) solely to act as a lag-1 shift register.};
+
+\end{tikzpicture}
+\end{document}

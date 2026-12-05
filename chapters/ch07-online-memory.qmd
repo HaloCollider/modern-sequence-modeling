@@ -1,0 +1,761 @@
+# Memory as Online Optimization {#sec-ch07}
+
+A fixed-size recurrent state $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ updated by the delta rule resolves additive key interference within a $d_k$-dimensional linear subspace, yet leaves three structural constraints intact: the inner predictor remains strictly linear in the query, every update takes a memoryless first-order step along a single instantaneous key, and anisotropic key correlations slow convergence in proportion to the input covariance condition number. Lifting the recurrent state from a passive associative matrix to the parameter vector of an adaptive inner model trained online during inference generalizes the sequence operators of @sec-ch04 through @sec-ch06 into a coherent framework of test-time optimization. Every state update becomes a step of an online estimation algorithm—stochastic gradient descent, momentum-accelerated descent, or second-order recursive least squares—wrapped inside an outer meta-learning loop that trains the feature projections, initialization, and learning-rate schedules across sequences.
+
+This reformulation resolves the compression bottleneck in two orthogonal directions and closes the theoretical loop back to @sec-ch01. First, replacing linear inner predictors with multi-layer neural networks lifts associative capacity beyond the rank-$d_k$ linear subspace bound, while adding momentum accumulators yields damped second-order temporal dynamics with complex-conjugate spectral modes. Second, replacing first-order least mean squares with exponentially weighted recursive least squares preconditions every rank-one update by the inverse empirical key covariance, removing condition-number slowdown on strongly autocorrelated continuous streams. Under linear-Gaussian assumptions, this second-order test-time regression operator is algebraically identical to the discrete-time Kalman filter of @sec-ch01-kalman, establishing an exact mathematical hierarchy that unifies classical Bayesian filtering with modern deep sequence models.
+
+## Test Time Training Layers {#sec-ch07-ttt}
+
+In @sec-ch06-derivation, the DeltaNet recurrence emerged as a single gradient step on an instantaneous squared reconstruction loss $\ell_t(\mathbf{S}) = \frac{1}{2}\|\mathbf{S}\mathbf{k}_t - \mathbf{v}_t\|_2^2$. Test-Time Training (TTT) layers [@sun2024ttt] elevate this observation from an algebraic coincidence to a general architectural principle: the recurrent hidden state at step $t$ is the parameter collection $\mathbf{W}_t$ of an inner self-supervised model $f(\cdot; \mathbf{W}_t)$, and the recurrent transition is an online optimization step that adapts $\mathbf{W}_{t-1}$ to the arriving token representation $\mathbf{u}_t \in \mathbb{R}^d$.
+
+### Bi-Level Formulation and Linear Equivalence {#sec-ch07-ttt-linear}
+
+To express TTT within the canonical sequence notation of this monograph, we separate the *slow* outer-loop parameters $\boldsymbol{\theta}$, which are fixed after pre-training, from the *fast* inner-loop memory parameters $\mathbf{W}_t$, which reset at the start of each sequence and evolve causally at test time. (Where @sun2024ttt denote projections by $\theta_K, \theta_V, \theta_Q$, corrupted views by $\tilde{x}_t = \theta_K x_t$, and fast weights by $W_t$, we retain canonical $\mathbf{W}_K, \mathbf{W}_V, \mathbf{W}_Q$ for outer projections, $\mathbf{k}_t, \mathbf{v}_t, \mathbf{q}_t$ for per-head key, value, and query vectors, and $\mathbf{W}_t$ for the inner-model state.)
+
+::: {#def-ch07-ttt-layer}
+### Test-Time Training Layer
+Let $\mathbf{u}_{1:T}$ with $\mathbf{u}_t \in \mathbb{R}^d$ be an embedded sequence, and let $f(\cdot; \mathbf{W}) : \mathbb{R}^{d_k} \to \mathbb{R}^{d_v}$ be a differentiable inner model parameterized by $\mathbf{W} \in \mathcal{W}$. A per-head Test-Time Training layer with outer parameters $\boldsymbol{\theta} = (\mathbf{W}_0, \mathbf{W}_Q, \mathbf{W}_K, \mathbf{W}_V, \boldsymbol{\theta}_{\eta})$ maps $\mathbf{u}_{1:T}$ to $\mathbf{o}_{1:T}$ by forming projections
+$$
+\mathbf{q}_t = \mathbf{W}_Q \mathbf{u}_t \in \mathbb{R}^{d_k}, \qquad
+\mathbf{k}_t = \mathbf{W}_K \mathbf{u}_t \in \mathbb{R}^{d_k}, \qquad
+\mathbf{v}_t = \mathbf{W}_V \mathbf{u}_t \in \mathbb{R}^{d_v},
+$$ {#eq-ch07-ttt-proj}
+together with a data-dependent inner learning rate $\eta_t = \eta(\mathbf{u}_t; \boldsymbol{\theta}_{\eta}) > 0$. Starting from the learned initialization $\mathbf{W}_0$, the fast state evolves causally by online gradient descent on an inner self-supervised loss $\ell_{\mathrm{mem}}(\mathbf{W}; \mathbf{k}_t, \mathbf{v}_t)$:
+$$
+\mathbf{W}_t = \mathbf{W}_{t-1} - \eta_t \nabla_{\mathbf{W}} \ell_{\mathrm{mem}}(\mathbf{W}_{t-1}; \mathbf{k}_t, \mathbf{v}_t),
+\qquad
+\mathbf{o}_t = f(\mathbf{q}_t; \mathbf{W}_t).
+$$ {#eq-ch07-ttt-update}
+During offline training, $\boldsymbol{\theta}$ is optimized by minimizing the outer sequence objective $\mathcal{L}_{\mathrm{outer}}(\boldsymbol{\theta}) = \mathbb{E}[\sum_{t=1}^T \mathcal{L}_t(\mathbf{o}_t, \mathbf{y}_t)]$ via backpropagation through the unrolled inner optimization trajectory $\mathbf{W}_0 \to \mathbf{W}_1 \to \dots \to \mathbf{W}_T$.
+:::
+
+![Bi-level optimization geometry of a Test-Time Training layer. Slow outer parameters $\boldsymbol{\theta}$ generate per-head views $(\mathbf{q}_t, \mathbf{k}_t, \mathbf{v}_t)$, learning-rate gates $(\eta_t, \alpha_t)$, and the initial state $\mathbf{W}_0$. Inside each sequence, the inner loop updates the fast weights $\mathbf{W}_{t-1} \to \mathbf{W}_t$ by minimizing $\ell_{\mathrm{mem}}$, while offline meta-training differentiates $\mathcal{L}_{\mathrm{outer}}$ through the entire inner trajectory.](../figures/ch07/fig07_01_inner_outer_loop){#fig-ch07-inner-outer width="96%"}
+
+@fig-ch07-inner-outer illustrates the resulting bi-level computation graph. The training view $\mathbf{k}_t$ acts as a low-dimensional feature descriptor of $\mathbf{u}_t$, the target view $\mathbf{v}_t$ supplies the self-supervised reconstruction label, and the test view $\mathbf{q}_t$ queries the updated predictor immediately after the gradient step. Because the projections $\mathbf{W}_K$ and $\mathbf{W}_V$ are themselves learned by the outer loop, the inner reconstruction task is not fixed by hand: meta-training discovers whatever self-supervised mapping $\mathbf{k}_t \mapsto \mathbf{v}_t$ forces the fast weights $\mathbf{W}_t$ to retain information predictive of future targets $\mathbf{y}_{t+1:t+H}$.
+
+When the inner model is linear and the self-supervised objective is squared error, TTT collapses exactly onto the delta-rule recurrence analyzed in @sec-ch06.
+
+::: {#thm-ch07-ttt-deltanet}
+### Exact Equivalence of Linear TTT and DeltaNet
+Let $f(\mathbf{q}; \mathbf{W}) = \mathbf{W}\mathbf{q}$ with $\mathbf{W} \in \mathbb{R}^{d_v \times d_k}$ and $\ell_{\mathrm{mem}}(\mathbf{W}; \mathbf{k}_t, \mathbf{v}_t) = \frac{1}{2}\|\mathbf{W}\mathbf{k}_t - \mathbf{v}_t\|_2^2$. Then:
+
+1. Online gradient descent (@eq-ch07-ttt-update) with step size $\eta_t = \beta_t$ yields
+   $$
+   \mathbf{W}_t = \mathbf{W}_{t-1}(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top) + \beta_t \mathbf{v}_t \mathbf{k}_t^\top,
+   $$ {#eq-ch07-ttt-linear-equiv}
+   which is algebraically identical to the DeltaNet and Delta Fast Weight Programmer update [@schlag2021linear; @yang2024deltanet] under the identification $\mathbf{S}_t \equiv \mathbf{W}_t$.
+2. Applying multiplicative state shrinkage $\widetilde{\mathbf{W}}_{t-1} = \alpha_t \mathbf{W}_{t-1}$ with $\alpha_t \in (0, 1]$ prior to the squared-error gradient step produces
+   $$
+   \mathbf{W}_t = \alpha_t \mathbf{W}_{t-1}(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top) + \beta_t \mathbf{v}_t \mathbf{k}_t^\top,
+   $$ {#eq-ch07-ttt-gated-delta}
+   recovering Gated DeltaNet [@yang2025gateddeltanet] exactly. By contrast, adding a coupled $L_2$ penalty $\frac{\mu_t}{2}\|\mathbf{W}\|_F^2$ directly to $\ell_{\mathrm{mem}}$ produces
+   $$
+   \mathbf{W}_t = \alpha_t \mathbf{W}_{t-1}\left(\mathbf{I} - \frac{\beta_t}{\alpha_t}\mathbf{k}_t \mathbf{k}_t^\top\right) + \beta_t \mathbf{v}_t \mathbf{k}_t^\top,
+   \qquad \alpha_t = 1 - \beta_t \mu_t,
+   $$ {#eq-ch07-ttt-coupled-l2}
+   which rescales the effective projection step inside the transition operator by $\alpha_t^{-1}$.
+:::
+
+::: {.proof}
+For $\ell_{\mathrm{mem}}(\mathbf{W}; \mathbf{k}_t, \mathbf{v}_t) = \frac{1}{2}(\mathbf{W}\mathbf{k}_t - \mathbf{v}_t)^\top(\mathbf{W}\mathbf{k}_t - \mathbf{v}_t)$, the first-order differential with respect to $\mathbf{W}$ is
+$$
+\mathrm{d}\ell_{\mathrm{mem}} = (\mathbf{W}\mathbf{k}_t - \mathbf{v}_t)^\top (\mathrm{d}\mathbf{W})\,\mathbf{k}_t
+= \operatorname{tr}\left(\mathbf{k}_t (\mathbf{W}\mathbf{k}_t - \mathbf{v}_t)^\top \mathrm{d}\mathbf{W}\right),
+$$
+giving the Frobenius gradient $\nabla_{\mathbf{W}} \ell_{\mathrm{mem}}(\mathbf{W}; \mathbf{k}_t, \mathbf{v}_t) = (\mathbf{W}\mathbf{k}_t - \mathbf{v}_t)\mathbf{k}_t^\top$. Substituting $\mathbf{W} = \mathbf{W}_{t-1}$ and $\eta_t = \beta_t$ into @eq-ch07-ttt-update yields
+$$
+\mathbf{W}_t = \mathbf{W}_{t-1} - \beta_t (\mathbf{W}_{t-1}\mathbf{k}_t - \mathbf{v}_t)\mathbf{k}_t^\top
+= \mathbf{W}_{t-1}(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top) + \beta_t \mathbf{v}_t \mathbf{k}_t^\top,
+$$
+proving Claim 1. For Claim 2, evaluating the gradient step at the shrunk iterate $\widetilde{\mathbf{W}}_{t-1} = \alpha_t \mathbf{W}_{t-1}$ gives
+$$
+\mathbf{W}_t = \widetilde{\mathbf{W}}_{t-1} - \beta_t (\widetilde{\mathbf{W}}_{t-1}\mathbf{k}_t - \mathbf{v}_t)\mathbf{k}_t^\top
+= \alpha_t \mathbf{W}_{t-1}(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top) + \beta_t \mathbf{v}_t \mathbf{k}_t^\top,
+$$
+matching Gated DeltaNet. Conversely, differentiating $\ell_{\mathrm{reg}}(\mathbf{W}) = \frac{1}{2}\|\mathbf{W}\mathbf{k}_t - \mathbf{v}_t\|_2^2 + \frac{\mu_t}{2}\|\mathbf{W}\|_F^2$ yields $\nabla_{\mathbf{W}} \ell_{\mathrm{reg}}(\mathbf{W}_{t-1}) = (\mathbf{W}_{t-1}\mathbf{k}_t - \mathbf{v}_t)\mathbf{k}_t^\top + \mu_t \mathbf{W}_{t-1}$; substituting into $\mathbf{W}_t = \mathbf{W}_{t-1} - \beta_t \nabla_{\mathbf{W}}\ell_{\mathrm{reg}}(\mathbf{W}_{t-1})$ and factoring out $\alpha_t = 1 - \beta_t \mu_t$ yields @eq-ch07-ttt-coupled-l2.
+:::
+
+The distinction between @eq-ch07-ttt-gated-delta and @eq-ch07-ttt-coupled-l2 is operationally significant on non-stationary streams. Under coupled $L_2$ regularization (@eq-ch07-ttt-coupled-l2), whenever an abrupt regime shift drives the retention factor $\alpha_t$ close to zero, the effective projection coefficient $\beta_t / \alpha_t$ explodes above the stability limit $2 / \|\mathbf{k}_t\|_2^2$ (@sec-ch06-spectral) unless $\beta_t$ is simultaneously throttled. Decoupled forget-then-update shrinkage (@eq-ch07-ttt-gated-delta) preserves the stability interval $\beta_t \in [0, 2]$ for unit keys independently of $\alpha_t \in [0, 1]$.
+
+Practical instantiations of TTT-Linear [@sun2024ttt] also wrap the linear inner map in a residual LayerNorm readout,
+$$
+\tilde{f}(\mathbf{q}; \mathbf{W}) = \mathbf{q} + \operatorname{LN}(\mathbf{W}\mathbf{q}),
+$$ {#eq-ch07-ttt-ln}
+with target residual $\mathbf{v}_t - \mathbf{k}_t$ inside $\ell_{\mathrm{mem}}(\mathbf{W}; \mathbf{k}_t, \mathbf{v}_t) = \frac{1}{2}\|\operatorname{LN}(\mathbf{W}\mathbf{k}_t) - (\mathbf{v}_t - \mathbf{k}_t)\|_2^2$. Normalizing the inner prediction bounds feature magnitudes when key norms fluctuate across regimes, preventing explosive fast-weight growth without requiring explicit $L_2$ key normalization. That stability comes at a structural price: inserting $\operatorname{LN}$ inside $\ell_{\mathrm{mem}}$ destroys exact linearity of the state transition in $\mathbf{W}_{t-1}$, preventing the closed-form WY/UT chunkwise parallelization developed in @sec-ch09-wy-transform.
+
+### Nonlinear Inner Models and Capacity {#sec-ch07-ttt-mlp}
+
+@thm-ch07-ttt-deltanet clarifies why every linear associative memory in Chapters 4 through 6—regardless of gating or Householder structure—hits a hard representational ceiling. Any linear predictor $f(\mathbf{q}; \mathbf{W}) = \mathbf{W}\mathbf{q}$ with $\mathbf{W} \in \mathbb{R}^{d_v \times d_k}$ satisfies $\operatorname{rank}(\mathbf{W}) \le \min(d_v, d_k)$ and is uniquely determined by its action on any $d_k$ linearly independent keys. If a sequence presents $K > d_k$ distinct key-value associations $\{(\mathbf{k}_j, \mathbf{v}_j)\}_{j=1}^K$ in general position, no linear memory matrix $\mathbf{W}$ can satisfy $\mathbf{W}\mathbf{k}_j = \mathbf{v}_j$ simultaneously; updating along $\mathbf{k}_K$ necessarily perturbs earlier values whose keys have nonzero inner product with $\mathbf{k}_K$.
+
+TTT-MLP breaks this linear rank ceiling by replacing the matrix state with a two-layer neural network of hidden width $d_m$ (typically $d_m = 4 d_k$),
+$$
+f_{\mathrm{MLP}}(\mathbf{q}; \mathbf{W}^{(1)}, \mathbf{W}^{(2)}) = \mathbf{q} + \operatorname{LN}\left(\mathbf{W}^{(2)} \sigma(\mathbf{W}^{(1)} \mathbf{q} + \mathbf{b}^{(1)}) + \mathbf{b}^{(2)}\right),
+$$ {#eq-ch07-ttt-mlp}
+where the recurrent state is the parameter tuple $\mathbf{W}_t = (\mathbf{W}_t^{(1)}, \mathbf{b}_t^{(1)}, \mathbf{W}_t^{(2)}, \mathbf{b}_t^{(2)})$ with $\mathbf{W}_t^{(1)} \in \mathbb{R}^{d_m \times d_k}$ and $\mathbf{W}_t^{(2)} \in \mathbb{R}^{d_v \times d_m}$, and $\sigma$ is a smooth pointwise nonlinearity such as $\operatorname{GELU}$.
+
+::: {#prp-ch07-nonlinear-capacity}
+### Finite-Sample Association Capacity of Two-Layer Memory
+Consider a set of $K$ distinct key-value pairs $\{(\mathbf{k}_j, \mathbf{v}_j)\}_{j=1}^K \subset \mathbb{R}^{d_k} \times \mathbb{R}^{d_v}$ with keys in general position (no hyperplane contains more than $d_k$ keys, and no two keys coincide). Let $f_{\mathrm{MLP}}(\mathbf{q}; \mathbf{W}^{(1)}, \mathbf{b}^{(1)}, \mathbf{W}^{(2)}) = \mathbf{W}^{(2)} \sigma(\mathbf{W}^{(1)} \mathbf{q} + \mathbf{b}^{(1)})$ where $\sigma(z) = \max(0, z)$ (or any non-polynomial analytic activation such as $\operatorname{GELU}$). Then:
+
+1. A linear inner model $\mathbf{W} \in \mathbb{R}^{d_v \times d_k}$ can exactly interpolate arbitrary target values $\mathbf{v}_1, \dots, \mathbf{v}_K$ if and only if $K \le d_k$.
+2. A two-layer memory with $d_m$ hidden units has parameter count $d_m(d_k + d_v + 1)$ and can exactly interpolate arbitrary target values whenever $K \le d_m$ (even for $d_m \gg d_k$), and can represent piecewise-linear functions with up to $\sum_{i=0}^{d_k} \binom{d_m}{i}$ distinct linear regions when $\sigma = \operatorname{ReLU}$.
+:::
+
+::: {.proof}
+Claim 1 is elementary linear algebra: the linear system $\mathbf{W}\mathbf{K}_{1:K} = \mathbf{V}_{1:K}$ with $\mathbf{K}_{1:K} = [\mathbf{k}_1, \dots, \mathbf{k}_K] \in \mathbb{R}^{d_k \times K}$ admits a solution for every $\mathbf{V}_{1:K} \in \mathbb{R}^{d_v \times K}$ if and only if $\mathbf{K}_{1:K}$ has full column rank $K$, which requires $K \le d_k$.
+
+For Claim 2, take $K \le d_m$ distinct keys in $\mathbb{R}^{d_k}$. Choose a unit vector $\mathbf{a} \in \mathbb{R}^{d_k}$ such that the scalar projections $s_j = \mathbf{a}^\top \mathbf{k}_j$ are strictly distinct; relabel indices so that $s_1 < s_2 < \dots < s_K$. Define thresholds $c_1 < s_1$ and $c_i \in (s_{i-1}, s_i)$ for $i = 2, \dots, K$, and set the first $K$ rows of $\mathbf{W}^{(1)}$ equal to $\mathbf{a}^\top$ with biases $b_i^{(1)} = -c_i$ (and any remaining $d_m - K$ rows to zero). The resulting hidden feature matrix $\boldsymbol{\Phi} \in \mathbb{R}^{K \times K}$ with entries $\Phi_{ij} = \operatorname{ReLU}(s_j - c_i)$ is upper triangular with strictly positive diagonal entries $\Phi_{jj} = s_j - c_j > 0$, hence invertible. Setting the first $K$ columns of $\mathbf{W}^{(2)}$ to $\mathbf{V}_{1:K} \boldsymbol{\Phi}^{-1}$ yields $\mathbf{W}^{(2)}\operatorname{ReLU}(\mathbf{W}^{(1)}\mathbf{k}_j + \mathbf{b}^{(1)}) = \mathbf{v}_j$ for all $j = 1, \dots, K$. (For smooth non-polynomial activations such as $\operatorname{GELU}$, the same full-rank property holds generically for random $(\mathbf{W}^{(1)}, \mathbf{b}^{(1)})$ by non-vanishing of the real-analytic determinant $\det \boldsymbol{\Phi}$.) Finally, $d_m$ hyperplanes in $\mathbb{R}^{d_k}$ partition the input domain into at most $\sum_{i=0}^{d_k} \binom{d_m}{i}$ convex polytopes by Zaslavsky's hyperplane arrangement bound, on each of which $f_{\mathrm{MLP}}$ restricts to an affine map.
+:::
+
+@prp-ch07-nonlinear-capacity isolates the exact mathematical defect of linear recurrences that TTT-MLP resolves: linear memory binds associative capacity to the key dimension $d_k$, whereas nonlinear hidden units decouple capacity from $d_k$ by partitioning the key space into localized regions. On continuous multivariate streams, this allows a single head to store distinct local linear dynamics for different operating regimes (for example, low-volatility equilibrium versus high-volatility stress regimes) without requiring orthogonal key subspaces.
+
+This expressivity carries three steep costs and a sharp failure regime:
+
+1. *State expansion*: Setting $d_m = 4 d_k$ with $d_v = d_k$ expands the per-head recurrent state from $d_k^2$ parameters to $8 d_k^2 + 5 d_k$, increasing SRAM and HBM state traffic by an order of magnitude during decoding.
+2. *Second-order meta-gradients*: Offline training must differentiate $\mathcal{L}_{\mathrm{outer}}$ through the inner gradient $\nabla_{\mathbf{W}}\ell_{\mathrm{mem}}(\mathbf{W}_{t-1}; \mathbf{k}_t, \mathbf{v}_t)$, requiring Hessian-vector products of $f_{\mathrm{MLP}}$ and intermediate activation storage across inner steps.
+3. *Optimization variance and non-convexity*: @prp-ch07-nonlinear-capacity is an *existence* bound; online single-step SGD on a non-convex two-layer loss does not guarantee finding an interpolating configuration. On short contexts or low-SNR continuous series where observations carry heavy additive noise, a single noisy gradient step on $\mathbf{W}_t^{(1)}$ rotates the hidden hyperplanes globally, inducing higher predictive variance than a well-regularized linear state.
+
+### Mini-Batch Parallelism and Staleness {#sec-ch07-ttt-minibatch}
+
+Because the inner update @eq-ch07-ttt-update depends nonlinearly on $\mathbf{W}_{t-1}$ whenever $f$ contains LayerNorm or hidden nonlinearities, consecutive transitions cannot be composed associatively into a parallel prefix scan or a WY block factorization (@sec-ch09). Running $t = 1, \dots, T$ strictly sequentially leaves GPU Tensor Cores idle at arithmetic intensity $O(1)$ FLOPs per byte.
+
+TTT recovers hardware parallelism by converting strictly online SGD into *chunked mini-batch gradient descent* [@sun2024ttt]. Partition the sequence length $T$ into $N_c = T / B_c$ contiguous chunks of length $B_c$ (typically $B_c \in \{16, 64\}$), with chunk $m \in \{0, \dots, N_c - 1\}$ covering time indices $\mathcal{I}_m = \{m B_c + 1, \dots, (m+1) B_c\}$. Within chunk $m$, every token gradient is evaluated at the *frozen chunk-entry state* $\mathbf{W}_{[m]} := \mathbf{W}_{m B_c}$ rather than at the preceding token's state $\mathbf{W}_{t-1}$:
+$$
+\mathbf{W}_t = \mathbf{W}_{[m]} - \sum_{j = m B_c + 1}^{t} \eta_j \nabla_{\mathbf{W}} \ell_{\mathrm{mem}}(\mathbf{W}_{[m]}; \mathbf{k}_j, \mathbf{v}_j),
+\qquad t \in \mathcal{I}_m.
+$$ {#eq-ch07-ttt-minibatch}
+Because all $B_c$ gradients inside $\mathcal{I}_m$ share the single base parameter $\mathbf{W}_{[m]}$, they are computed simultaneously by batched GEMM operations over the $B_c$ tokens, raising arithmetic intensity by a factor of $\Theta(B_c)$. For a linear inner model $f(\mathbf{q}; \mathbf{W}) = \mathbf{W}\mathbf{q}$ without LayerNorm, the chunked readout admits an exact dual matrix form without explicitly materializing the intermediate states $\mathbf{W}_t$ for $t \in \mathcal{I}_m$. Collecting chunk vectors as rows in $\mathbf{Q}_{[m]}, \mathbf{K}_{[m]} \in \mathbb{R}^{B_c \times d_k}$ and $\mathbf{V}_{[m]}, \mathbf{O}_{[m]} \in \mathbb{R}^{B_c \times d_v}$ (consistent with the global row-stacked matrix convention), define the scaled intra-chunk residual matrix
+$$
+\mathbf{E}_{[m]} = \operatorname{diag}(\boldsymbol{\eta}_{[m]})\left(\mathbf{K}_{[m]} \mathbf{W}_{[m]}^\top - \mathbf{V}_{[m]}\right) \in \mathbb{R}^{B_c \times d_v}.
+$$ {#eq-ch07-ttt-dual-resid}
+Then row $t$ of the causal chunk output $\mathbf{O}_{[m]} \in \mathbb{R}^{B_c \times d_v}$ satisfies
+$$
+\mathbf{O}_{[m]} = \mathbf{Q}_{[m]} \mathbf{W}_{[m]}^\top - \operatorname{tril}\left(\mathbf{Q}_{[m]} \mathbf{K}_{[m]}^\top\right) \mathbf{E}_{[m]},
+$$ {#eq-ch07-ttt-dual-out}
+and the carry-out state entering chunk $m+1$ is a single matrix product $\mathbf{W}_{[m+1]} = \mathbf{W}_{[m]} - \mathbf{E}_{[m]}^\top \mathbf{K}_{[m]}$. For TTT-MLP, the exact same dual trick evaluates $\mathbf{W}_t^{(1)} \mathbf{q}_t$ and $\mathbf{W}_t^{(2)} \mathbf{h}_t$ via masked $B_c \times B_c$ kernel products of the input activations and backpropagated hidden sensitivities, eliminating $O(B_c d_m d_k)$ state materialization.
+
+Freezing the gradient evaluation point at $\mathbf{W}_{[m]}$ is not mathematically equivalent to sequential step-by-step updates: it introduces an intra-chunk *staleness discrepancy* that grows with chunk length $B_c$ and step size $\eta$.
+
+::: {#prp-ch07-minibatch-staleness}
+### Intra-Chunk Staleness Error of Mini-Batch TTT
+Let $\mathbf{W}_t^{\mathrm{seq}}$ denote the exact sequential TTT-Linear (DeltaNet) state updated by @eq-ch07-ttt-linear-equiv over chunk $\mathcal{I}_m$ from $\mathbf{W}_{[m]}$, and let $\mathbf{W}_t^{\mathrm{mb}}$ denote the mini-batch frozen-gradient state (@eq-ch07-ttt-minibatch) over the same chunk. For any $t \in \mathcal{I}_m$ with local index $r = t - m B_c \in \{1, \dots, B_c\}$, their exact difference satisfies
+$$
+\mathbf{W}_t^{\mathrm{seq}} - \mathbf{W}_t^{\mathrm{mb}}
+= \sum_{mB_c < i < j \le t} \eta_i \eta_j (\mathbf{W}_{[m]}\mathbf{k}_i - \mathbf{v}_i)(\mathbf{k}_i^\top \mathbf{k}_j)\mathbf{k}_j^\top + O(\eta_{\max}^3 B_c^3).
+$$ {#eq-ch07-staleness-expansion}
+In particular, if two steps $i < j$ inside the same chunk write conflicting values $\mathbf{v}_i \neq \mathbf{v}_j$ to the identical unit key $\mathbf{k}_i = \mathbf{k}_j = \mathbf{k}$ with $\eta_i = \eta_j = 1$, sequential DeltaNet retrieves $\mathbf{W}_j^{\mathrm{seq}} \mathbf{k} = \mathbf{v}_j$ with zero error, whereas mini-batch TTT retrieves
+$$
+\mathbf{W}_j^{\mathrm{mb}} \mathbf{k} = \mathbf{v}_i + \mathbf{v}_j - \mathbf{W}_{[m]}\mathbf{k},
+$$ {#eq-ch07-staleness-collision}
+incurring an overwrite error of $\|\mathbf{v}_i - \mathbf{W}_{[m]}\mathbf{k}\|_2$.
+:::
+
+::: {.proof}
+Expanding the sequential recurrence $\mathbf{W}_j^{\mathrm{seq}} = \mathbf{W}_{j-1}^{\mathrm{seq}} - \eta_j (\mathbf{W}_{j-1}^{\mathrm{seq}} \mathbf{k}_j - \mathbf{v}_j)\mathbf{k}_j^\top$ iteratively from $\mathbf{W}_{[m]}$ yields
+$$
+\begin{aligned}
+\mathbf{W}_t^{\mathrm{seq}}
+&= \mathbf{W}_{[m]} - \sum_{j=mB_c+1}^t \eta_j (\mathbf{W}_{[m]}\mathbf{k}_j - \mathbf{v}_j)\mathbf{k}_j^\top \\
+&\quad {} + \sum_{mB_c < i < j \le t} \eta_i \eta_j (\mathbf{W}_{[m]}\mathbf{k}_i - \mathbf{v}_i)(\mathbf{k}_i^\top \mathbf{k}_j)\mathbf{k}_j^\top + O(\eta_{\max}^3 B_c^3).
+\end{aligned}
+$$
+The first two terms equal $\mathbf{W}_t^{\mathrm{mb}}$ identically, leaving @eq-ch07-staleness-expansion. For the two-step overwrite case ($r = 2$, $\mathbf{k}_1 = \mathbf{k}_2 = \mathbf{k}$ with $\|\mathbf{k}\|_2 = 1$, $\eta_1 = \eta_2 = 1$), $\mathbf{W}_1^{\mathrm{seq}}\mathbf{k} = \mathbf{v}_1$ and $\mathbf{W}_2^{\mathrm{seq}}\mathbf{k} = \mathbf{v}_2$, while @eq-ch07-ttt-minibatch gives
+$$
+\begin{aligned}
+\mathbf{W}_2^{\mathrm{mb}}\mathbf{k}
+&= \mathbf{W}_{[m]}\mathbf{k} - (\mathbf{W}_{[m]}\mathbf{k} - \mathbf{v}_1) - (\mathbf{W}_{[m]}\mathbf{k} - \mathbf{v}_2) \\
+&= \mathbf{v}_1 + \mathbf{v}_2 - \mathbf{W}_{[m]}\mathbf{k}.
+\end{aligned}
+$$
+Subtracting $\mathbf{v}_2$ yields the error vector $\mathbf{v}_1 - \mathbf{W}_{[m]}\mathbf{k}$.
+:::
+
+@prp-ch07-minibatch-staleness exposes a fundamental trade-off between hardware throughput and fast local adaptation. When $B_c$ is large (e.g., $B_c = 64$), mini-batch TTT saturates matrix-multiply units but cannot overwrite an association twice inside the same chunk—precisely the regime where rapid regime switches or repeated correlated bars occur in continuous streams. In @sec-ch09-wy-transform, linear Gated DeltaNet avoids this staleness error completely via the WY representation, which computes the *exact* sequential product of rank-one Householder operators in parallel; nonlinear TTT-MLP has no exact algebraic analog and must tune $B_c$ small enough (often $B_c = 16$) that $\eta_{\max}^2 B_c^2$ remains controlled, or rely on local short convolutions and attention layers (@sec-ch08) to handle intra-chunk overwriting.
+
+## Momentum and Surprise Gating {#sec-ch07-titans}
+
+Online gradient descent in TTT updates the memory weights using only the instantaneous gradient at step $t$. In both non-convex neural optimization and non-stationary temporal filtering, memoryless first-order steps exhibit two weaknesses: gradients oscillate across anisotropic curvature valleys, and an informative structural shift spanning several consecutive observations triggers only brief, disjointed perturbations unless the learning rate $\eta_t$ is set dangerously high. Titans [@behrouz2025titans] addresses this limitation by augmenting the fast-weight state $\mathbf{W}_t$ with an explicit exponentially decayed momentum state $\mathbf{M}_t$ that integrates gradient history across time.
+
+### Coupled Momentum Memory Dynamics {#sec-ch07-titans-dynamics}
+
+In the Titans neural long-term memory module, the inner-loop gradient magnitude is interpreted as an online *surprise* signal: observations that closely match the current memory's predictions produce near-zero gradients and leave the state undisturbed, whereas unexpected observations yield large gradients that drive rapid parameter updates. To avoid symbol collisions with our canonical associative matrix state $\mathbf{S}_t$, we denote Titans' momentum accumulator by $\mathbf{M}_t$ (written $\mathbf{S}_t$ in @behrouz2025titans) and retain $\mathbf{W}_t$ for the neural memory parameters (written $\mathcal{M}_t$ in @behrouz2025titans). Following @behrouz2025titans, we write $\alpha_t \in [0, 1)$ for the *forgetting rate* so that $1 - \alpha_t \in (0, 1]$ is the weight-retention factor, explicitly noting the complement convention relative to the retention factor $\alpha_t$ used in Chapters 4–6.
+
+::: {#def-ch07-titans-memory}
+### Titans Neural Long-Term Memory
+Let $f(\cdot; \mathbf{W}_t) : \mathbb{R}^{d_k} \to \mathbb{R}^{d_v}$ be a linear or multi-layer inner memory network with parameters $\mathbf{W}_t$, and let $\ell_{\mathrm{mem}}(\mathbf{W}_{t-1}; \mathbf{k}_t, \mathbf{v}_t) = \frac{1}{2}\|f(\mathbf{k}_t; \mathbf{W}_{t-1}) - \mathbf{v}_t\|_2^2$ (evaluated on views derived from $\mathbf{u}_t$). Driven by data-dependent scalar gates $\eta_t \in [0, 1)$ (past-surprise decay), $\theta_t > 0$ (momentary-surprise step size), and $\alpha_t \in [0, 1)$ (weight-forgetting gate), the Titans memory maintains the coupled state $(\mathbf{W}_t, \mathbf{M}_t)$ according to
+$$
+\begin{aligned}
+\mathbf{M}_t &= \eta_t \mathbf{M}_{t-1} - \theta_t \nabla_{\mathbf{W}} \ell_{\mathrm{mem}}(\mathbf{W}_{t-1}; \mathbf{k}_t, \mathbf{v}_t), \\
+\mathbf{W}_t &= (1 - \alpha_t)\mathbf{W}_{t-1} + \mathbf{M}_t,
+\end{aligned}
+$$ {#eq-ch07-titans-recurrence}
+initialized at $(\mathbf{W}_0, \mathbf{M}_0 = \mathbf{0})$, with test-time readout $\mathbf{o}_t = f(\mathbf{q}_t; \mathbf{W}_t)$.
+:::
+
+The two equations in @eq-ch07-titans-recurrence decompose online memorization into two timescales governed by separate data-dependent gates. The first equation forms a *past-surprise accumulator* $\mathbf{M}_t$ that smooths instantaneous gradients $\mathbf{g}_t = \nabla_{\mathbf{W}} \ell_{\mathrm{mem}}(\mathbf{W}_{t-1}; \mathbf{k}_t, \mathbf{v}_t)$ with decay factor $\eta_t$: a sustained surprise across adjacent bars builds coherent momentum in $\mathbf{M}_t$, whereas alternating zero-mean noise gradients partially cancel inside the accumulator. The second equation injects $\mathbf{M}_t$ into the memory parameters while applying multiplicative weight decay $(1 - \alpha_t)$ to flush obsolete associations when a regime terminates. Setting $\eta_t = 0$ immediately recovers weight-decayed TTT / Gated DeltaNet as a special case.
+
+At the macro-architectural level, @behrouz2025titans integrate this long-term memory module with short-term causal softmax attention in three distinct ways: concatenating retrieved memory vectors and learned persistent tokens as prefix context to windowed attention (Memory as Context, MAC), blending attention and memory outputs through a multiplicative gate (Memory as Gate, MAG), or stacking the memory layer directly beneath attention (Memory as Layer, MAL). Across all three patterns, the core recurrent operator remains @eq-ch07-titans-recurrence, while attention supplies exact short-range retrieval—an architectural division analyzed systematically in @sec-ch08.
+
+### Spectral Stability and Oscillatory Modes {#sec-ch07-titans-stability}
+
+Eliminating the auxiliary momentum variable $\mathbf{M}_t$ from @eq-ch07-titans-recurrence reveals that Titans converts the first-order exponential filter of Chapters 4–6 into a *second-order damped dynamical system* whose stability ceiling and eigenvalue geometry strictly enlarge those of pure DeltaNet.
+
+::: {#prp-ch07-titans-stability}
+### Impulse Response and Spectral Stability of Titans Memory
+Write $r_t = 1 - \alpha_t \in (0, 1]$ and $\mathbf{g}_t = \nabla_{\mathbf{W}} \ell_{\mathrm{mem}}(\mathbf{W}_{t-1}; \mathbf{k}_t, \mathbf{v}_t)$.
+
+1. *Second-order difference equation*: The parameter sequence $\mathbf{W}_t$ generated by @eq-ch07-titans-recurrence satisfies
+   $$
+   \mathbf{W}_t - (r_t + \eta_t)\mathbf{W}_{t-1} + \eta_t r_{t-1} \mathbf{W}_{t-2} = -\theta_t \mathbf{g}_t.
+   $$ {#eq-ch07-titans-second-order}
+   For constant gates $(r, \eta, \theta)$, the impulse response of $\mathbf{W}_t$ at lag $\Delta = t - s \ge 0$ to a unit gradient shock $\mathbf{g}_s$ is
+   $$
+   h(\Delta) =
+   \begin{cases}
+   -\theta \dfrac{r^{\Delta + 1} - \eta^{\Delta + 1}}{r - \eta}, & r \neq \eta, \\[8pt]
+   -\theta (\Delta + 1) r^\Delta, & r = \eta.
+   \end{cases}
+   $$ {#eq-ch07-titans-impulse}
+2. *Linearized stability and complex eigenvalues*: Consider a linear inner model $f(\mathbf{q}; \mathbf{W}) = \mathbf{W}\mathbf{q}$ with constant gates $(r, \eta, \theta)$ and stationary key covariance mode $\mu > 0$ (replacing $\mathbf{k}_t \mathbf{k}_t^\top$ by its eigenmode $\mu$). The coupled mean-state companion matrix
+   $$
+   \mathbf{C}(\mu) = \begin{pmatrix} r - \theta \mu & \eta \\ -\theta \mu & \eta \end{pmatrix}
+   $$ {#eq-ch07-titans-companion}
+   has determinant $\det \mathbf{C}(\mu) = r \eta$ independent of $\theta\mu$, is strictly Schur-stable ($\rho(\mathbf{C}(\mu)) < 1$) if and only if
+   $$
+   0 < \theta \mu < (1 + r)(1 + \eta),
+   $$ {#eq-ch07-titans-jury}
+   and possesses a complex-conjugate eigenvalue pair of modulus $\sqrt{r \eta}$ whenever
+   $$
+   (\sqrt{r} - \sqrt{\eta})^2 < \theta \mu < (\sqrt{r} + \sqrt{\eta})^2.
+   $$ {#eq-ch07-titans-oscillatory}
+:::
+
+::: {.proof}
+From @eq-ch07-titans-recurrence, $\mathbf{M}_t = \mathbf{W}_t - r_t \mathbf{W}_{t-1}$ and $\mathbf{M}_{t-1} = \mathbf{W}_{t-1} - r_{t-1}\mathbf{W}_{t-2}$. Substituting both into $\mathbf{M}_t = \eta_t \mathbf{M}_{t-1} - \theta_t \mathbf{g}_t$ yields @eq-ch07-titans-second-order. Under constant gates, taking the causal $z$-transform gives $H(z) = -\theta / [(1 - r z^{-1})(1 - \eta z^{-1})]$; partial-fraction expansion when $r \neq \eta$ yields $H(z) = -\frac{\theta}{r - \eta}\left(\frac{r}{1 - r z^{-1}} - \frac{\eta}{1 - \eta z^{-1}}\right)$, whose inverse transform is @eq-ch07-titans-impulse, while the limit $\eta \to r$ recovers $-\theta(\Delta + 1)r^\Delta$.
+
+For Claim 2, substituting $\mathbf{g}_t = \mu \mathbf{W}_{t-1}$ (homogeneous dynamics with zero target) into @eq-ch07-titans-recurrence yields $\mathbf{M}_t = \eta \mathbf{M}_{t-1} - \theta\mu \mathbf{W}_{t-1}$ and $\mathbf{W}_t = (r - \theta\mu)\mathbf{W}_{t-1} + \eta \mathbf{M}_{t-1}$, giving @eq-ch07-titans-companion. Direct calculation gives $\tau = \operatorname{tr}\mathbf{C}(\mu) = r + \eta - \theta\mu$ and $\delta = \det \mathbf{C}(\mu) = (r - \theta\mu)\eta + \theta\mu\eta = r\eta$. By the Jury stability criterion for the quadratic characteristic polynomial $p(z) = z^2 - \tau z + \delta$, both roots lie strictly inside the unit disk if and only if $|\delta| < 1$, $p(1) > 0$, and $p(-1) > 0$. Since $r \in (0, 1]$ and $\eta \in [0, 1)$, $|\delta| = r\eta < 1$ holds automatically; $p(1) = (1 - r)(1 - \eta) + \theta\mu > 0$ holds for all $\theta\mu > 0$; and $p(-1) = 1 + r + \eta - \theta\mu + r\eta = (1 + r)(1 + \eta) - \theta\mu > 0$ holds if and only if @eq-ch07-titans-jury is satisfied. Finally, the discriminant $\tau^2 - 4\delta = (r + \eta - \theta\mu)^2 - 4 r\eta$ is strictly negative if and only if $|r + \eta - \theta\mu| < 2\sqrt{r\eta}$, which rearranges directly to @eq-ch07-titans-oscillatory, in which case both complex-conjugate roots satisfy $|z_\pm| = \sqrt{\delta} = \sqrt{r\eta}$.
+:::
+
+@prp-ch07-titans-stability reveals two structural properties of Titans relative to Gated DeltaNet. First, setting $\eta = 0$ and $r = 1$ in @eq-ch07-titans-jury recovers Chapter 6's exact DeltaNet stability bound $\theta \mu < 2$; enabling momentum $\eta \in (0, 1)$ widens the stable step-size ceiling up to $(1 + r)(1 + \eta) \le 4$. Second, whereas real-valued DeltaNet transitions have purely real eigenvalues in $[-1, 1]$ (@sec-ch06-spectral), the two-state momentum system generates *complex-conjugate eigenvalues* inside the window @eq-ch07-titans-oscillatory using strictly real weights and scalar gates. On continuous streams with periodic or resonant dynamics, these complex modes permit damped oscillatory tracking without requiring complex-valued state arithmetic. At the same time, the momentum state $\mathbf{M}_t$ doubles the recurrent memory footprint relative to TTT of the same inner architecture (storing both $\mathbf{W}_t$ and $\mathbf{M}_t$), and parallel chunked training inherits the same mini-batch staleness approximation as @eq-ch07-ttt-minibatch whenever the inner network is nonlinear.
+
+### Surprise Gating Under Heavy Tails {#sec-ch07-titans-tails}
+
+Treating the gradient norm $\|\nabla_{\mathbf{W}} \ell_{\mathrm{mem}}(\mathbf{W}_{t-1}; \mathbf{k}_t, \mathbf{v}_t)\|_F$ as a surprise signal embeds an implicit statistical assumption: that large prediction residuals correspond to *structural information* (new facts, topic shifts, or genuine regime changes) that ought to be memorized aggressively. While this premise often holds in discrete token streams—where a rare proper noun or sudden semantic shift produces a genuine high-information residual—it fails catastrophically on non-Gaussian, heavy-tailed continuous streams.
+
+Suppose the underlying data-generating process obeys $\mathbf{v}_t = \mathbf{W}^\star \mathbf{k}_t + \boldsymbol{\varepsilon}_t$, where $\boldsymbol{\varepsilon}_t$ contains sporadic heavy-tailed innovation spikes (such as Student-$t$ noise with low degrees of freedom $\nu \in (2, 4]$, sensor glitches, or transient liquidity/measurement jumps). Under the squared inner objective $\ell_{\mathrm{mem}} = \frac{1}{2}\|\mathbf{W}\mathbf{k}_t - \mathbf{v}_t\|_2^2$, the gradient norm scales *unboundedly and linearly* with the noise realization: $\|\mathbf{g}_t\|_F = \|\mathbf{k}_t\|_2 \|\mathbf{W}_{t-1}\mathbf{k}_t - \mathbf{v}_t\|_2$. A single extreme outlier spike $\boldsymbol{\varepsilon}_{t_0}$ is therefore misclassified as maximal surprise. Worse still, Titans' momentum accumulator does not merely absorb the spike at $t_0$—it *amplifies and replays* the spurious perturbation across subsequent steps.
+
+::: {#prp-ch07-outlier-amplification}
+### Heavy-Tail Contamination Energy under Momentum Accumulation
+Consider a linear Titans memory (@eq-ch07-titans-recurrence) with constant gates $r = 1 - \alpha \in (0, 1)$, $\eta \in [0, 1)$, and $\theta > 0$. Suppose an isolated additive noise spike $\boldsymbol{\varepsilon}_{t_0} \in \mathbb{R}^{d_v}$ of magnitude $R = \|\boldsymbol{\varepsilon}_{t_0}\|_2$ arrives at step $t_0$ along a unit key $\|\mathbf{k}_{t_0}\|_2 = 1$, and that subsequent keys are orthogonal to $\mathbf{k}_{t_0}$ (so no subsequent delta correction erases the perturbation). Then the induced parameter perturbation $\Delta \mathbf{W}_{t_0 + \Delta}$ at lag $\Delta \ge 0$ satisfies $\|\Delta \mathbf{W}_{t_0 + \Delta}\|_F = |h(\Delta)| R$, and the total integrated squared contamination energy over all future steps is
+$$
+\mathcal{E}_{\mathrm{contam}}(r, \eta) := \sum_{\Delta = 0}^{\infty} \|\Delta \mathbf{W}_{t_0 + \Delta}\|_F^2
+= \theta^2 R^2 \frac{1 + r \eta}{(1 - r^2)(1 - \eta^2)(1 - r \eta)}.
+$$ {#eq-ch07-outlier-energy}
+Relative to memoryless decay ($\eta = 0$), momentum amplifies the integrated squared outlier energy by the exact factor
+$$
+\frac{\mathcal{E}_{\mathrm{contam}}(r, \eta)}{\mathcal{E}_{\mathrm{contam}}(r, 0)}
+= \frac{1 + r \eta}{(1 - \eta^2)(1 - r \eta)}.
+$$ {#eq-ch07-outlier-ratio}
+:::
+
+::: {.proof}
+The spike injects the gradient perturbation $\Delta \mathbf{g}_{t_0} = -\boldsymbol{\varepsilon}_{t_0} \mathbf{k}_{t_0}^\top$ with $\|\Delta \mathbf{g}_{t_0}\|_F = \|\boldsymbol{\varepsilon}_{t_0}\|_2 \|\mathbf{k}_{t_0}\|_2 = R$. By linearity of @eq-ch07-titans-second-order along the unexcited direction $\mathbf{k}_{t_0}$ and the impulse response @eq-ch07-titans-impulse, $\Delta \mathbf{W}_{t_0 + \Delta} = -h(\Delta)\boldsymbol{\varepsilon}_{t_0}\mathbf{k}_{t_0}^\top$, so $\|\Delta \mathbf{W}_{t_0 + \Delta}\|_F = |h(\Delta)| R$. For $r \neq \eta$, summing the squared impulse response directly gives
+$$
+\begin{aligned}
+\sum_{\Delta=0}^{\infty} \left(r^{\Delta+1} - \eta^{\Delta+1}\right)^2
+&= \frac{r^2}{1 - r^2} - \frac{2 r \eta}{1 - r\eta} + \frac{\eta^2}{1 - \eta^2} \\
+&= \frac{r^2(1 - \eta^2)(1 - r\eta) + \eta^2(1 - r^2)(1 - r\eta)}{(1 - r^2)(1 - \eta^2)(1 - r\eta)} \\
+&\quad {} - \frac{2r\eta(1 - r^2)(1 - \eta^2)}{(1 - r^2)(1 - \eta^2)(1 - r\eta)} \\
+&= \frac{(r - \eta)^2 (1 + r\eta)}{(1 - r^2)(1 - \eta^2)(1 - r\eta)}.
+\end{aligned}
+$$
+Dividing by $(r - \eta)^2$ and multiplying by $\theta^2 R^2$ produces @eq-ch07-outlier-energy. Taking the limit $\eta \to r$ yields $\theta^2 R^2 (1 + r^2)/(1 - r^2)^3$, matching $\sum_{\Delta=0}^\infty (\Delta+1)^2 r^{2\Delta}$ identically. Evaluating @eq-ch07-outlier-energy at $\eta = 0$ gives $\mathcal{E}_{\mathrm{contam}}(r, 0) = \theta^2 R^2 / (1 - r^2)$, and taking the ratio yields @eq-ch07-outlier-ratio.
+:::
+
+The amplification factor @eq-ch07-outlier-ratio is dramatic at typical long-memory decay rates. For $r = 0.95$ and $\eta = 0.90$, a memoryless gated update incurs $\sum_{\Delta=0}^\infty r^{2\Delta} \approx 10.3$, whereas the momentum-coupled memory incurs $\frac{1 + 0.855}{(0.0975)(0.19)(0.145)} \approx 690.6$—an amplification of **$67\times$** in integrated squared parameter contamination from a single heavy-tailed spike. Furthermore, the impulse peak $|h(\Delta)|$ rises for several lags after $t_0$ before decaying, causing the corrupted association to worsen *after* the outlier has already passed.
+
+Deploying surprise-gated momentum memory on heavy-tailed continuous processes therefore requires bounding the influence function of the inner loss $\ell_{\mathrm{mem}}$ (previewing the robust scoring rules of @sec-ch11-scoring). Three principled remedies eliminate unbounded outlier overwrites:
+
+1. *Huber inner objective*: Replacing $\frac{1}{2}\|\mathbf{e}_t\|_2^2$ (with residual $\mathbf{e}_t = f(\mathbf{k}_t; \mathbf{W}_{t-1}) - \mathbf{v}_t$) by the Huber loss $\ell_\delta(\mathbf{e}_t)$ clips the effective residual gradient $\nabla_{\mathbf{e}} \ell_\delta(\mathbf{e}_t) = \min(1, \delta / \|\mathbf{e}_t\|_2)\mathbf{e}_t$ to maximum norm $\delta$.
+2. *Redescending Student-$t$ inner likelihood*: Adopting the multivariate Student-$t$ negative log-likelihood $\ell_\nu(\mathbf{e}_t) = \frac{\nu + d_v}{2}\log(1 + \|\mathbf{e}_t\|_2^2 / (\nu \sigma_t^2))$ produces a *redescending* gradient
+   $$
+   \nabla_{\mathbf{e}} \ell_\nu(\mathbf{e}_t) = \frac{\nu + d_v}{\nu \sigma_t^2 + \|\mathbf{e}_t\|_2^2}\,\mathbf{e}_t,
+   $$ {#eq-ch07-student-t-influence}
+   whose norm increases linearly for moderate innovations ($\|\mathbf{e}_t\|_2 \ll \sqrt{\nu}\sigma_t$) yet decays back toward zero as $\|\mathbf{e}_t\|_2 \to \infty$, automatically distinguishing moderate genuine shifts from isolated gross measurement spikes.
+3. *Volatility-normalized step gating*: Conditioning $\theta_t$ on causal local dispersion estimates (@sec-ch02) or imposing explicit per-step Frobenius gradient clipping $\|\mathbf{g}_t\|_F \le g_{\max}$ prior to entering $\mathbf{M}_t$.
+
+## Second Order Online Regression {#sec-ch07-rls}
+
+Both TTT-Linear (DeltaNet) and linear Titans remain *first-order* stochastic optimization methods: at step $t$, they step strictly along the instantaneous rank-one gradient direction $(\mathbf{S}_{t-1}\mathbf{k}_t - \mathbf{v}_t)\mathbf{k}_t^\top$ with a scalar learning rate. This isotropic step geometry ignores the empirical covariance of past keys. In continuous time series—where overlapping temporal patches, smooth trends, and slow latent factors induce strong autocorrelation across consecutive embeddings—the key covariance $\boldsymbol{\Sigma}_k = \mathbb{E}[\mathbf{k}_t \mathbf{k}_t^\top] \in \mathbb{R}^{d_k \times d_k}$ is severely ill-conditioned, with condition number $\kappa = \lambda_{\max}(\boldsymbol{\Sigma}_k)/\lambda_{\min}(\boldsymbol{\Sigma}_k)$ frequently exceeding $10^2$ to $10^4$. Under ill-conditioned keys, stability along the dominant eigendirection caps the first-order step size at $\beta < 2 / \lambda_{\max}(\boldsymbol{\Sigma}_k)$, starving minor eigendirections of gradient progress.
+
+Classical adaptive signal processing resolved this exact bottleneck decades ago by replacing Widrow–Hoff Least Mean Squares (LMS) [@widrow1960adaptive] with exponentially weighted **Recursive Least Squares (RLS)** [@haykin2002adaptive]. Recent test-time regression frameworks [@wang2025testtimeregression] and **MesaNet** [@vonoswald2026mesanet] bring exact and matrix-free second-order online regression directly into deep sequence layers.
+
+### Exponentially Weighted Recursive Least Squares {#sec-ch07-rls-derivation}
+
+To align cleanly with the canonical state layout $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ and readout $\mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t$, we denote the *column-stacked* prefix key and value matrices up to step $t$ by
+$$
+\mathbf{K}_{1:t} = [\mathbf{k}_1, \dots, \mathbf{k}_t] \in \mathbb{R}^{d_k \times t},
+\qquad
+\mathbf{V}_{1:t} = [\mathbf{v}_1, \dots, \mathbf{v}_t] \in \mathbb{R}^{d_v \times t},
+$$ {#eq-ch07-prefix-matrices}
+(the transposes of the first $t$ rows of the row-stacked sequence matrices $\mathbf{K} \in \mathbb{R}^{T \times d_k}$ and $\mathbf{V} \in \mathbb{R}^{T \times d_v}$). Given data-dependent exponential retention factors $\alpha_s \in (0, 1]$ for $s = 1, \dots, t$, define the cumulative forgetting weights
+$$
+w_{t,j} = \prod_{s = j+1}^{t} \alpha_s \quad (0 \le j \le t, \text{ with } w_{t,t} = 1),
+\qquad
+\boldsymbol{\Lambda}_t = \operatorname{diag}(w_{t,1}, \dots, w_{t,t}) \in \mathbb{R}^{t \times t}.
+$$ {#eq-ch07-forgetting-weights}
+Notice that $w_{t,j}$ is identically the $1$-semiseparable decay entry $L_{tj}$ of @sec-ch05-ssd.
+
+Rather than taking a single gradient step on the current pair $(\mathbf{k}_t, \mathbf{v}_t)$, exponentially weighted RLS chooses $\mathbf{S}_t$ at *every* time step as the exact global minimizer of the discounted cumulative ridge objective
+$$
+\mathcal{J}_t^{\mathrm{RLS}}(\mathbf{S})
+= \frac{1}{2} \sum_{j=1}^{t} w_{t,j} \|\mathbf{S}\mathbf{k}_j - \mathbf{v}_j\|_2^2 + \frac{1}{2} \lambda_0 w_{t,0} \|\mathbf{S}\|_F^2,
+$$ {#eq-ch07-rls-objective}
+where $\lambda_0 > 0$ sets the initial isotropic regularization at $t = 0$. Setting $\nabla_{\mathbf{S}} \mathcal{J}_t^{\mathrm{RLS}}(\mathbf{S}) = \mathbf{0}$ yields the normal equations
+$$
+\mathbf{S}_t \mathbf{H}_t = \mathbf{B}_t,
+\qquad
+\mathbf{S}_t = \mathbf{B}_t \mathbf{H}_t^{-1} = \mathbf{B}_t \mathbf{P}_t,
+$$ {#eq-ch07-rls-normal}
+where the weighted cross-covariance $\mathbf{B}_t \in \mathbb{R}^{d_v \times d_k}$ and regularized key Gram (Hessian) matrix $\mathbf{H}_t \in \mathbb{R}^{d_k \times d_k}$ are
+$$
+\mathbf{B}_t = \mathbf{V}_{1:t} \boldsymbol{\Lambda}_t \mathbf{K}_{1:t}^\top = \sum_{j=1}^t w_{t,j} \mathbf{v}_j \mathbf{k}_j^\top,
+\qquad
+\mathbf{H}_t = \mathbf{K}_{1:t} \boldsymbol{\Lambda}_t \mathbf{K}_{1:t}^\top + \lambda_0 w_{t,0} \mathbf{I}_{d_k},
+$$ {#eq-ch07-rls-BH}
+and $\mathbf{P}_t := \mathbf{H}_t^{-1} \in \mathbb{R}^{d_k \times d_k}$ is the inverse empirical key covariance. Naive matrix inversion at every time step would cost $O(d_k^3)$ FLOPs. Because the decaying ridge $\lambda_0 w_{t,0} \mathbf{I}$ scales by $\alpha_t$ alongside $\mathbf{K}_{1:t}\boldsymbol{\Lambda}_t \mathbf{K}_{1:t}^\top$, $\mathbf{H}_t$ obeys an exact rank-one recursion whose inverse updates in $O(d_k^2)$ via the Sherman–Morrison identity.
+
+::: {#thm-ch07-rls-sherman-morrison}
+### Exponentially Weighted RLS via Sherman–Morrison
+Starting from $\mathbf{S}_0 = \mathbf{0} \in \mathbb{R}^{d_v \times d_k}$ and $\mathbf{P}_0 = \lambda_0^{-1} \mathbf{I}_{d_k}$, the exact minimizer $\mathbf{S}_t = \arg\min_{\mathbf{S}} \mathcal{J}_t^{\mathrm{RLS}}(\mathbf{S})$ of @eq-ch07-rls-objective evolves causally in $O(d_k^2 + d_v d_k)$ time per step via
+$$
+\begin{aligned}
+\mathbf{g}_t &= \frac{\mathbf{P}_{t-1} \mathbf{k}_t}{\alpha_t + \mathbf{k}_t^\top \mathbf{P}_{t-1} \mathbf{k}_t} \in \mathbb{R}^{d_k}, \\
+\mathbf{P}_t &= \alpha_t^{-1} \left(\mathbf{P}_{t-1} - \frac{\mathbf{P}_{t-1}\mathbf{k}_t \mathbf{k}_t^\top \mathbf{P}_{t-1}}{\alpha_t + \mathbf{k}_t^\top \mathbf{P}_{t-1} \mathbf{k}_t}\right) \\
+             &= \alpha_t^{-1}\left(\mathbf{P}_{t-1} - \mathbf{g}_t \mathbf{k}_t^\top \mathbf{P}_{t-1}\right), \\
+\mathbf{S}_t &= \mathbf{S}_{t-1} + (\mathbf{v}_t - \mathbf{S}_{t-1}\mathbf{k}_t)\mathbf{g}_t^\top \\
+             &= \mathbf{S}_{t-1}(\mathbf{I} - \mathbf{k}_t \mathbf{g}_t^\top) + \mathbf{v}_t \mathbf{g}_t^\top,
+\end{aligned}
+$$ {#eq-ch07-rls-recursion}
+where the gain vector satisfies $\mathbf{g}_t = \mathbf{P}_t \mathbf{k}_t = \mathbf{H}_t^{-1} \mathbf{k}_t$.
+:::
+
+::: {.proof}
+Because $w_{t,j} = \alpha_t w_{t-1,j}$ for all $0 \le j \le t-1$ and $w_{t,t} = 1$, the sufficient statistics in @eq-ch07-rls-BH satisfy the exact rank-one recurrences
+$$
+\mathbf{B}_t = \alpha_t \mathbf{B}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top,
+\qquad
+\mathbf{H}_t = \alpha_t \mathbf{H}_{t-1} + \mathbf{k}_t \mathbf{k}_t^\top,
+$$ {#eq-ch07-rls-BH-rec}
+with $\mathbf{B}_0 = \mathbf{0}$ and $\mathbf{H}_0 = \lambda_0 \mathbf{I}_{d_k}$. Since $\mathbf{H}_{t-1} \succ 0$ and $\alpha_t > 0$, $(\alpha_t \mathbf{H}_{t-1})^{-1} = \alpha_t^{-1} \mathbf{P}_{t-1}$. Applying the Sherman–Morrison formula $(\mathbf{A} + \mathbf{u}\mathbf{v}^\top)^{-1} = \mathbf{A}^{-1} - \frac{\mathbf{A}^{-1}\mathbf{u}\mathbf{v}^\top \mathbf{A}^{-1}}{1 + \mathbf{v}^\top \mathbf{A}^{-1}\mathbf{u}}$ with $\mathbf{A} = \alpha_t \mathbf{H}_{t-1}$ and $\mathbf{u} = \mathbf{v} = \mathbf{k}_t$ yields
+$$
+\begin{aligned}
+\mathbf{P}_t = \mathbf{H}_t^{-1}
+&= \alpha_t^{-1}\mathbf{P}_{t-1} - \frac{\alpha_t^{-2}\mathbf{P}_{t-1}\mathbf{k}_t \mathbf{k}_t^\top \mathbf{P}_{t-1}}{1 + \alpha_t^{-1}\mathbf{k}_t^\top \mathbf{P}_{t-1}\mathbf{k}_t} \\
+&= \alpha_t^{-1}\left(\mathbf{P}_{t-1} - \frac{\mathbf{P}_{t-1}\mathbf{k}_t \mathbf{k}_t^\top \mathbf{P}_{t-1}}{\alpha_t + \mathbf{k}_t^\top \mathbf{P}_{t-1}\mathbf{k}_t}\right).
+\end{aligned}
+$$
+Right-multiplying $\mathbf{P}_t$ by $\mathbf{k}_t$ gives
+$$
+\begin{aligned}
+\mathbf{P}_t \mathbf{k}_t
+&= \alpha_t^{-1}\left(\mathbf{P}_{t-1}\mathbf{k}_t - \frac{(\mathbf{k}_t^\top \mathbf{P}_{t-1}\mathbf{k}_t)\,\mathbf{P}_{t-1}\mathbf{k}_t}{\alpha_t + \mathbf{k}_t^\top \mathbf{P}_{t-1}\mathbf{k}_t}\right) \\
+&= \frac{\mathbf{P}_{t-1}\mathbf{k}_t}{\alpha_t + \mathbf{k}_t^\top \mathbf{P}_{t-1}\mathbf{k}_t} = \mathbf{g}_t.
+\end{aligned}
+$$
+Finally, substituting $\mathbf{B}_t = \alpha_t \mathbf{B}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$ into $\mathbf{S}_t = \mathbf{B}_t \mathbf{P}_t$ and using symmetry of $\mathbf{P}_{t-1}$ and $\mathbf{P}_t$ yields
+$$
+\begin{aligned}
+\mathbf{S}_t
+&= \alpha_t \mathbf{B}_{t-1} \mathbf{P}_t + \mathbf{v}_t \mathbf{k}_t^\top \mathbf{P}_t \\
+&= \mathbf{B}_{t-1}\left(\mathbf{P}_{t-1} - \mathbf{P}_{t-1}\mathbf{k}_t \mathbf{g}_t^\top\right) + \mathbf{v}_t \mathbf{g}_t^\top \\
+&= \mathbf{S}_{t-1} - \mathbf{S}_{t-1}\mathbf{k}_t \mathbf{g}_t^\top + \mathbf{v}_t \mathbf{g}_t^\top \\
+&= \mathbf{S}_{t-1} + (\mathbf{v}_t - \mathbf{S}_{t-1}\mathbf{k}_t)\mathbf{g}_t^\top,
+\end{aligned}
+$$
+establishing @eq-ch07-rls-recursion.
+:::
+
+Comparing the state update in @eq-ch07-rls-recursion directly against DeltaNet (@eq-ch07-ttt-linear-equiv) clarifies the geometric leap from first-order to second-order online memory:
+$$
+\begin{aligned}
+\text{DeltaNet (LMS):} \qquad & \mathbf{S}_t = \mathbf{S}_{t-1} + (\mathbf{v}_t - \mathbf{S}_{t-1}\mathbf{k}_t)\,(\beta_t \mathbf{k}_t)^\top, \\
+\text{Exact RLS:} \qquad & \mathbf{S}_t = \mathbf{S}_{t-1} + (\mathbf{v}_t - \mathbf{S}_{t-1}\mathbf{k}_t)\,(\mathbf{P}_t \mathbf{k}_t)^\top.
+\end{aligned}
+$$ {#eq-ch07-lms-vs-rls-update}
+Exact RLS is an *online Gauss–Newton preconditioned DeltaNet*. Instead of projecting the prediction error $\mathbf{v}_t - \mathbf{S}_{t-1}\mathbf{k}_t$ back onto the raw key $\mathbf{k}_t$, RLS projects onto the whitened direction $\mathbf{g}_t = \mathbf{H}_t^{-1}\mathbf{k}_t$, automatically shrinking updates along frequently visited high-variance eigendirections and boosting updates along rare low-variance directions. Notice also that the transition matrix $\mathbf{A}_t = \mathbf{I} - \mathbf{k}_t \mathbf{g}_t^\top$ is still a rank-one perturbation of the identity, yet its left and right rank-one factors $\mathbf{k}_t$ and $\mathbf{g}_t$ are *decoupled* (non-symmetric), echoing the generalized diagonal-plus-low-rank parameterization of RWKV-7 (@sec-ch06-gated-delta) [@peng2025rwkv7] with the second vector computed analytically from the accumulated key geometry rather than predicted blindly from $\mathbf{u}_t$.
+
+Despite its exactness, classical decaying-prior RLS (@eq-ch07-rls-recursion) suffers from two severe failure modes in deep sequence models:
+
+1. *Covariance windup*: When $\alpha_t \le \alpha < 1$, the initial ridge term $\lambda_0 w_{t,0} = \lambda_0 \prod_{s=1}^t \alpha_s$ vanishes exponentially fast. If the key stream temporarily lies inside a proper subspace of $\mathbb{R}^{d_k}$ (a quiet or trending continuous regime), eigenvalues of $\mathbf{H}_t$ in the unexcited orthogonal complement decay as $\alpha^t \lambda_0 \to 0$, causing $\mathbf{P}_t = \mathbf{H}_t^{-1}$ to *diverge exponentially* as $\alpha^{-t} \lambda_0^{-1}$. When a noisy observation eventually excites that subspace, the gain $\mathbf{g}_t$ explodes and destabilizes both forward activations and backward gradients.
+2. *Sequential training bottleneck and loss of symmetry*: Repeated subtractions in @eq-ch07-rls-recursion lose positive definiteness in FP16/BF16 arithmetic (requiring FP32 or Joseph-form stabilization), and the nonlinear dependence of $\mathbf{P}_t$ on $\mathbf{P}_{t-1}$ prevents chunkwise parallel matrix multiplication over sequence length $T$.
+
+### Prior-Anchored Ridge and Matrix-Free Readout {#sec-ch07-rls-mesanet}
+
+MesaNet [@vonoswald2026mesanet] and the test-time regression framework of @wang2025testtimeregression resolve *both* covariance windup and training sequentiality through a single algebraic modification: keeping the ridge penalty $\lambda > 0$ *constant* (non-decaying) rather than decaying it by $w_{t,0}$. Define the prior-anchored exponentially weighted ridge objective
+$$
+\mathcal{J}_t^{\mathrm{mesa}}(\mathbf{S})
+= \frac{1}{2} \sum_{j=1}^{t} w_{t,j} \|\mathbf{S}\mathbf{k}_j - \mathbf{v}_j\|_2^2 + \frac{\lambda}{2} \|\mathbf{S}\|_F^2,
+$$ {#eq-ch07-mesanet-obj}
+whose unique closed-form minimizer is
+$$
+\begin{aligned}
+\mathbf{S}_t
+&= \mathbf{V}_{1:t} \boldsymbol{\Lambda}_t \mathbf{K}_{1:t}^\top \left(\mathbf{K}_{1:t} \boldsymbol{\Lambda}_t \mathbf{K}_{1:t}^\top + \lambda \mathbf{I}_{d_k}\right)^{-1} \\
+&= \mathbf{B}_t \left(\widetilde{\mathbf{H}}_t + \lambda \mathbf{I}_{d_k}\right)^{-1},
+\end{aligned}
+$$ {#eq-ch07-mesanet-closed}
+where $\mathbf{B}_t \in \mathbb{R}^{d_v \times d_k}$ and the *unregularized* discounted Gram matrix $\widetilde{\mathbf{H}}_t \in \mathbb{R}^{d_k \times d_k}$ evolve by purely linear scalar-gated recurrences:
+$$
+\mathbf{B}_t = \alpha_t \mathbf{B}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top,
+\qquad
+\widetilde{\mathbf{H}}_t = \alpha_t \widetilde{\mathbf{H}}_{t-1} + \mathbf{k}_t \mathbf{k}_t^\top,
+\qquad
+\mathbf{B}_0 = \mathbf{0}, \quad \widetilde{\mathbf{H}}_0 = \mathbf{0}.
+$$ {#eq-ch07-mesanet-states}
+(In @vonoswald2026mesanet, $\lambda$ may be a learned positive diagonal matrix $\operatorname{diag}(\boldsymbol{\lambda})$ with $\lambda_i > 0$ per key coordinate.)
+
+This simple change alters the entire computational and numerical structure of the operator. First, because $\widetilde{\mathbf{H}}_t \succeq \mathbf{0}$, every eigenvalue of $\widetilde{\mathbf{H}}_t + \lambda \mathbf{I}_{d_k}$ is strictly bounded below by $\lambda > 0$ for all $t \ge 1$, eliminating covariance windup permanently. Second, both recurrences in @eq-ch07-mesanet-states have the exact $1$-semiseparable scalar-decay form of Mamba-2 SSD (@sec-ch05-ssd): all prefix states $(\mathbf{B}_t, \widetilde{\mathbf{H}}_t)$ across a sequence of length $T$ can be computed with *zero staleness error* via hardware-efficient chunkwise matrix multiplications (@sec-ch09-chunk-dual).
+
+The price of non-decaying regularization is that $\widetilde{\mathbf{H}}_t + \lambda \mathbf{I} = \alpha_t(\widetilde{\mathbf{H}}_{t-1} + \lambda \mathbf{I}) + (1 - \alpha_t)\lambda \mathbf{I} + \mathbf{k}_t \mathbf{k}_t^\top$ acquires a full-rank restoring term $(1 - \alpha_t)\lambda \mathbf{I}$, breaking rank-one Sherman–Morrison updates for $(\widetilde{\mathbf{H}}_t + \lambda \mathbf{I})^{-1}$. MesaNet bypasses explicit $O(d_k^3)$ inversion entirely by noting that the layer readout $\mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t$ only requires solving a single symmetric positive-definite (SPD) linear system against the query vector $\mathbf{q}_t$, never forming $\mathbf{S}_t$ explicitly.
+
+::: {#prp-ch07-mesanet-cg}
+### Matrix-Free Conjugate Gradient Readout and Implicit Adjoint
+Let $\mathbf{A}_t := \widetilde{\mathbf{H}}_t + \lambda \mathbf{I}_{d_k} \succ 0$ and define the whitened query $\tilde{\mathbf{q}}_t \in \mathbb{R}^{d_k}$ as the unique solution to
+$$
+\mathbf{A}_t \tilde{\mathbf{q}}_t = \mathbf{q}_t.
+$$ {#eq-ch07-cg-forward}
+Then:
+
+1. *Matrix-free readout*: The exact MesaNet output is $\mathbf{o}_t = \mathbf{B}_t \tilde{\mathbf{q}}_t$. Approximating $\tilde{\mathbf{q}}_t$ by $K_{\mathrm{CG}}$ iterations of Conjugate Gradient (CG) initialized at $\tilde{\mathbf{q}}_t^{(0)} = \mathbf{0}$ costs $O(K_{\mathrm{CG}} d_k^2)$ FLOPs and reduces the $\mathbf{A}_t$-norm error by at least
+   $$
+   \|\tilde{\mathbf{q}}_t^{(K_{\mathrm{CG}})} - \tilde{\mathbf{q}}_t\|_{\mathbf{A}_t}
+   \le 2 \left(\frac{\sqrt{\kappa_{\mathrm{reg},t}} - 1}{\sqrt{\kappa_{\mathrm{reg},t}} + 1}\right)^{K_{\mathrm{CG}}} \|\tilde{\mathbf{q}}_t\|_{\mathbf{A}_t},
+   \qquad
+   \kappa_{\mathrm{reg},t} = \frac{\lambda_{\max}(\widetilde{\mathbf{H}}_t) + \lambda}{\lambda_{\min}(\widetilde{\mathbf{H}}_t) + \lambda}.
+   $$ {#eq-ch07-cg-rate}
+2. *Implicit backward pass*: Let $\bar{\mathbf{o}}_t = \partial \mathcal{L}_{\mathrm{outer}} / \partial \mathbf{o}_t \in \mathbb{R}^{d_v}$ be the upstream loss gradient at step $t$. Writing $\bar{\mathbf{q}}_t^{\mathrm{int}} = \mathbf{B}_t^\top \bar{\mathbf{o}}_t$ and solving a single adjoint SPD system
+   $$
+   \mathbf{A}_t \mathbf{u}_t = \mathbf{B}_t^\top \bar{\mathbf{o}}_t
+   $$ {#eq-ch07-cg-adjoint}
+   yields the exact outer gradients with respect to the query and both recurrent states without differentiating through the CG loop:
+   $$
+   \frac{\partial \mathcal{L}_{\mathrm{outer}}}{\partial \mathbf{q}_t} = \mathbf{u}_t,
+   \qquad
+   \frac{\partial \mathcal{L}_{\mathrm{outer}}}{\partial \mathbf{B}_t} = \bar{\mathbf{o}}_t \tilde{\mathbf{q}}_t^\top,
+   \qquad
+   \frac{\partial \mathcal{L}_{\mathrm{outer}}}{\partial \widetilde{\mathbf{H}}_t} = -\frac{1}{2}\left(\mathbf{u}_t \tilde{\mathbf{q}}_t^\top + \tilde{\mathbf{q}}_t \mathbf{u}_t^\top\right).
+   $$ {#eq-ch07-cg-grads}
+:::
+
+::: {.proof}
+Claim 1 follows immediately from @eq-ch07-mesanet-closed, since $\mathbf{o}_t = \mathbf{B}_t \mathbf{A}_t^{-1}\mathbf{q}_t = \mathbf{B}_t \tilde{\mathbf{q}}_t$, together with the classical Chebyshev polynomial optimality bound for Krylov subspaces on SPD matrices of condition number $\kappa_{\mathrm{reg},t}$.
+
+For Claim 2, taking the first variation of $\mathbf{o}_t = \mathbf{B}_t \tilde{\mathbf{q}}_t$ and $\mathbf{A}_t \tilde{\mathbf{q}}_t = \mathbf{q}_t$ gives $\mathrm{d}\mathbf{o}_t = (\mathrm{d}\mathbf{B}_t)\tilde{\mathbf{q}}_t + \mathbf{B}_t \mathrm{d}\tilde{\mathbf{q}}_t$ and $\mathrm{d}\tilde{\mathbf{q}}_t = \mathbf{A}_t^{-1}(\mathrm{d}\mathbf{q}_t - (\mathrm{d}\widetilde{\mathbf{H}}_t)\tilde{\mathbf{q}}_t)$. Pairing with the upstream gradient $\bar{\mathbf{o}}_t$ and using symmetry of $\mathbf{A}_t = \mathbf{A}_t^\top$ yields
+$$
+\begin{aligned}
+\langle \bar{\mathbf{o}}_t, \mathrm{d}\mathbf{o}_t \rangle
+&= \langle \bar{\mathbf{o}}_t \tilde{\mathbf{q}}_t^\top, \mathrm{d}\mathbf{B}_t \rangle \\
+&\quad {} + \langle \mathbf{B}_t^\top \bar{\mathbf{o}}_t, \mathbf{A}_t^{-1}(\mathrm{d}\mathbf{q}_t - (\mathrm{d}\widetilde{\mathbf{H}}_t)\tilde{\mathbf{q}}_t) \rangle \\
+&= \langle \bar{\mathbf{o}}_t \tilde{\mathbf{q}}_t^\top, \mathrm{d}\mathbf{B}_t \rangle + \langle \mathbf{u}_t, \mathrm{d}\mathbf{q}_t \rangle - \langle \mathbf{u}_t \tilde{\mathbf{q}}_t^\top, \mathrm{d}\widetilde{\mathbf{H}}_t \rangle.
+\end{aligned}
+$$
+Symmetrizing the $\widetilde{\mathbf{H}}_t$ cotangent because $\widetilde{\mathbf{H}}_t$ is constrained to the subspace of symmetric matrices yields @eq-ch07-cg-grads.
+:::
+
+@prp-ch07-mesanet-cg explains how MesaNet trains at scale with $O(1)$ activation memory in the CG iteration count $K_{\mathrm{CG}}$: forward and backward passes each invoke $K_{\mathrm{CG}}$ matrix-vector products with $\mathbf{A}_t$ (typically $K_{\mathrm{CG}} \in \{4, \dots, 8\}$). It also exposes MesaNet's exact costs and failure regimes:
+
+1. *Doubled state footprint*: Maintaining $\widetilde{\mathbf{H}}_t \in \mathbb{R}^{d_k \times d_k}$ alongside $\mathbf{B}_t \in \mathbb{R}^{d_v \times d_k}$ adds $d_k^2$ state scalars per head (doubling recurrent memory when $d_v = d_k$) and $O(K_{\mathrm{CG}} d_k^2)$ per-step readout FLOPs.
+2. *Krylov truncation under extreme ill-conditioning*: Because @eq-ch07-cg-rate contracts at rate $(\sqrt{\kappa_{\mathrm{reg},t}} - 1)/(\sqrt{\kappa_{\mathrm{reg},t}} + 1)$, using a tiny fixed budget such as $K_{\mathrm{CG}} = 4$ when $\kappa_{\mathrm{reg},t} \gg 100$ leaves substantial residual error in minor eigendirections, degrading MesaNet back toward poorly preconditioned linear attention unless $\lambda$ is large enough to cap $\kappa_{\mathrm{reg},t}$ or $K_{\mathrm{CG}}$ is increased.
+3. *Linear rank ceiling*: Like DeltaNet and exact RLS, MesaNet remains linear in $\mathbf{q}_t$ and cannot store more than $d_k$ arbitrary key-value pairs per head without superposition error.
+
+### Conditioning and Convergence Separation {#sec-ch07-rls-conditioning}
+
+We now prove the quantitative convergence separation between first-order DeltaNet (LMS) and second-order RLS/MesaNet when input keys are strongly correlated—the standard regime for continuous time-series embeddings.
+
+::: {#thm-ch07-conditioning}
+### Condition-Number Separation Between LMS and RLS
+Let keys $\mathbf{k}_t \in \mathbb{R}^{d_k}$ be drawn i.i.d. from $\mathcal{N}(\mathbf{0}, \boldsymbol{\Sigma}_k)$ with $\boldsymbol{\Sigma}_k \succ 0$, eigenvalues $0 < \mu_{\min} \le \dots \le \mu_{\max}$, and condition number $\kappa = \mu_{\max}/\mu_{\min}$. Suppose target values follow the linear model $\mathbf{v}_t = \mathbf{S}^\star \mathbf{k}_t + \boldsymbol{\varepsilon}_t$ with $\mathbf{S}^\star \in \mathbb{R}^{d_v \times d_k}$ and independent isotropic noise $\boldsymbol{\varepsilon}_t \sim \mathcal{N}(\mathbf{0}, \sigma_\varepsilon^2 \mathbf{I}_{d_v})$. Starting from $\mathbf{S}_0 = \mathbf{0}$:
+
+1. *First-order LMS / DeltaNet*: Under constant step size $\beta > 0$, the expected parameter error $\mathbf{E}_t = \mathbb{E}[\mathbf{S}_t] - \mathbf{S}^\star$ evolves as $\mathbf{E}_t = -\mathbf{S}^\star(\mathbf{I} - \beta \boldsymbol{\Sigma}_k)^t$. Mean convergence across all directions requires $0 < \beta < 2 / \mu_{\max}$, and even at the minimax-optimal step size $\beta^\star = 2 / (\mu_{\max} + \mu_{\min})$, the spectral contraction factor is
+   $$
+   \rho_{\mathrm{LMS}} = \|\mathbf{I} - \beta^\star \boldsymbol{\Sigma}_k\|_2 = \frac{\kappa - 1}{\kappa + 1},
+   $$ {#eq-ch07-lms-rate}
+   so achieving $\|\mathbf{E}_t\|_2 \le \varepsilon \|\mathbf{S}^\star\|_2$ for arbitrary $\mathbf{S}^\star$ requires
+   $$
+   T_{\mathrm{LMS}}(\varepsilon) \ge \frac{\kappa + 1}{2} \log \frac{1}{\varepsilon} = \Omega\left(\kappa \log \frac{1}{\varepsilon}\right).
+   $$ {#eq-ch07-lms-steps}
+   (Moreover, mean-square stability under random Gaussian keys enforces the stricter ceiling $\beta < 2 / (\operatorname{tr}(\boldsymbol{\Sigma}_k) + 2\mu_{\max})$ and introduces a nonzero constant-step misadjustment floor proportional to $\beta \sigma_\varepsilon^2$.)
+2. *Second-order RLS*: Set $\alpha_t = 1$ (stationary window). In the noiseless limit ($\sigma_\varepsilon = 0$, $\lambda_0 \to 0^+$), RLS achieves *exact zero error* $\mathbf{S}_t = \mathbf{S}^\star$ almost surely for all $t \ge d_k$, independent of $\kappa$. For any noise level $\sigma_\varepsilon > 0$ and $\lambda_0 \to 0^+$, the expected out-of-sample predictive risk at any step $t > d_k + 1$ equals
+   $$
+   \mathbb{E}\left[\|(\mathbf{S}_t - \mathbf{S}^\star)\mathbf{k}_{\mathrm{test}}\|_2^2\right]
+   = \frac{d_k d_v \sigma_\varepsilon^2}{t - d_k - 1},
+   $$ {#eq-ch07-rls-wishart}
+   which is *completely invariant to the condition number* $\kappa$.
+:::
+
+::: {.proof}
+For Claim 1, subtracting $\mathbf{S}^\star$ from $\mathbf{S}_t = \mathbf{S}_{t-1} + \beta (\mathbf{S}^\star \mathbf{k}_t + \boldsymbol{\varepsilon}_t - \mathbf{S}_{t-1}\mathbf{k}_t)\mathbf{k}_t^\top$ gives $\mathbf{S}_t - \mathbf{S}^\star = (\mathbf{S}_{t-1} - \mathbf{S}^\star)(\mathbf{I} - \beta \mathbf{k}_t \mathbf{k}_t^\top) + \beta \boldsymbol{\varepsilon}_t \mathbf{k}_t^\top$. Since $\mathbf{k}_t$ and $\boldsymbol{\varepsilon}_t$ are independent of $\mathbf{S}_{t-1}$ and $\mathbb{E}[\boldsymbol{\varepsilon}_t \mathbf{k}_t^\top] = \mathbf{0}$, taking expectations yields $\mathbf{E}_t = \mathbf{E}_{t-1}(\mathbf{I} - \beta \boldsymbol{\Sigma}_k) = -\mathbf{S}^\star (\mathbf{I} - \beta \boldsymbol{\Sigma}_k)^t$. Stability requires $|1 - \beta \mu_i| < 1$ for all $i$, hence $0 < \beta < 2 / \mu_{\max}$. Minimizing $\max_i |1 - \beta \mu_i| = \max(|1 - \beta \mu_{\min}|, |1 - \beta \mu_{\max}|)$ balances the two extremes $1 - \beta^\star \mu_{\min} = \beta^\star \mu_{\max} - 1$, yielding $\beta^\star = 2 / (\mu_{\max} + \mu_{\min})$ and @eq-ch07-lms-rate. Selecting $\mathbf{S}^\star$ supported on the $\mu_{\min}$ eigenvector gives $\|\mathbf{E}_t\|_2 / \|\mathbf{S}^\star\|_2 = (1 - \frac{2}{\kappa+1})^t$; using $-\log(1 - x) \ge x$ for $x \in (0, 1)$ gives @eq-ch07-lms-steps.
+
+For Claim 2, when $t \ge d_k$, the Gaussian matrix $\mathbf{K}_{1:t} \in \mathbb{R}^{d_k \times t}$ has full row rank $d_k$ with probability $1$, so $\mathbf{H}_t = \mathbf{K}_{1:t}\mathbf{K}_{1:t}^\top$ is almost surely invertible. Letting $\mathbf{E}_{1:t} = [\boldsymbol{\varepsilon}_1, \dots, \boldsymbol{\varepsilon}_t] \in \mathbb{R}^{d_v \times t}$, we have $\mathbf{V}_{1:t} = \mathbf{S}^\star \mathbf{K}_{1:t} + \mathbf{E}_{1:t}$, and the RLS estimator at $\lambda_0 \to 0^+$ satisfies
+$$
+\begin{aligned}
+\mathbf{S}_t - \mathbf{S}^\star
+&= (\mathbf{S}^\star \mathbf{K}_{1:t} + \mathbf{E}_{1:t})\mathbf{K}_{1:t}^\top (\mathbf{K}_{1:t}\mathbf{K}_{1:t}^\top)^{-1} - \mathbf{S}^\star \\
+&= \mathbf{E}_{1:t} \mathbf{K}_{1:t}^\top (\mathbf{K}_{1:t}\mathbf{K}_{1:t}^\top)^{-1}.
+\end{aligned}
+$$
+When $\sigma_\varepsilon = 0$, $\mathbf{E}_{1:t} = \mathbf{0}$, so $\mathbf{S}_t = \mathbf{S}^\star$ exactly for all $t \ge d_k$. For $\sigma_\varepsilon > 0$ and an independent test key $\mathbf{k}_{\mathrm{test}} \sim \mathcal{N}(\mathbf{0}, \boldsymbol{\Sigma}_k)$, conditioning on $\mathbf{K}_{1:t}$ and using $\mathbb{E}[\mathbf{E}_{1:t}^\top \mathbf{E}_{1:t}] = d_v \sigma_\varepsilon^2 \mathbf{I}_t$ yields
+$$
+\begin{aligned}
+\mathbb{E}\left[\|(\mathbf{S}_t - \mathbf{S}^\star)\mathbf{k}_{\mathrm{test}}\|_2^2 \mid \mathbf{K}_{1:t}\right]
+&= \mathbb{E}\left[\operatorname{tr}\left(\mathbf{E}_{1:t}\mathbf{K}_{1:t}^\top \mathbf{H}_t^{-1} \boldsymbol{\Sigma}_k \mathbf{H}_t^{-1} \mathbf{K}_{1:t} \mathbf{E}_{1:t}^\top\right) \mid \mathbf{K}_{1:t}\right] \\
+&= d_v \sigma_\varepsilon^2 \operatorname{tr}\left(\mathbf{H}_t^{-1} \boldsymbol{\Sigma}_k\right).
+\end{aligned}
+$$
+Because $\mathbf{H}_t = \mathbf{K}_{1:t}\mathbf{K}_{1:t}^\top$ follows a Wishart distribution $\mathcal{W}_{d_k}(\boldsymbol{\Sigma}_k, t)$, its inverse $\mathbf{H}_t^{-1}$ follows an inverse-Wishart distribution with exact expectation $\mathbb{E}[\mathbf{H}_t^{-1}] = \frac{1}{t - d_k - 1}\boldsymbol{\Sigma}_k^{-1}$ for every $t > d_k + 1$. Taking the outer expectation cancels $\boldsymbol{\Sigma}_k$ identically:
+$$
+\begin{aligned}
+\mathbb{E}\left[\|(\mathbf{S}_t - \mathbf{S}^\star)\mathbf{k}_{\mathrm{test}}\|_2^2\right]
+&= \frac{d_v \sigma_\varepsilon^2}{t - d_k - 1}\operatorname{tr}\left(\boldsymbol{\Sigma}_k^{-1} \boldsymbol{\Sigma}_k\right) \\
+&= \frac{d_k d_v \sigma_\varepsilon^2}{t - d_k - 1},
+\end{aligned}
+$$
+completing the proof.
+:::
+
+@thm-ch07-conditioning quantifies why second-order test-time regression provides an outsized advantage on continuous streams compared to discrete natural language tokens whose embeddings are nearly isotropic. In an autoregressive continuous patch stream with lag-1 correlation $0.95$, the Toeplitz covariance of consecutive bars easily reaches $\kappa > 100$. While LMS requires hundreds of observations to resolve the low-variance orthogonal combinations of recent bars (such as curvature, acceleration, or cross-channel spreads), RLS whitens those directions immediately once $t > d_k$.
+
+::: {#exm-ch07-correlated-keys}
+### Convergence on Isotropic Versus Correlated Continuous Keys
+Consider an associative memory head with key dimension $d_k = 16$, observation noise $\sigma_\varepsilon = 0.02$, and target $\mathbf{S}^\star$ normalized to $\|\mathbf{S}^\star\|_F = 1$. Keys are drawn from $\mathcal{N}(\mathbf{0}, \boldsymbol{\Sigma}_k)$ where $\boldsymbol{\Sigma}_k$ has unit trace ($\mathbb{E}[\|\mathbf{k}_t\|_2^2] = 1$) and geometric eigenvalues spanning $[1, 1/\kappa]$ for $\kappa = 1$ (isotropic) and $\kappa = 100$ (correlated). We compare DeltaNet/LMS ($\beta = 0.85$), exact RLS ($\alpha = 1, \lambda_0 = 10^{-3}$), and MesaNet with $K_{\mathrm{CG}} \in \{4, 8\}$ across $200$ independent trials, tracking relative parameter error $\|\mathbf{S}_t - \mathbf{S}^\star\|_F^2 / \|\mathbf{S}^\star\|_F^2$ (equal to expected retrieval MSE on isotropic unit queries).
+
+@fig-ch07-lms-vs-rls plots the resulting trajectories. At $\kappa = 1$, LMS converges smoothly until it hits its constant-step misadjustment plateau ($5.3 \times 10^{-3}$ at $t = 250$), whereas exact RLS and MesaNet (CG-8) drop sharply past the full-rank threshold $t = d_k = 16$ and reach $4.3 \times 10^{-4}$ at $t = 250$ without a fixed-step floor; even CG-4 tracks RLS closely to $4.4 \times 10^{-4}$. At $\kappa = 100$, the separation widens dramatically: LMS stalls at $0.171$ by $t = 100$ and $0.0581$ by $t = 250$, whereas exact RLS reaches $6.75 \times 10^{-3}$ at $t = 100$ and $2.37 \times 10^{-3}$ at $t = 250$—more than $24\times$ lower error. Simultaneously, panel (b) validates the truncation warning of @prp-ch07-mesanet-cg: with $K_{\mathrm{CG}} = 4$, Krylov convergence stalls near $0.199$ under $\kappa = 100$, whereas raising the budget to $K_{\mathrm{CG}} = 8$ restores rapid convergence ($0.0263$ at $t = 250$).
+:::
+
+![Empirical convergence of first-order DeltaNet (LMS), matrix-free MesaNet ($K_{\mathrm{CG}} = 4$ and $K_{\mathrm{CG}} = 8$), and exact Sherman–Morrison RLS ($d_k = 16$, $\sigma_\varepsilon = 0.02$, $\lambda = 10^{-3}$, averaged over $200$ trials). (a) Under isotropic keys ($\kappa = 1$), all second-order variants converge tightly past $t = d_k$ while LMS plateaus at its constant-step misadjustment floor. (b) Under correlated keys ($\kappa = 100$), LMS slows linearly in $\kappa$ and CG-4 suffers Krylov truncation, whereas exact RLS achieves $24\times$ lower error than LMS by $t = 250$.](../figures/ch07/fig07_02_lms_vs_rls_conditioning){#fig-ch07-lms-vs-rls width="94%"}
+
+### Reference Tensor Contractions {#sec-ch07-rls-code}
+
+To make the state layouts and arithmetic trade-offs concrete, Listing 1 contrasts a single recurrent decoding step of first-order Gated DeltaNet (LMS), exact Sherman–Morrison RLS, and matrix-free MesaNet CG readout using canonical tensor shapes `[B, n_h, d_k]` and `[B, n_h, d_v, d_k]`.
+
+```python
+import torch
+
+def gated_deltanet_step(S, q, k, v, alpha, beta):
+    # S: [B, n_h, d_v, d_k], q/k: [B, n_h, d_k], v: [B, n_h, d_v], alpha/beta: [B, n_h, 1]
+    S_dec = alpha.unsqueeze(-1) * S                               # [B, n_h, d_v, d_k]
+    pred  = torch.einsum("bhvk,bhk->bhv", S_dec, k)               # [B, n_h, d_v]
+    err   = v - pred                                              # [B, n_h, d_v]
+    S_new = S_dec + torch.einsum("bhv,bhk->bhvk", beta * err, k)  # [B, n_h, d_v, d_k]
+    o     = torch.einsum("bhvk,bhk->bhv", S_new, q)               # [B, n_h, d_v]
+    return o, S_new
+
+def rls_sherman_morrison_step(S, P, q, k, v, alpha):
+    # S: [B, n_h, d_v, d_k], P: [B, n_h, d_k, d_k], alpha: [B, n_h, 1]
+    Pk    = torch.einsum("bhij,bhj->bhi", P, k)                   # [B, n_h, d_k]
+    denom = alpha + torch.einsum("bhi,bhi->bh", k, Pk).unsqueeze(-1)  # [B, n_h, 1]
+    g     = Pk / denom                                            # [B, n_h, d_k]
+    P_new = (P - torch.einsum("bhi,bhj->bhij", g, Pk)) / alpha.unsqueeze(-1)
+    err   = v - torch.einsum("bhvk,bhk->bhv", S, k)               # [B, n_h, d_v]
+    S_new = S + torch.einsum("bhv,bhk->bhvk", err, g)             # [B, n_h, d_v, d_k]
+    o     = torch.einsum("bhvk,bhk->bhv", S_new, q)               # [B, n_h, d_v]
+    return o, S_new, P_new
+
+def mesanet_cg_step(B_st, H_st, q, k, v, alpha, lam, n_cg=6):
+    # B_st: [B, n_h, d_v, d_k], H_st: [B, n_h, d_k, d_k], lam: scalar or [1, 1, d_k]
+    a_mat = alpha.unsqueeze(-1)
+    B_new = a_mat * B_st + torch.einsum("bhv,bhk->bhvk", v, k)    # [B, n_h, d_v, d_k]
+    H_new = a_mat * H_st + torch.einsum("bhi,bhj->bhij", k, k)    # [B, n_h, d_k, d_k]
+    # Solve (H_new + lam * I) q_tilde = q via n_cg iterations of Conjugate Gradient
+    q_til = torch.zeros_like(q)                                   # [B, n_h, d_k]
+    r     = q.clone()                                             # [B, n_h, d_k]
+    p     = r.clone()                                             # [B, n_h, d_k]
+    rsold = (r * r).sum(dim=-1, keepdim=True)                     # [B, n_h, 1]
+    for _ in range(n_cg):
+        Ap    = torch.einsum("bhij,bhj->bhi", H_new, p) + lam * p # [B, n_h, d_k]
+        step  = rsold / ((p * Ap).sum(dim=-1, keepdim=True) + 1e-8)
+        q_til = q_til + step * p
+        r     = r - step * Ap
+        rsnew = (r * r).sum(dim=-1, keepdim=True)
+        p     = r + (rsnew / (rsold + 1e-8)) * p
+        rsold = rsnew
+    o = torch.einsum("bhvk,bhk->bhv", B_new, q_til)               # [B, n_h, d_v]
+    return o, B_new, H_new
+```
+
+In streaming deployment, notice that `rls_sherman_morrison_step` requires only two $d_k \times d_k$ matrix-vector/outer operations per step (often faster than `mesanet_cg_step` at $n_{\mathrm{cg}} = 6$), yet must run in FP32 and cannot be parallelized across $T$ during training. Conversely, `mesanet_cg_step` updates `B_new` and `H_new` via scalar-gated linear recurrences that map cleanly onto chunkwise matrix multiplication during prefill and training, paying $n_{\mathrm{cg}}$ matrix-vector products only at readout. @tbl-ch07-online-optimizers summarizes the exact structural trade-offs across all five online-optimization memory families introduced in this chapter.
+
+| Operator | Inner Model $f(\mathbf{q}; \mathbf{W})$ | Inner Optimizer | Per-Head State | Step Readout + Update FLOPs | Chunkwise Training | Primary Failure Regime |
+|---|---|---|---|---|---|---|
+| TTT-Linear [@sun2024ttt] | Linear (+ optional $\operatorname{LN}$) | Online SGD | $d_v d_k$ | $O(d_v d_k)$ | Mini-batch stale (or WY if no $\operatorname{LN}$) | Slow under correlated keys ($\kappa \gg 1$); rank-$d_k$ ceiling |
+| TTT-MLP [@sun2024ttt] | 2-layer MLP (width $d_m$) | Mini-batch SGD | $d_m(d_k + d_v)$ | $O(d_m(d_k + d_v))$ | Mini-batch stale ($B_c$ trade-off) | High variance on low-SNR streams; second-order training cost |
+| Titans [@behrouz2025titans] | Linear or deep MLP | Heavy-ball momentum + decay | $2|\mathbf{W}|$ ($(\mathbf{W}_t, \mathbf{M}_t)$) | $O(|\mathbf{W}|)$ | Mini-batch stale | Heavy-tailed outlier spikes amplified by $\frac{1+r\eta}{(1-\eta^2)(1-r\eta)}$ |
+| Decaying-Prior RLS [@haykin2002adaptive] | Linear ($\mathbf{S}_t \mathbf{q}_t$) | Exact Sherman–Morrison | $d_v d_k + d_k^2$ | $O(d_v d_k + d_k^2)$ | Strictly sequential | Covariance windup ($\mathbf{P}_t \to \infty$) on rank-deficient streams |
+| MesaNet [@vonoswald2026mesanet] | Linear ($\mathbf{B}_t (\widetilde{\mathbf{H}}_t + \lambda\mathbf{I})^{-1}\mathbf{q}_t$) | Prior-anchored ridge + CG | $d_v d_k + d_k^2$ | $O(d_v d_k + K_{\mathrm{CG}} d_k^2)$ | Exact chunkwise (SSD dual) | Krylov truncation when $K_{\mathrm{CG}} \ll \sqrt{\kappa_{\mathrm{reg}}}$; rank-$d_k$ ceiling |
+
+: Structural comparison of online-optimization memory operators in canonical notation ($|\mathbf{W}|$ denotes inner parameter count). {#tbl-ch07-online-optimizers}
+
+## Equivalence to Kalman Filtering {#sec-ch07-kalman-bridge}
+
+The progression from additive linear attention (@sec-ch04) through selective state spaces (@sec-ch05), rank-one delta rules (@sec-ch06), and second-order recursive least squares (@sec-ch07-rls) appears on the surface to belong to deep learning and online convex optimization. In reality, it reconstructs—piece by piece—the optimal Bayesian state-space filter derived in @sec-ch01-kalman [@kalman1960new]. Proving this exact isomorphism closes the theoretical arc of Parts I and II and reveals precisely which probabilistic assumptions each modern sequence operator implicitly enforces or discards.
+
+### Exact Linear Gaussian Isomorphism {#sec-ch07-kalman-theorem}
+
+Consider tracking a time-varying linear association map $\mathbf{Z}_t \in \mathbb{R}^{d_v \times d_k}$ from sequential noisy observations $\mathbf{v}_t = \mathbf{Z}_t \mathbf{k}_t + \boldsymbol{\varepsilon}_t$, where $\boldsymbol{\varepsilon}_t \sim \mathcal{N}(\mathbf{0}, \sigma_\varepsilon^2 \mathbf{I}_{d_v})$ and keys $\mathbf{k}_t \in \mathbb{R}^{d_k}$ serve as known time-varying observation vectors. Because every row $\mathbf{z}_{t,i}^\top \in \mathbb{R}^{1 \times d_k}$ ($i = 1, \dots, d_v$) of $\mathbf{Z}_t$ observes scalar output $v_{t,i} = \mathbf{k}_t^\top \mathbf{z}_{t,i} + \varepsilon_{t,i}$ through the *identical* measurement matrix $\mathbf{C}_t = \mathbf{k}_t^\top \in \mathbb{R}^{1 \times d_k}$ with identical noise variance $\sigma_\varepsilon^2$, all $d_v$ rows share the exact same posterior covariance $\boldsymbol{\Sigma}_{t \mid t} \in \mathbb{R}^{d_k \times d_k}$ and Kalman gain vector $\mathbf{k}_t^{\mathrm{kal}} \in \mathbb{R}^{d_k}$ (equivalently, the vectorized latent state $\operatorname{vec}(\mathbf{Z}_t^\top) \in \mathbb{R}^{d_v d_k}$ has block-Kronecker covariance $\mathbf{I}_{d_v} \otimes \boldsymbol{\Sigma}_{t \mid t}$ and Kalman gain $\mathbf{K}_t^{\mathrm{kal}} = \mathbf{I}_{d_v} \otimes \mathbf{k}_t^{\mathrm{kal}}$).
+
+::: {#thm-ch07-rls-kalman}
+### Exact Equivalence of Exponentially Weighted RLS and the Kalman Filter
+For each output coordinate $i \in \{1, \dots, d_v\}$, consider the discrete-time linear-Gaussian state-space model with latent parameter vector $\mathbf{z}_{t,i} \in \mathbb{R}^{d_k}$ and scalar observation $v_{t,i} \in \mathbb{R}$:
+$$
+\begin{aligned}
+\mathbf{z}_{t,i} &= \mathbf{z}_{t-1,i} + \mathbf{w}_{t,i}, & \mathbf{w}_{t,i} &\sim \mathcal{N}\left(\mathbf{0}, \mathbf{Q}_t\right), \\
+v_{t,i} &= \mathbf{k}_t^\top \mathbf{z}_{t,i} + \varepsilon_{t,i}, & \varepsilon_{t,i} &\sim \mathcal{N}\left(0, \sigma_\varepsilon^2\right),
+\end{aligned}
+$$ {#eq-ch07-kalman-ssm}
+initialized with independent Gaussian priors $\mathbf{z}_{0,i} \sim \mathcal{N}(\mathbf{0}, \boldsymbol{\Sigma}_{0 \mid 0})$ where $\boldsymbol{\Sigma}_{0 \mid 0} = \sigma_\varepsilon^2 \lambda_0^{-1} \mathbf{I}_{d_k}$. Specify the adaptive (variance-inflating) random-walk process covariance
+$$
+\mathbf{Q}_t = (\alpha_t^{-1} - 1)\boldsymbol{\Sigma}_{t-1 \mid t-1}, \qquad \alpha_t \in (0, 1].
+$$ {#eq-ch07-kalman-Q}
+Let $\widehat{\mathbf{S}}_t \in \mathbb{R}^{d_v \times d_k}$ be the matrix whose $i$-th row is the Kalman filter posterior mean $\widehat{\mathbf{z}}_{t \mid t, i}^\top$, and let $\mathbf{k}_t^{\mathrm{kal}} \in \mathbb{R}^{d_k}$ be the shared Kalman gain. Then for every $t \ge 1$, the Kalman filter and exponentially weighted RLS (@thm-ch07-rls-sherman-morrison) are algebraically identical under the scaling identification
+$$
+\widehat{\mathbf{S}}_t = \mathbf{S}_t,
+\qquad
+\boldsymbol{\Sigma}_{t \mid t} = \sigma_\varepsilon^2 \mathbf{P}_t,
+\qquad
+\mathbf{k}_t^{\mathrm{kal}} = \mathbf{g}_t = \mathbf{P}_t \mathbf{k}_t.
+$$ {#eq-ch07-kalman-identity}
+Moreover, the variance-inflating prediction step @eq-ch07-kalman-Q is equivalent to Bayesian power-discounting of the previous posterior, $p_{t \mid t-1}(\mathbf{z}_{t,i}) \propto [p_{t-1 \mid t-1}(\mathbf{z}_{t,i})]^{\alpha_t}$.
+:::
+
+::: {.proof}
+We proceed by induction on $t$. At $t = 0$, $\widehat{\mathbf{S}}_0 = \mathbf{0} = \mathbf{S}_0$ and $\boldsymbol{\Sigma}_{0 \mid 0} = \sigma_\varepsilon^2 \lambda_0^{-1}\mathbf{I}_{d_k} = \sigma_\varepsilon^2 \mathbf{P}_0$. Assume $\widehat{\mathbf{S}}_{t-1} = \mathbf{S}_{t-1}$ and $\boldsymbol{\Sigma}_{t-1 \mid t-1} = \sigma_\varepsilon^2 \mathbf{P}_{t-1}$ at step $t - 1$.
+
+*Step 1 (Kalman prediction).* Under the random walk @eq-ch07-kalman-ssm with process covariance @eq-ch07-kalman-Q, the prior mean and covariance entering step $t$ are $\widehat{\mathbf{z}}_{t \mid t-1, i} = \widehat{\mathbf{z}}_{t-1 \mid t-1, i}$ and
+$$
+\begin{aligned}
+\boldsymbol{\Sigma}_{t \mid t-1}
+&= \boldsymbol{\Sigma}_{t-1 \mid t-1} + (\alpha_t^{-1} - 1)\boldsymbol{\Sigma}_{t-1 \mid t-1} \\
+&= \alpha_t^{-1} \boldsymbol{\Sigma}_{t-1 \mid t-1} = \alpha_t^{-1} \sigma_\varepsilon^2 \mathbf{P}_{t-1}.
+\end{aligned}
+$$
+Equivalently, raising the Gaussian density $\mathcal{N}(\widehat{\mathbf{z}}_{t-1 \mid t-1, i}, \boldsymbol{\Sigma}_{t-1 \mid t-1})$ to power $\alpha_t$ leaves its mean unchanged while multiplying its precision $\boldsymbol{\Sigma}_{t-1 \mid t-1}^{-1}$ by $\alpha_t$, yielding $\mathcal{N}(\widehat{\mathbf{z}}_{t-1 \mid t-1, i}, \alpha_t^{-1}\boldsymbol{\Sigma}_{t-1 \mid t-1})$.
+
+*Step 2 (Kalman gain).* Applying the standard Kalman gain formula from @sec-ch01-kalman with measurement row $\mathbf{C}_t = \mathbf{k}_t^\top$ and observation variance $\sigma_\varepsilon^2$:
+$$
+\begin{aligned}
+\mathbf{k}_t^{\mathrm{kal}}
+&= \frac{\boldsymbol{\Sigma}_{t \mid t-1} \mathbf{k}_t}{\mathbf{k}_t^\top \boldsymbol{\Sigma}_{t \mid t-1} \mathbf{k}_t + \sigma_\varepsilon^2} \\
+&= \frac{\alpha_t^{-1} \sigma_\varepsilon^2 \mathbf{P}_{t-1} \mathbf{k}_t}{\alpha_t^{-1} \sigma_\varepsilon^2 \mathbf{k}_t^\top \mathbf{P}_{t-1}\mathbf{k}_t + \sigma_\varepsilon^2}
+= \frac{\mathbf{P}_{t-1}\mathbf{k}_t}{\alpha_t + \mathbf{k}_t^\top \mathbf{P}_{t-1}\mathbf{k}_t}
+= \mathbf{g}_t.
+\end{aligned}
+$$
+The observation variance $\sigma_\varepsilon^2$ cancels identically.
+
+*Step 3 (Measurement update of mean and covariance).* The Kalman posterior mean update for row $i$ is
+$$
+\begin{aligned}
+\widehat{\mathbf{z}}_{t \mid t, i}
+&= \widehat{\mathbf{z}}_{t \mid t-1, i} + \mathbf{k}_t^{\mathrm{kal}}\left(v_{t,i} - \mathbf{k}_t^\top \widehat{\mathbf{z}}_{t \mid t-1, i}\right) \\
+&= \widehat{\mathbf{z}}_{t-1 \mid t-1, i} + \mathbf{g}_t\left(v_{t,i} - \mathbf{k}_t^\top \widehat{\mathbf{z}}_{t-1 \mid t-1, i}\right).
+\end{aligned}
+$$
+Stacking the row transposes $\widehat{\mathbf{z}}_{t \mid t, i}^\top$ for $i = 1, \dots, d_v$ produces $\widehat{\mathbf{S}}_t = \mathbf{S}_{t-1} + (\mathbf{v}_t - \mathbf{S}_{t-1}\mathbf{k}_t)\mathbf{g}_t^\top = \mathbf{S}_t$. Finally, the Kalman covariance update gives
+$$
+\begin{aligned}
+\boldsymbol{\Sigma}_{t \mid t}
+&= \left(\mathbf{I}_{d_k} - \mathbf{k}_t^{\mathrm{kal}} \mathbf{k}_t^\top\right) \boldsymbol{\Sigma}_{t \mid t-1} \\
+&= \alpha_t^{-1}\sigma_\varepsilon^2 \mathbf{P}_{t-1} - \frac{\alpha_t^{-1}\sigma_\varepsilon^2 \mathbf{P}_{t-1}\mathbf{k}_t \mathbf{k}_t^\top \mathbf{P}_{t-1}}{\alpha_t + \mathbf{k}_t^\top \mathbf{P}_{t-1}\mathbf{k}_t} \\
+&= \sigma_\varepsilon^2 \alpha_t^{-1}\left(\mathbf{P}_{t-1} - \frac{\mathbf{P}_{t-1}\mathbf{k}_t \mathbf{k}_t^\top \mathbf{P}_{t-1}}{\alpha_t + \mathbf{k}_t^\top \mathbf{P}_{t-1}\mathbf{k}_t}\right)
+= \sigma_\varepsilon^2 \mathbf{P}_t.
+\end{aligned}
+$$
+This completes the induction and establishes @eq-ch07-kalman-identity.
+:::
+
+@thm-ch07-rls-kalman delivers immediate probabilistic clarity on *why* decaying-prior RLS experiences covariance windup and how both MesaNet and Gated DeltaNet emerge as exact Bayesian or approximate filtering variants of the very same model.
+
+::: {#cor-ch07-mesanet-deltanet-kalman}
+### Information-Form MesaNet and Isotropic-Covariance Gated DeltaNet
+Within the linear-Gaussian filtering setting of @thm-ch07-rls-kalman:
+
+1. *MesaNet as prior-anchored information filtering*: Replace pure power-discounting with *geometric prior tempering* toward the static zero prior $p_0(\mathbf{z}) = \mathcal{N}(\mathbf{0}, \sigma_\varepsilon^2 \lambda^{-1}\mathbf{I}_{d_k})$,
+   $$
+   p_{t \mid t-1}(\mathbf{z}_{t,i}) \propto \left[p_{t-1 \mid t-1}(\mathbf{z}_{t,i})\right]^{\alpha_t} \left[p_0(\mathbf{z}_{t,i})\right]^{1 - \alpha_t}.
+   $$ {#eq-ch07-prior-tempering}
+   In natural (information) parameters $\boldsymbol{\Omega}_{t \mid t} = \boldsymbol{\Sigma}_{t \mid t}^{-1}$ and $\boldsymbol{\xi}_{t \mid t, i} = \boldsymbol{\Omega}_{t \mid t}\widehat{\mathbf{z}}_{t \mid t, i}$, the exact Bayesian measurement update satisfies
+   $$
+   \boldsymbol{\Omega}_{t \mid t} = \sigma_\varepsilon^{-2}\left(\widetilde{\mathbf{H}}_t + \lambda \mathbf{I}_{d_k}\right),
+   \qquad
+   \boldsymbol{\xi}_{t \mid t, i} = \sigma_\varepsilon^{-2} \mathbf{b}_{t,i},
+   $$ {#eq-ch07-info-filter}
+   whose posterior mean $\widehat{\mathbf{z}}_{t \mid t, i} = \boldsymbol{\Omega}_{t \mid t}^{-1} \boldsymbol{\xi}_{t \mid t, i}$ stacked across $i = 1, \dots, d_v$ equals MesaNet (@eq-ch07-mesanet-closed) identically: $\widehat{\mathbf{S}}_t = \mathbf{B}_t(\widetilde{\mathbf{H}}_t + \lambda \mathbf{I}_{d_k})^{-1}$.
+2. *Gated DeltaNet as isotropic-covariance Kalman filtering*: Suppose the latent weight undergoes mean-reverting drift $\mathbf{z}_{t,i} = \alpha_t \mathbf{z}_{t-1,i} + \mathbf{w}_{t,i}$ (so $\widehat{\mathbf{z}}_{t \mid t-1, i} = \alpha_t \widehat{\mathbf{z}}_{t-1 \mid t-1, i}$) and the posterior covariance recursion is replaced by a frozen scalar isotropic approximation $\boldsymbol{\Sigma}_{t \mid t-1} \approx \gamma_t \mathbf{I}_{d_k}$ with unit keys $\|\mathbf{k}_t\|_2 = 1$. Then the Kalman gain collapses to $\mathbf{k}_t^{\mathrm{kal}} = \beta_t \mathbf{k}_t$ with $\beta_t = \gamma_t / (\gamma_t + \sigma_\varepsilon^2) \in (0, 1)$, and the stacked Kalman mean update yields
+   $$
+   \widehat{\mathbf{S}}_t = \alpha_t \widehat{\mathbf{S}}_{t-1}(\mathbf{I}_{d_k} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top) + \beta_t \mathbf{v}_t \mathbf{k}_t^\top,
+   $$ {#eq-ch07-kalman-to-gated-delta}
+   recovering Gated DeltaNet (@sec-ch06-gated-delta) exactly.
+:::
+
+::: {.proof}
+For Claim 1, Gaussian densities form an exponential family with natural parameters $(\boldsymbol{\Omega}, \boldsymbol{\xi}) = (\boldsymbol{\Sigma}^{-1}, \boldsymbol{\Sigma}^{-1}\widehat{\mathbf{z}})$. Taking the geometric average @eq-ch07-prior-tempering linearly combines natural parameters: assuming @eq-ch07-info-filter at $t - 1$ and noting that $p_0$ has $(\boldsymbol{\Omega}_0, \boldsymbol{\xi}_0) = (\sigma_\varepsilon^{-2}\lambda \mathbf{I}_{d_k}, \mathbf{0})$,
+$$
+\begin{aligned}
+\boldsymbol{\Omega}_{t \mid t-1}
+&= \alpha_t \boldsymbol{\Omega}_{t-1 \mid t-1} + (1 - \alpha_t)\boldsymbol{\Omega}_0 \\
+&= \sigma_\varepsilon^{-2}\left(\alpha_t \widetilde{\mathbf{H}}_{t-1} + \alpha_t \lambda \mathbf{I}_{d_k} + (1 - \alpha_t)\lambda \mathbf{I}_{d_k}\right) \\
+&= \sigma_\varepsilon^{-2}\left(\alpha_t \widetilde{\mathbf{H}}_{t-1} + \lambda \mathbf{I}_{d_k}\right), \\
+\boldsymbol{\xi}_{t \mid t-1, i}
+&= \alpha_t \boldsymbol{\xi}_{t-1 \mid t-1, i} + (1 - \alpha_t)\mathbf{0}
+= \sigma_\varepsilon^{-2} \alpha_t \mathbf{b}_{t-1, i}.
+\end{aligned}
+$$
+Multiplying by the Gaussian observation likelihood $p(v_{t,i} \mid \mathbf{z}_{t,i}) \propto \exp(-\frac{1}{2\sigma_\varepsilon^2}(v_{t,i} - \mathbf{k}_t^\top \mathbf{z}_{t,i})^2)$ adds $\sigma_\varepsilon^{-2}\mathbf{k}_t \mathbf{k}_t^\top$ to the precision and $\sigma_\varepsilon^{-2} v_{t,i}\mathbf{k}_t$ to the information vector, producing $\boldsymbol{\Omega}_{t \mid t} = \sigma_\varepsilon^{-2}(\widetilde{\mathbf{H}}_t + \lambda \mathbf{I}_{d_k})$ and $\boldsymbol{\xi}_{t \mid t, i} = \sigma_\varepsilon^{-2}\mathbf{b}_{t,i}$. Inverting gives $\widehat{\mathbf{z}}_{t \mid t, i} = (\widetilde{\mathbf{H}}_t + \lambda \mathbf{I}_{d_k})^{-1}\mathbf{b}_{t,i}$, whose stacked matrix form is $\mathbf{B}_t(\widetilde{\mathbf{H}}_t + \lambda \mathbf{I}_{d_k})^{-1}$.
+
+For Claim 2, substituting $\boldsymbol{\Sigma}_{t \mid t-1} = \gamma_t \mathbf{I}_{d_k}$ and $\|\mathbf{k}_t\|_2 = 1$ into the Kalman gain gives $\mathbf{k}_t^{\mathrm{kal}} = \frac{\gamma_t \mathbf{I}_{d_k}\mathbf{k}_t}{\gamma_t \|\mathbf{k}_t\|_2^2 + \sigma_\varepsilon^2} = \frac{\gamma_t}{\gamma_t + \sigma_\varepsilon^2}\mathbf{k}_t = \beta_t \mathbf{k}_t$. Inserting $\widehat{\mathbf{z}}_{t \mid t-1, i} = \alpha_t \widehat{\mathbf{z}}_{t-1 \mid t-1, i}$ into the Kalman measurement update gives
+$$
+\widehat{\mathbf{z}}_{t \mid t, i} = \alpha_t \widehat{\mathbf{z}}_{t-1 \mid t-1, i} + \beta_t \left(v_{t,i} - \alpha_t \mathbf{k}_t^\top \widehat{\mathbf{z}}_{t-1 \mid t-1, i}\right)\mathbf{k}_t.
+$$
+Stacking rows yields $\widehat{\mathbf{S}}_t = \alpha_t \widehat{\mathbf{S}}_{t-1} + \beta_t(\mathbf{v}_t - \alpha_t \widehat{\mathbf{S}}_{t-1}\mathbf{k}_t)\mathbf{k}_t^\top = \alpha_t \widehat{\mathbf{S}}_{t-1}(\mathbf{I}_{d_k} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top) + \beta_t \mathbf{v}_t \mathbf{k}_t^\top$.
+:::
+
+@cor-ch07-mesanet-deltanet-kalman exposes the precise statistical meaning of Gated DeltaNet's step size: $\beta_t = \gamma_t / (\gamma_t + \sigma_\varepsilon^2)$ is the *signal-to-noise ratio gate* of an isotropic Kalman filter. Notice, however, that Bayesian Gaussian filtering restricts $\beta_t \in (0, 1)$, corresponding to monotonic interpolation between the prior prediction and the new observation. Pushing $\beta_t$ into the extended interval $(1, 2]$—as required for negative eigenvalues, Householder reflections, and finite-state group tracking in @sec-ch06-spectral—leaves the probabilistic regime of positive-definite covariance updates and enters purely algebraic state-space rotation.
+
+### Unified Parametric Filtering Hierarchy {#sec-ch07-kalman-hierarchy}
+
+With @thm-ch07-rls-kalman and @cor-ch07-mesanet-deltanet-kalman in hand, every major temporal operator examined from Chapter 1 through Chapter 7 occupies a precise node in a single unified mathematical hierarchy, illustrated in @fig-ch07-filtering-unification and cataloged in canonical notation in @tbl-ch07-unified-filtering.
+
+![Unified architectural lineage connecting classical linear-Gaussian filtering (Chapter 1) to modern sequence operators (Chapters 3–7). Online RLS and MesaNet are algebraically isomorphic to the discrete-time Kalman filter under variance-inflating drift or prior-tempered precision. Relaxing the inverse covariance to an isotropic scalar yields Gated DeltaNet; dropping innovation feedback yields open-loop linear recurrences and SSMs; lifting the inner predictor to a nonlinear network or adding momentum yields TTT-MLP and Titans. Causal softmax attention sits outside the parametric $O(1)$ hierarchy as the non-parametric $O(T)$ retrieval ceiling.](../figures/ch07/fig07_03_filtering_unification){#fig-ch07-filtering-unification width="96%"}
+
+Starting from the exact linear-Gaussian Kalman filter at the apex of the parametric hierarchy, each family of modern sequence architectures arises through a concrete mathematical relaxation or generalization:
+
+- **Exact Second-Order Filtering (RLS / MesaNet)**: Preserves the full $d_k \times d_k$ posterior covariance (or information matrix $\widetilde{\mathbf{H}}_t + \lambda \mathbf{I}$), achieving $\kappa$-invariant optimal linear-Gaussian estimation at the cost of $O(d_k^2)$ additional state and linear rank-$d_k$ capacity.
+- **Isotropic-Covariance Relaxation (DeltaNet / Gated DeltaNet / RWKV-7)**: Discards off-diagonal parameter covariance ($\mathbf{P}_t \to \beta_t \mathbf{I}$), cutting state back to $O(d_v d_k)$ and enabling exact WY chunkwise training (@sec-ch09-wy-transform) and negative-eigenvalue state tracking ($\beta_t \in (1, 2]$), at the cost of $O(\kappa)$ slowdown under correlated keys.
+- **Open-Loop Relaxation (Linear Attention / RetNet / Mamba-2 / GLA)**: Drops the innovation feedback subtraction $-\mathbf{S}_{t-1}\mathbf{k}_t$ entirely, simplifying transitions to scalar or diagonal decay with maximal Tensor Core throughput, at the cost of additive superposition interference (@sec-ch04-capacity) and inability to perform selective key erasure (@sec-ch04-erasure).
+- **Nonlinear and Momentum Lifts (TTT-MLP / Titans)**: Preserves the $O(1)$ parametric paradigm while generalizing the linear observation map $\mathbf{S}_t \mathbf{k}_t$ to a nonlinear neural predictor $f(\mathbf{k}_t; \mathbf{W}_t)$ (analogous to first-order stochastic approximation for nonlinear / extended filtering) or introducing second-order momentum states $\mathbf{M}_t$, lifting the linear rank-$d_k$ bound at the cost of mini-batch staleness, doubled state, and sensitivity to heavy-tailed outliers.
+- **Non-Parametric Limit (Causal Softmax Attention)**: Abandons parametric state compression entirely, caching every past pair $(\mathbf{k}_j, \mathbf{v}_j)$ in an $O(T)$ buffer to establish the exact retrieval ceiling against which all fixed-state filters trade memory for recall (@sec-ch01-tradeoff, @sec-ch03).
+
+| Operator Family | Chapter | Per-Head State Size | Implicit Inner Objective | Preconditioner / Gain | Innovation Feedback | Filtering Interpretation |
+|---|---|---|---|---|---|---|
+| Causal Attention | @sec-ch03 | $O(T(d_k + d_v))$ | Non-parametric kernel regression | Softmax weights | None (exact cache) | Non-parametric Nadaraya–Watson smoother |
+| Linear Attn / RetNet / Mamba-2 / GLA | @sec-ch04, @sec-ch05 | $d_v d_k$ | Hebbian dot-product maximization | Identity ($\mathbf{k}_t$) | None (open-loop) | Open-loop exponential leaky integrator |
+| DeltaNet / DFW | @sec-ch06 | $d_v d_k$ | $\frac{1}{2}\|\mathbf{S}\mathbf{k}_t - \mathbf{v}_t\|_2^2$ | Scalar $\beta_t \mathbf{I}$ | Closed-loop ($\mathbf{v}_t - \mathbf{S}_{t-1}\mathbf{k}_t$) | Stationary isotropic-covariance LMS filter |
+| Gated DeltaNet / RWKV-7 | @sec-ch06 | $d_v d_k$ | Decayed squared error | Scalar $\beta_t \mathbf{I}$ / DPLR | Closed-loop with decay $\alpha_t$ | Mean-reverting isotropic Kalman approximation |
+| TTT-Linear / TTT-MLP | @sec-ch07-ttt | $d_v d_k$ or $d_m(d_k + d_v)$ | $\ell_{\mathrm{mem}}(\mathbf{W}; \mathbf{k}_t,\mathbf{v}_t)$ | Scalar $\eta_t \mathbf{I}$ | Closed-loop nonlinear residual | First-order online stochastic nonlinear filter |
+| Titans Neural Memory | @sec-ch07-titans | $2|\mathbf{W}|$ | Decayed $\ell_{\mathrm{mem}}$ + momentum | Heavy-ball $(\eta_t, \theta_t)$ | Momentum-integrated residual | Second-order damped nonlinear filter |
+| Exponentially Weighted RLS | @sec-ch07-rls | $d_v d_k + d_k^2$ | Discounted ridge (decaying $\lambda_0 w_{t,0}$) | Exact $\mathbf{P}_t = \mathbf{H}_t^{-1}$ | Whitened ($\mathbf{P}_t \mathbf{k}_t$) | Exact Kalman filter (variance-inflated walk) |
+| MesaNet | @sec-ch07-rls | $d_v d_k + d_k^2$ | Discounted ridge (constant $\lambda$) | $(\widetilde{\mathbf{H}}_t + \lambda\mathbf{I})^{-1}$ via CG | Exact normal-equation solve | Exact information filter (prior-tempered) |
+| Discrete-Time Kalman Filter | @sec-ch01 | $d_v d_k + d_k^2$ | Maximum a posteriori Gaussian | Exact $\mathbf{K}_t^{\mathrm{kal}}$ | Exact optimal innovation | Minimum-MSE linear-Gaussian Bayesian filter |
+
+: Unified Part I–II synthesis mapping every temporal operator into canonical state size, implicit online objective, preconditioning geometry, and Bayesian filtering interpretation. {#tbl-ch07-unified-filtering}
+
+Even at the Kalman/RLS apex of @tbl-ch07-unified-filtering, no single fixed-state operator dominates every continuous regime. Exact RLS and MesaNet inherit the two classical blind spots of linear-Gaussian filtering established in @sec-ch01-nonstationarity: quadratic sensitivity to heavy-tailed measurement outliers (requiring adaptive observation variance $\sigma_{\varepsilon,t}^2$ or robust M-estimation), and the strict linear rank-$d_k$ associative ceiling that prevents lossless exact copying over horizons $T \gg d_k$ (@sec-ch01-tradeoff) [@jelassi2024repeat; @arora2024zoology]. Breaking through the Pareto frontier between $O(1)$ parametric filtering and $O(T)$ non-parametric exact recall requires combining complementary operators across layers—the subject of @sec-ch08.
+
+## Bibliographic Notes {.unnumbered}
+
+The conceptual framing of recurrent neural hidden states as fast weights adapted on the fly during sequence processing traces directly to @schmidhuber1992learning and the fast-weight programmer revival of @schlag2021linear, which first connected linearized Transformers to the Widrow–Hoff delta rule [@widrow1960adaptive]. @sun2024ttt formalized this connection into general Test-Time Training (TTT) layers, introducing both TTT-Linear (with residual LayerNorm) and TTT-MLP together with mini-batch dual updates to recover GPU parallelism; our analysis in @prp-ch07-minibatch-staleness makes explicit the intra-chunk overwrite staleness that mini-batch freezing introduces relative to exact sequential updates.
+
+@behrouz2025titans extended test-time neural memory in Titans by adding an explicit exponentially decayed momentum state and weight decay alongside the MAC, MAG, and MAL hybrid patterns. Note a recurring notation discrepancy across the literature: @behrouz2025titans denote the momentum accumulator by $\mathbf{S}_t$, the fast weights by $\mathcal{M}_t$, and the weight-forgetting fraction by $\alpha_t$, whereas @yang2024gla, @dao2024mamba2, @yang2024deltanet, and @yang2025gateddeltanet use $\mathbf{S}_t$ for the associative state matrix and $\alpha_t$ for the *retention* factor $1 - \text{forgetting}$. Our exposition adheres to the global book convention of reserving $\mathbf{S}_t$ for matrix associative states and $\mathbf{M}_t$ for momentum, flagging the complement convention $r_t = 1 - \alpha_t$ explicitly. Our heavy-tail contamination bound (@prp-ch07-outlier-amplification) highlights an underexplored gap in the Titans literature: gradient-norm surprise gating performs well on discrete tokens but requires bounded-influence or redescending inner losses when applied to non-Gaussian continuous streams.
+
+The unification of linear recurrences, DeltaNet, and second-order test-time regression was articulated by @wang2025testtimeregression and instantiated as a scalable neural layer in MesaNet by @vonoswald2026mesanet, which introduced the prior-anchored constant ridge $\widetilde{\mathbf{H}}_t + \lambda \mathbf{I}$, chunkwise sufficient-statistic accumulation, matrix-free Conjugate Gradient readout, and implicit adjoint backpropagation. The underlying mathematics of exponentially weighted Recursive Least Squares, covariance windup under insufficient excitation, condition-number separation between LMS and RLS, and the exact algebraic equivalence between RLS and the variance-inflated Kalman filter belong to classical adaptive filtering and state-space theory [@kalman1960new; @haykin2002adaptive; @hamilton1994time; @durbin2012time]. Two genuine open research problems sit directly at the boundary of this chapter: designing *robust* second-order online memory layers whose inner objective combines covariance preconditioning with bounded-influence heavy-tail resistance while retaining chunkwise parallel training, and closing the gap between the existence capacity of nonlinear inner models (@prp-ch07-nonlinear-capacity) and what low-variance online optimizers can reliably achieve on noisy continuous streams.

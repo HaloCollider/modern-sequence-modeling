@@ -1,0 +1,527 @@
+# Hybrid Architectures {#sec-ch08}
+
+Fixed-state recurrent operators and non-parametric causal attention sit on incompatible sides of a structural boundary. Any strictly fixed-state sequence model maintaining $D_{\mathrm{state}}$ scalar state entries per layer incurs an irreducible lookup barrier: once the information required for exact retrieval or verbatim copying over horizon $T$ exceeds the finite bit capacity of the state, retrieval accuracy collapses regardless of depth or parameter count [@jelassi2024repeat; @arora2024zoology]. Conversely, causal softmax attention retains a growing key-value cache of size $\Theta(L n_{\mathrm{kv}} d_k T)$ that achieves lossless content-addressed lookup across arbitrary lags, yet hits an inference memory wall at long context and cannot solve parity or non-solvable finite-state tracking problems at constant depth [@merrill2024illusion]. Pure fixed-state models and pure softmax Transformers therefore occupy suboptimal extremes rather than an efficient boundary of the memory, retrieval, and state-tracking trade-off established in @sec-ch01-tradeoff, @sec-ch03-latent-sparse, @sec-ch04-capacity, and @sec-ch06-state-tracking.
+
+Resolving this structural dilemma requires composing heterogeneous operators inside a unified residual backbone. Interleaving a majority of fixed-state recurrent layers—such as Mamba-2 or Gated DeltaNet—with sparse periodic full-attention or local-window attention layers shifts the architecture strictly beyond both pure baselines. Yet combining dissimilar temporal mixers is not a matter of stacking blocks arbitrarily. Placing short depthwise causal convolutions before linear recurrences alters the minimum depth required for induction circuits; mixing convex softmax readouts with multiplicative state-space accumulations inside one residual stream introduces severe activation-variance and logit-scale instabilities; and coupling hybrid temporal mixers with fine-grained sparse Mixture-of-Experts feed-forward layers interacts nontrivially with unbalanced regime frequencies in non-stationary continuous streams. This chapter develops the mathematical theory governing each of these four architectural mechanisms.
+
+## The Hybrid Pareto Frontier {#sec-ch08-pareto}
+
+A hybrid sequence architecture allocates each layer in a depth-$L$ stack to a specific class of temporal operator rather than repeating a single homogeneous mixer from input to output. To analyze the exact resource and expressivity consequences of this allocation, we formalize the layer partition and its inference memory footprint.
+
+::: {#def-ch08-hybrid-stack}
+## Hybrid Sequence Backbone
+
+Let $\mathbf{u}_{1:T}^{(0)} \in \mathbb{R}^{T \times d}$ denote an embedded causal input sequence of length $T$ and width $d$. An $L$-layer **hybrid sequence backbone** partitions its layer indices $\{1, \dots, L\} = \mathcal{L}_{\mathrm{rec}} \sqcup \mathcal{L}_{\mathrm{full}} \sqcup \mathcal{L}_{\mathrm{swa}}$ into three disjoint sets of cardinalities $L_{\mathrm{rec}}$, $L_{\mathrm{full}}$, and $L_{\mathrm{swa}}$ with $L_{\mathrm{rec}} + L_{\mathrm{full}} + L_{\mathrm{swa}} = L$:
+
+1. Each **fixed-state recurrent layer** $\ell \in \mathcal{L}_{\mathrm{rec}}$ evolves a matrix state $\mathbf{S}_t^{(\ell)} \in \mathbb{R}^{n_h \times d_v \times d_k}$ via a linear transition $\mathbf{S}_t^{(\ell)} = \mathbf{S}_{t-1}^{(\ell)} \mathbf{A}_t^{(\ell)} + \beta_t^{(\ell)} \mathbf{v}_t^{(\ell)} (\mathbf{k}_t^{(\ell)})^\top$ (or an equivalent gated diagonal/DPLR state update) together with a causal local convolution buffer of kernel width $k$.
+2. Each **full causal attention layer** $\ell \in \mathcal{L}_{\mathrm{full}}$ maintains an unbounded key-value cache $\mathcal{M}_t^{(\ell)} = \{(\mathbf{k}_j^{(\ell)}, \mathbf{v}_j^{(\ell)})\}_{j \le t}$ with $n_{\mathrm{kv}} \le n_h$ key-value heads (grouped-query attention, @ainslie2023gqa) or a compressed joint latent cache $\mathbf{c}_{1:t}^{(\ell)} \in \mathbb{R}^{t \times (d_c + d_r)}$ (multi-head latent attention, @deepseek2024v2).
+3. Each **sliding-window attention layer** $\ell \in \mathcal{L}_{\mathrm{swa}}$ maintains a ring buffer of the most recent $W$ key-value pairs plus $s_{\mathrm{sink}} \ge 0$ persistent attention sink positions [@xiao2024streamingllm].
+
+When $L_{\mathrm{attn}} = L_{\mathrm{full}} + L_{\mathrm{swa}} > 0$, the **interleaving ratio** is $r = L_{\mathrm{rec}} / L_{\mathrm{attn}}$, written as an $r{:}1$ hybrid schedule.
+:::
+
+### Memory and Recall Bounds {#sec-ch08-memory-recall}
+
+The theoretical justification for hybrid interleaving rests on a strict separation between the asymptotic memory needed for **exact non-parametric lookup** and the algebraic structure needed for **state tracking** and **high-throughput temporal compression**.
+
+Consider a synthetic recall task over an alphabet $\mathcal{V}$ of size $|\mathcal{V}| \ge 2$ in which a prefix of length $T_0 = \Theta(T)$ specifies an arbitrary sequence of tokens or key-value associations, and a query at step $T$ demands verbatim recovery of an arbitrary entry from that prefix [@jelassi2024repeat; @arora2024zoology]. Every fixed-state recurrent layer compresses the prefix into a finite tensor of $n_h d_v d_k + (k-1) d_{\mathrm{conv}}$ floating-point scalars. At $b_s$ bits per scalar, the entire $L$-layer state forms a finite bottleneck of at most
+$$
+B_{\mathrm{state}} = L_{\mathrm{rec}} b_s \left(n_h d_v d_k + (k-1) d_{\mathrm{conv}}\right)
+$$ {#eq-ch08-state-bits}
+bits between the prefix $\mathbf{u}_{1:T_0}^{(0)}$ and the suffix $\mathbf{u}_{T_0+1:T}^{(0)}$. By Shannon's source coding theorem—and the communication-complexity reduction of @jelassi2024repeat—any model whose cross-step cut carries $B_{\mathrm{state}}$ bits cannot reproduce an arbitrary prefix of entropy $H_{\mathrm{prefix}} > B_{\mathrm{state}}$ with vanishing error. In the linear-algebraic setting of @sec-ch04-capacity, writing $K$ distinct key-value associations into a head state $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ hits an exact rank barrier at $K = d_k$: beyond $K > d_k$, even error-correcting delta updates cannot prevent interference among non-orthogonal keys, and recall mean-squared error grows as $\Theta(K / d_k)$ for additive memory or overwrites older associations under the delta rule.
+
+By contrast, a pure causal softmax Transformer avoids this storage barrier by storing every historical key and value verbatim, yet suffers two orthogonal deficits. First, its inference KV-cache grows as $O(L n_{\mathrm{kv}} d_k T)$, exhausting accelerator HBM at long context and throttling autoregressive decoding to memory-bandwidth limits. Second, as established in @sec-ch06-state-tracking, constant-depth softmax attention belongs to the uniform circuit class $\mathsf{TC}^0$ [@merrill2024illusion] and therefore cannot track non-solvable group compositions or unbounded modular counters (such as $S_5$ permutations or parity over arbitrary horizons) unless depth scales with sequence length.
+
+::: {#thm-ch08-pareto-dominance}
+## Strict Pareto Dominance of Interleaved Full-Attention Hybrids
+
+Consider the three-axis evaluation space of (i) asymptotic per-step inference state memory $M(T) / T$, (ii) exact verbatim copying and single-hop associative retrieval accuracy over length $T$, and (iii) constant-depth finite-state tracking over the symmetric group $S_5$. Compare three $L$-layer backbones of matched width $d$, head count $n_h$, and head dimension $d_k = d_v$:
+
+1. **Pure MHA Transformer** ($L_{\mathrm{full}} = L$, $n_{\mathrm{kv}} = n_h$): achieves exact single-hop retrieval over $T = \exp(\Theta(d_k))$ positions, incurs asymptotic memory $2 b_{\mathrm{kv}} L n_h d_k T$, and is confined to $\mathsf{TC}^0$ (fails constant-depth $S_5$ state tracking).
+2. **Pure Fixed-State Gated DeltaNet** ($L_{\mathrm{rec}} = L$, $\beta_t \in (0, 2]$): incurs $O(1)$ inference memory independent of $T$ and solves constant-depth $S_5$ state tracking via products of Householder reflections [@grazzi2025negative], but fails exact verbatim copy whenever prefix entropy exceeds $B_{\mathrm{state}}$ in @eq-ch08-state-bits.
+3. **Interleaved Gated DeltaNet Full-Attention Hybrid** ($L_{\mathrm{rec}} \ge 1$ with $\beta_t \in (0, 2]$, $L_{\mathrm{full}} \ge 1$ with $n_{\mathrm{kv}} \le n_h$): reduces asymptotic per-token KV-cache memory by the strict factor $\rho_{\mathrm{KV}} = \frac{L_{\mathrm{full}}}{L}\frac{n_{\mathrm{kv}}}{n_h} < 1$ relative to the pure Transformer, preserves exact single-hop associative retrieval and verbatim copying over horizon $T = \exp(\Theta(d_k))$, and retains constant-depth $S_5$ state tracking outside $\mathsf{TC}^0$ (assuming $\mathsf{TC}^0 \subsetneq \mathsf{NC}^1$).
+:::
+
+::: {.proof}
+For the memory bound, the fixed recurrent state contributes a $T$-independent constant $M_{\mathrm{state}} = O(L_{\mathrm{rec}} n_h d_v d_k)$, so as $T \to \infty$ the ratio of hybrid memory to pure MHA memory converges to $(L_{\mathrm{full}} n_{\mathrm{kv}}) / (L n_h) = \rho_{\mathrm{KV}} < 1$.
+
+For exact single-hop retrieval and copying, choose any layer $\ell^\star \in \mathcal{L}_{\mathrm{full}}$ and set the preceding recurrent layers $\ell < \ell^\star$ to pass the residual stream through cleanly (via zero output gates $\mathbf{g}_t^{(\ell)} = \mathbf{0}$ on a dedicated retrieval subspace $\mathcal{U}_{\mathrm{copy}} \subset \mathbb{R}^d$). Layer $\ell^\star$ then receives the exact uncorrupted token and positional embeddings across all $j \le t$. By the Johnson-Lindenstrauss lemma and the two-layer copying construction of @jelassi2024repeat (with layer-1 local shift supplied either by a preceding causal Conv1d—proved in @thm-ch08-conv-induction—or a second attention head), a single full-attention layer with key dimension $d_k = \Omega(\log T)$ separates all $T$ keys with inner-product margin bounded away from zero, allowing softmax attention with temperature scaling to retrieve the target value with error at most $\varepsilon$ across arbitrary lag $t - j \le T$.
+
+For finite-state tracking, allocate an orthogonal subspace $\mathcal{U}_{\mathrm{track}} \subset \mathbb{R}^d$ to a Gated DeltaNet layer $\ell' \in \mathcal{L}_{\mathrm{rec}}$ while zeroing the attention output projection on $\mathcal{U}_{\mathrm{track}}$. Because $\ell'$ implements arbitrary rank-$1$ Householder reflections $\mathbf{I} - 2 \mathbf{k}_t \mathbf{k}_t^\top$ at $\beta_t = 2$, and every permutation in $S_5$ factors into a finite product of transpositions (orthogonal reflections in $\mathbb{R}^5$ via the Cartan-Dieudonné construction of @sec-ch06-state-tracking and @grazzi2025negative), layer $\ell'$ tracks the exact group state across arbitrary sequence length $T$ in constant depth. Thus the hybrid strictly improves over the pure Transformer on both memory and state tracking while strictly improving over the pure fixed-state recurrence on long-horizon exact retrieval.
+:::
+
+@thm-ch08-pareto-dominance identifies both why interleaving dominates pure architectures and **exactly where sparse hybrids break down**. First, retaining even $L_{\mathrm{full}} = 1$ full-attention layer prevents inference memory from remaining $O(1)$ as $T \to \infty$ and preserves an $O(T^2)$ training prefill term on the attention layers; only local-window hybrids achieve strictly bounded $O(1)$ memory, and they do so by sacrificing exact lookup beyond lag $W$. Second, single-hop retrieval requires only $L_{\mathrm{full}} = 1$ full-attention layer, whereas **multi-hop compositional retrieval**—in which the answer to hop $m$ supplies the lookup key for hop $m+1$ across distances exceeding recurrent state capacity—requires depth $L_{\mathrm{full}} \ge h$ full-attention layers to execute $h$ sequential exact lookups without routing through a lossy fixed-state bottleneck. Making the attention schedule excessively sparse (for instance, placing only $L_{\mathrm{full}} = 2$ attention layers in a $32$-layer network) therefore degrades multi-hop retrieval tasks compared to $3{:}1$ or $7{:}1$ schedules, consistent with the controlled synthetic scaling ablations of @poli2024mad. Third, heterogeneous layers complicate pipeline parallelism and inference batching, since attention stages require dynamic paged KV-cache allocation while recurrent stages hold static state tensors.
+
+### Exact KV Cache Ratios {#sec-ch08-kv-ratios}
+
+To quantify the exact memory advantage of hybrid schedules—and to compare layer interleaving on equal footing against attention-side KV compression such as GQA [@ainslie2023gqa] and Multi-Head Latent Attention [@deepseek2024v2]—we compute the exact per-sequence inference state footprint across sequence lengths.
+
+::: {#prp-ch08-kv-memory-formula}
+## Exact Hybrid State and KV-Cache Memory Footprint
+
+Let $b_{\mathrm{kv}}$ denote the storage size in bytes per scalar in the KV cache (typically $b_{\mathrm{kv}} = 2$ for BF16/FP16) and $b_s$ the storage size per scalar in the recurrent matrix state (typically $b_s = 4$ for FP32 state accumulation to prevent long-horizon drift, @sec-ch09-streaming). For a single sequence ($B = 1$) of length $T$, the total inference state memory of a hybrid backbone from @def-ch08-hybrid-stack is
+$$
+\begin{aligned}
+M_{\mathrm{hyb}}(T) &= L_{\mathrm{rec}} \Bigl(b_s n_h d_v d_k + b_{\mathrm{kv}} (k-1) d_{\mathrm{conv}}\Bigr) \\
+&\quad {} + L_{\mathrm{full}} \left(2 b_{\mathrm{kv}} n_{\mathrm{kv}} d_k T\right) \\
+&\quad {} + L_{\mathrm{swa}} \left(2 b_{\mathrm{kv}} n_{\mathrm{kv}} d_k \min(T, W + s_{\mathrm{sink}})\right),
+\end{aligned}
+$$ {#eq-ch08-exact-memory}
+where $d_{\mathrm{conv}}$ is the total width of the convolved channels per recurrent layer (e.g., $d_{\mathrm{conv}} = 3 n_h d_k$ when causal Conv1d is applied to $\mathbf{q}, \mathbf{k}, \mathbf{v}$). Relative to an $L$-layer MHA Transformer baseline $M_{\mathrm{MHA}}(T) = 2 b_{\mathrm{kv}} L n_h d_k T$, the asymptotic KV-cache memory ratio is
+$$
+\rho_{\mathrm{KV}} = \lim_{T \to \infty} \frac{M_{\mathrm{hyb}}(T)}{M_{\mathrm{MHA}}(T)} = \frac{L_{\mathrm{full}}}{L} \cdot \frac{n_{\mathrm{kv}}}{n_h}.
+$$ {#eq-ch08-kv-ratio}
+If the $L_{\mathrm{full}}$ global attention layers instead employ MLA with compressed latent dimension $d_c$ and decoupled rotary key dimension $d_r$, the asymptotic ratio becomes
+$$
+\rho_{\mathrm{KV}}^{\mathrm{MLA-hyb}} = \frac{L_{\mathrm{full}}}{L} \cdot \frac{d_c + d_r}{2 n_h d_k}.
+$$ {#eq-ch08-mla-hyb-ratio}
+:::
+
+::: {.proof}
+Each fixed-state layer stores $n_h$ matrices of shape $d_v \times d_k$ at $b_s$ bytes plus $k-1$ cached history slices of width $d_{\mathrm{conv}}$ at $b_{\mathrm{kv}}$ bytes for exact streaming convolution, contributing the $T$-invariant first term. Each full GQA layer caches $n_{\mathrm{kv}}$ key vectors and $n_{\mathrm{kv}}$ value vectors of dimension $d_k$ (taking $d_v = d_k$) per time step, yielding $2 b_{\mathrm{kv}} n_{\mathrm{kv}} d_k T$ bytes per layer; replacing full GQA with MLA stores a single compressed vector $\mathbf{c}_t \in \mathbb{R}^{d_c}$ plus decoupled RoPE key $\mathbf{k}_t^R \in \mathbb{R}^{d_r}$ per step, costing $b_{\mathrm{kv}}(d_c + d_r)T$ bytes per layer. Each sliding-window layer caps its cached positions at $\min(T, W + s_{\mathrm{sink}})$, which becomes constant for $T \ge W + s_{\mathrm{sink}}$. Dividing $M_{\mathrm{hyb}}(T)$ by $M_{\mathrm{MHA}}(T)$ and letting $T \to \infty$ sends both the recurrent state term and the sliding-window term to zero, yielding @eq-ch08-kv-ratio and @eq-ch08-mla-hyb-ratio.
+:::
+
+Two practical consequences follow immediately from @eq-ch08-exact-memory and @eq-ch08-kv-ratio. First, **layer-level interleaving and head-level KV compression compound multiplicatively**. A $7{:}1$ hybrid ($L_{\mathrm{full}} / L = 1/8$) equipped with GQA-4 ($n_{\mathrm{kv}} / n_h = 1/4$) achieves $\rho_{\mathrm{KV}} = 1/32$—more than double the asymptotic compression of a $32$-layer pure MLA model at $d_c = 512, d_r = 64$ ($\rho_{\mathrm{KV}} = 576 / 8192 \approx 1/14.2$)—without altering the standard FlashAttention kernel inside the attention layers. Second, fixed FP32 matrix states are **not free at short context**. Equating @eq-ch08-exact-memory between a pure low-KV attention model (such as MLA) and a hybrid model defines a **fixed-state crossover length** $T_{\mathrm{crit}}$:
+$$
+T_{\mathrm{crit}} = \frac{M_{\mathrm{state}}^{\mathrm{hyb}}}{2 b_{\mathrm{kv}} L n_h d_k \left(\rho_{\mathrm{KV}}^{\mathrm{base}} - \rho_{\mathrm{KV}}^{\mathrm{hyb}}\right)}.
+$$ {#eq-ch08-tcrit}
+For a $7\mathrm{B}$-class reference backbone ($L = 32$, $d = 4096$, $n_h = 32$, $d_k = d_v = 128$, $b_{\mathrm{kv}} = 2$, $b_s = 4$, $k = 4$), each Gated DeltaNet layer holds $2.0\;\mathrm{MiB}$ of FP32 matrix state plus $0.07\;\mathrm{MiB}$ of Conv1d buffer. A pure $32$-layer Gated DeltaNet therefore occupies a constant $66.3\;\mathrm{MiB}$ ($0.065\;\mathrm{GiB}$) per sequence, whereas a $7{:}1$ Hybrid + GQA-4 ($28$ recurrent layers, $4$ GQA-4 layers) crosses below pure MLA at $T_{\mathrm{crit}} \approx 2{,}965$ tokens and uses only $15.3\;\mathrm{GiB}$ at $T = 1\mathrm{M}$—well inside a single $80\;\mathrm{GiB}$ H100 HBM envelope, while pure MHA requires $488.3\;\mathrm{GiB}$. @fig-ch08-kv-memory plots these exact analytical memory trajectories across four orders of magnitude in sequence length.
+
+![Per-sequence inference state and KV-cache memory footprint from $T = 256$ to $T = 1\mathrm{M}$ for a matched $7\mathrm{B}$-class backbone ($L=32$, $d=4096$, $n_h=32$, $d_k=d_v=128$, BF16 KV cache, FP32 matrix state). Interleaving ratios ($3{:}1$ and $7{:}1$) compound multiplicatively with GQA-4 to achieve $\rho_{\mathrm{KV}} = 1/32$, crossing below pure MLA near $T_{\mathrm{crit}} \approx 3\mathrm{K}$ tokens and remaining under the $80\;\mathrm{GiB}$ single-H100 HBM ceiling even at $T = 1\mathrm{M}$.](../figures/ch08/fig08_03_kv_memory_ratio){#fig-ch08-kv-memory width="94%"}
+
+Notice the regime caveat exposed by @eq-ch08-tcrit and @fig-ch08-kv-memory: for very short continuous forecasting windows ($T < 512$ patches, high batch size $B$), the constant FP32 matrix state $B L_{\mathrm{rec}} b_s n_h d_v d_k$ can exceed the BF16 KV cache of a compact GQA or MLA Transformer. Hybrid and recurrent backbones therefore yield their largest memory advantage when context length $T$ substantially exceeds the per-head state dimension $d_k$—specifically $T \gg (b_s / b_{\mathrm{kv}}) d_k$, which is $T \gg 256$ for $d_k = 128$ in FP32/BF16.
+
+### Macro Architectural Topologies {#sec-ch08-topologies}
+
+Beyond the choice of interleaving ratio $r$, modern hybrid backbones diverge along three distinct macro-architectural axes illustrated in @fig-ch08-stack-patterns: interleaved independent full-attention schedules, parameter-shared versus KV-shared global attention, and strictly bounded local-window hybrids.
+
+![Comparison of three canonical hybrid macro-architectures. (a) Interleaved full-attention hybrids (Jamba, Gated DeltaNet-H) repeat $r$ fixed-state layers per global GQA block, maintaining distinct weights and KV caches per attention layer. (b) Shared-attention hybrids (Zamba) tie parameters $\boldsymbol{\Theta}_{\mathrm{GSA}}$ across $M$ invocations while concatenating $\mathbf{u}^{(0)}$ and keeping separate depth-specific KV caches. (c) Local-window hybrids (Samba, Griffin) replace full attention with sliding-window ring buffers of width $W$, yielding strictly $O(1)$ inference memory for $T \gg W$ at the cost of unbounded long-range lookup.](../figures/ch08/fig08_01_hybrid_stack_patterns){#fig-ch08-stack-patterns width="98%"}
+
+#### Interleaved Full-Attention Schedules
+
+The direct construction repeats macro-blocks of $r$ fixed-state layers followed by $1$ full causal GQA layer, as realized in Jamba ($7{:}1$ Mamba + GQA with interleaved MoE FFNs, @lieber2024jamba) and Gated DeltaNet-H1/H2 ($3{:}1$ or $1{:}1$ Gated DeltaNet + attention, @yang2025gateddeltanet). Controlled mechanistic scaling across synthetic recall, compression, and memorization benchmarks in MAD [@poli2024mad] reveals that the marginal recall benefit of adding full attention saturates rapidly once attention accounts for roughly $10\%$–$25\%$ of temporal layers ($r \in [3, 7]$), provided the attention layers are spaced evenly across depth rather than clustered exclusively at the bottom or top. Clustering all attention layers at the bottom prevents deep semantic queries from executing exact lookbacks after multi-layer feature extraction; clustering all attention layers at the top forces lower recurrent layers to carry uncorrupted copies of fine-grained inputs across many hops before the first exact lookup occurs.
+
+A subtle positional-encoding interaction emerges inside interleaved hybrids. Because the intervening Mamba or Gated DeltaNet layers already encode strict relative lag via causal convolution taps and input-dependent exponential decay, full-attention layers inside Jamba omit explicit rotary embeddings (NoPE, @kazemnejad2023nope) without losing positional order, avoiding RoPE phase-aliasing failures when extrapolating well beyond training context lengths [@lieber2024jamba]. When RoPE is retained in hybrid attention layers, pairing it with interleaved recurrent layers improves length extrapolation relative to pure RoPE Transformers, though unbounded extrapolation still requires YaRN scaling or NoPE on the global attention layers.
+
+#### Parameter Sharing Versus KV-Cache Sharing
+
+A second topology separates **parameter efficiency** from **inference KV-cache efficiency**. In Zamba [@glorioso2024zamba], a backbone of Mamba blocks calls a **single shared Global Self-Attention (GSA) and MLP module** with tied weights $\boldsymbol{\Theta}_{\mathrm{GSA}}$ after every $r = 6$ SSM layers ($M$ invocations total). Before each invocation $m \in \{1, \dots, M\}$ at depth $\ell_m$, the current residual state $\mathbf{u}_t^{(\ell_m)}$ is concatenated with the raw input embedding $\mathbf{u}_t^{(0)}$ to form $[\mathbf{u}_t^{(\ell_m)}; \mathbf{u}_t^{(0)}] \in \mathbb{R}^{2d}$, ensuring that the shared attention block can access both refined deep features and unmodified low-level tokens; only a lightweight linear projection $\mathbf{W}_{\mathrm{out}, m} \in \mathbb{R}^{d \times d}$ back into the residual stream is unshared across invocations.
+
+It is essential not to conflate parameter sharing with KV-cache sharing. Because the concatenated inputs $[\mathbf{u}_{1:T}^{(\ell_m)}; \mathbf{u}_{1:T}^{(0)}]$ differ across depths $\ell_1 < \dots < \ell_M$, each invocation $m$ generates a distinct set of keys and values $(\mathbf{K}^{(m)}, \mathbf{V}^{(m)})$ that must be cached separately during autoregressive decoding. Parameter sharing therefore shrinks the attention **weight budget** by a factor of $M$, yet leaves the KV-cache ratio at $\rho_{\mathrm{KV}} = \frac{M}{L}\frac{n_{\mathrm{kv}}}{n_h}$—identical to an unshared interleaved hybrid with $L_{\mathrm{full}} = M$. Genuine **KV-cache sharing across layers** instead decouples cache depth from attention depth: Cross-Layer Attention (CLA, @brandon2024cla) shares keys and values across groups of $g_{\mathrm{cla}}$ adjacent attention layers, reducing $\rho_{\mathrm{KV}}$ by an additional factor of $g_{\mathrm{cla}}$, while You Only Cache Once (YOCO, @sun2024yoco) splits the network into a fixed-state/SWA self-decoder followed by a cross-decoder of $L/2$ attention layers that all attend to a **single** cached key-value tensor computed at the midpoint, achieving $\rho_{\mathrm{KV}} = \frac{1}{L}\frac{n_{\mathrm{kv}}}{n_h}$. The exact cost of KV-cache sharing is representational rigidity: downstream cross-decoder layers cannot write new key-value entries into the cache after intermediate nonlinear reasoning, limiting multi-hop associative updates that require newly synthesized keys.
+
+#### Bounded Local-Window Hybrids
+
+A third topology eliminates $O(T)$ memory altogether by setting $L_{\mathrm{full}} = 0$ and interleaving fixed-state recurrences with **sliding-window attention** of fixed width $W$, as in Griffin ($2{:}1$ RG-LRU + local window $W = 1024$, @de2024griffin) and Samba ($1{:}1$ Mamba + SWA $W = 2048$ or $4096$, @ren2025samba). From @eq-ch08-exact-memory, total inference memory saturates at a constant plateau for all $T \ge W + s_{\mathrm{sink}}$, giving $\rho_{\mathrm{KV}} = \frac{L_{\mathrm{swa}}}{L}\frac{n_{\mathrm{kv}}}{n_h}\frac{W}{T} \to 0$. Within lag $\Delta t \le W$, the sliding window supplies exact high-resolution non-parametric comparison (relieving the recurrent layers of modeling fine local patterns and exact short-range copying), while the interleaved Mamba or RG-LRU layers carry compressed global context across arbitrarily long streams ($T \gg W$) without RoPE out-of-distribution degradation.
+
+The failure regime of local-window hybrids is mathematically sharp: any exact needle-in-a-haystack lookup or verbatim copy across lag $\Delta t > W$ cannot use the attention ring buffer and falls back entirely onto the fixed-state recurrent bottleneck @eq-ch08-state-bits. On long-horizon continuous streams with slow structural seasonality or sporadic regime revisits separated by lags $\Delta t \gg W$, local-window hybrids excel when global context is low-rank and compressible, whereas full-attention hybrids ($L_{\mathrm{full}} \ge 1$) remain necessary whenever exact retrieval of rare distant episodes is required.
+
+| Architecture | Schedule ($r{:}1$) | Recurrent Operator (Canonical) | Attention Mechanism | Asymptotic $\rho_{\mathrm{KV}}$ | Recall Scope and Tracking |
+|---|---|---|---|---|---|
+| Pure MHA [@vaswani2017attention] | $0{:}1$ | None | Full MHA ($L$ layers) | $1$ | Global $T$; $\mathsf{TC}^0$ only |
+| Pure MLA [@deepseek2024v2] | $0{:}1$ | None | Full MLA ($d_c, d_r$) | $\frac{d_c + d_r}{2 n_h d_k}$ | Global $T$; $\mathsf{TC}^0$ only |
+| Pure Gated DeltaNet [@yang2025gateddeltanet] | $1{:}0$ | $\alpha_t \mathbf{S}_{t-1}(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top) + \beta_t \mathbf{v}_t \mathbf{k}_t^\top$ | None | $0$ ($O(1)$ state) | Rank-$d_k$ finite; beyond $\mathsf{TC}^0$ |
+| Jamba [@lieber2024jamba] | $7{:}1$ | Mamba S6 ($\mathbf{G}_t \odot \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$) | Full GQA (NoPE) | $\frac{1}{8}\frac{n_{\mathrm{kv}}}{n_h}$ | Global $T$; $\mathsf{TC}^0$ (non-neg.\ $\mathbf{G}_t$) |
+| Zamba [@glorioso2024zamba] | $6{:}1$ (tied) | Mamba S6 | Shared GSA weights ($M$ KV caches) | $\frac{M}{L}\frac{n_{\mathrm{kv}}}{n_h}$ | Global $T$; lower attn params |
+| Griffin [@de2024griffin] | $2{:}1$ | RG-LRU (diagonal gated vector state) | Local SWA ($W=1024$) | $0$ ($\propto W/T$) | Exact $\le W$; global compressed |
+| Samba [@ren2025samba] | $1{:}1$ | Mamba S6 | Local SWA ($W=2048$–$4096$) | $0$ ($\propto W/T$) | Exact $\le W$; unlimited rollout |
+| Gated DeltaNet-H1 [@yang2025gateddeltanet] | $3{:}1$ or $1{:}1$ | Gated DeltaNet ($\beta_t \in (0, 2]$) | Full GQA or SWA | $\frac{1}{r+1}\frac{n_{\mathrm{kv}}}{n_h}$ (full) | Global $T$; beyond $\mathsf{TC}^0$ |
+| YOCO [@sun2024yoco] | $1{:}1$ (split) | Gated Retention / SWA self-decoder | Single shared KV cross-decoder | $\frac{1}{L}\frac{n_{\mathrm{kv}}}{n_h}$ | Global $T$ (single-hop cache) |
+
+: Canonical comparison of pure and hybrid macro-architectures in unified matrix-state notation, contrasting layer schedule, temporal operator, attention sharing, asymptotic KV-cache ratio $\rho_{\mathrm{KV}}$ relative to $L$-layer MHA, and exact recall versus state-tracking regimes. {#tbl-ch08-hybrids}
+
+## Local Convolutional Circuits {#sec-ch08-short-conv}
+
+Across Mamba [@gu2024mamba], Mamba-2 [@dao2024mamba2], GLA [@yang2024gla], and Gated DeltaNet [@yang2025gateddeltanet], an apparently minor component—a depthwise causal 1D convolution of kernel width $k \in \{3, 4\}$ placed immediately before the recurrent core—consistently accounts for a disproportionate share of associative recall and in-context learning performance. Empirical ablations in @poli2024mad and @yang2025gateddeltanet show that removing this $0.05\%$-parameter block severely degrades induction and copying benchmarks even when model width and depth are held fixed. The reason is neither incidental local smoothing nor an inductive bias unique to natural language: the short convolution supplies an exact **finite-impulse-response (FIR) lag-shift operator** that allows a single recurrent layer to construct an induction head without expending recurrent state rank.
+
+### Depthwise Causal Delay Operators {#sec-ch08-conv-operator}
+
+::: {#def-ch08-short-conv}
+## Causal Depthwise Short Convolution
+
+Let $\mathbf{z}_{1:T} \in \mathbb{R}^{T \times d_z}$ be a linear projection of the layer input $\mathbf{u}_{1:T}$ (such as concatenated queries, keys, and values in Gated DeltaNet, or the expanded $(\mathbf{x}, \mathbf{B}, \mathbf{C})$ stream in Mamba-2). A **causal depthwise 1D convolution** of kernel width $k \in \mathbb{N}$ with channel-wise tap weights $\mathbf{w}_0, \dots, \mathbf{w}_{k-1} \in \mathbb{R}^{d_z}$, bias $\mathbf{b} \in \mathbb{R}^{d_z}$, and pointwise nonlinearity $\phi_{\mathrm{act}}$ (typically $\operatorname{SiLU}$) computes
+$$
+\tilde{\mathbf{z}}_t = \phi_{\mathrm{act}}\left(\sum_{\delta=0}^{k-1} \mathbf{w}_\delta \odot \mathbf{z}_{t-\delta} + \mathbf{b}\right), \qquad t = 1, \dots, T,
+$$ {#eq-ch08-conv1d}
+under zero-padded causal boundary conditions $\mathbf{z}_s = \mathbf{0}$ for all $s \le 0$.
+:::
+
+Over a sequence of length $T$, the linear pre-activation of channel $c \in \{1, \dots, d_z\}$ applies a lower-triangular Toeplitz banded matrix $\mathbf{T}^{(c)} \in \mathbb{R}^{T \times T}$ with entries $T_{t, t-\delta}^{(c)} = w_{\delta, c}$ for $0 \le \delta \le k - 1$ and $0$ otherwise. Its parameter count is $k d_z$ (versus $O(d^2)$ for linear projections), its computational cost is $O(k T d_z)$ FLOPs, and its exact streaming inference state is a shift ring buffer of the previous $k - 1$ vectors $\mathbf{z}_{t-k+1:t-1}$, consuming $(k - 1) d_z$ scalars. Because each channel evolves independently with exact unit-delay taps $z^{-0}, z^{-1}, \dots, z^{-(k-1)}$, the short convolution implements exact discrete shift registers and finite-difference filters of order up to $k - 1$.
+
+### Single Layer Induction Circuits {#sec-ch08-induction}
+
+In-context learning and associative copying rely fundamentally on **induction heads** [@olsson2022induction]: circuits that observe an earlier bigram $(A, B)$ at positions $(j - 1, j)$ and, upon encountering trigger $A$ again at a later position $t > j$, predict the successor $B$ at position $t + 1$. In a standard softmax Transformer without short convolutions, implementing an induction head requires **at least two layers** [@olsson2022induction]: Layer $1$ acts as a *previous-token head* that shifts $\mathbf{u}_{j-1} = \mathbf{e}_A$ forward into the residual stream at position $j$, forming a joint representation of $(A, B)$; Layer $2$ then projects the shifted $A$ component into the key $\mathbf{k}_j = \mathbf{e}_A$ and the current $B$ component into the value $\mathbf{v}_j = \mathbf{e}_B$, so a trigger query $\mathbf{q}_t = \mathbf{e}_A$ attends to position $j$ and outputs $\mathbf{e}_B$.
+
+When a causal depthwise convolution precedes the key, value, and query branches of a matrix-state recurrence, this entire two-layer composition collapses into a **single layer** using zero recurrent state slots for lag transport.
+
+::: {#thm-ch08-conv-induction}
+## Single-Layer $m$-Gram Induction via Short Convolutions
+
+Let $\{\mathbf{e}_1, \dots, \mathbf{e}_V\} \subset \mathbb{R}^{d_k}$ be orthonormal token embeddings ($V \le d_k$, $d_v = d_k$), and let a sequence contain an earlier $m$-gram prefix $(A_1, \dots, A_m)$ at positions $(j - m, \dots, j - 1)$ followed by target token $B$ at position $j$, with $1 \le m \le k - 1$. Suppose the trigger prefix $(A_1, \dots, A_m)$ recurs at positions $(t - m + 1, \dots, t)$ for $t > j$. Then a **single layer** of a linear-state recurrence
+$$
+\mathbf{S}_t = \mathbf{S}_{t-1} \mathbf{A}_t + \beta_t \mathbf{v}_t \mathbf{k}_t^\top, \qquad \mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t,
+$$ {#eq-ch08-ind-rec}
+preceded by causal depthwise convolutions of width $k \ge m + 1$ on $\mathbf{q}, \mathbf{k}, \mathbf{v}$, implements an exact $m$-gram induction head retrieving $\mathbf{o}_t \propto \mathbf{e}_B$ with **zero recurrent state rank** allocated to local lag buffering.
+:::
+
+::: {.proof}
+We give the explicit constructive parameterization for the linear regime (realized with $\operatorname{SiLU}(x + b) - \operatorname{SiLU}(b) \approx x$ for sufficiently large bias $b$ on a dedicated subspace, or directly on non-negative features where $\operatorname{SiLU}$ is linear in the positive tail; equivalently, using the linear pre-activation of Conv1d). Fix distinct positive tap weights $c_1, \dots, c_m > 0$ normalized so $\sum_{\delta=1}^m c_\delta^2 = 1$, and allocate $m$ orthogonal subspaces via block-diagonal projections $\mathbf{W}_{K,\delta}, \mathbf{W}_{Q,\delta}$ (or, for $m = 1$, identity projections $\mathbf{W}_Q = \mathbf{W}_K = \mathbf{W}_V = \mathbf{I}$).
+
+For the canonical bigram case ($m = 1$, $k \ge 2$), set the three convolutional tap vectors identically across channels to:
+- **Key branch**: $w_1^{(k)} = 1$ and $w_\delta^{(k)} = 0$ for $\delta \neq 1$, giving $\mathbf{k}_j = \mathbf{u}_{j-1} = \mathbf{e}_A$.
+- **Value branch**: $w_0^{(v)} = 1$ and $w_\delta^{(v)} = 0$ for $\delta > 0$, giving $\mathbf{v}_j = \mathbf{u}_j = \mathbf{e}_B$.
+- **Query branch**: $w_0^{(q)} = 1$ and $w_\delta^{(q)} = 0$ for $\delta > 0$, giving $\mathbf{q}_t = \mathbf{u}_t = \mathbf{e}_A$.
+
+At step $j$, the recurrent update writes the cross-step outer product $\beta_j \mathbf{v}_j \mathbf{k}_j^\top = \beta_j \mathbf{e}_B \mathbf{e}_A^\top$ into $\mathbf{S}_j$, binding the *predecessor* $A$ as the lookup key to the *current* token $B$ as the stored value. For any subsequent step $s \in \{j+1, \dots, t\}$ whose key $\mathbf{k}_s = \mathbf{u}_{s-1}$ is distinct from $\mathbf{e}_A$ (so $\mathbf{k}_s^\top \mathbf{e}_A = 0$), both scalar decay $\mathbf{A}_s = \alpha_s \mathbf{I}$ and the Gated DeltaNet transition $\mathbf{A}_s = \alpha_s (\mathbf{I} - \beta_s \mathbf{k}_s \mathbf{k}_s^\top)$ act on $\mathbf{e}_A$ strictly as multiplication by $\alpha_s$:
+$$
+\mathbf{A}_s \mathbf{e}_A = \alpha_s \mathbf{e}_A \qquad \forall s \in \{j+1, \dots, t\} \text{ with } \mathbf{u}_{s-1} \neq A.
+$$
+Moreover, if $A$ reappears at an intermediate position $j' - 1$ followed by a *new* successor $B'$ at $j'$, Gated DeltaNet with $\beta_{j'} = 1$ orthogonally projects out the stale entry $\mathbf{e}_B \mathbf{e}_A^\top$ and overwrites it cleanly with $\mathbf{e}_{B'} \mathbf{e}_A^\top$. When trigger $\mathbf{u}_t = \mathbf{e}_A$ arrives at step $t$, the lag-0 query $\mathbf{q}_t = \mathbf{e}_A$ contracts with $\mathbf{S}_t$ to yield
+$$
+\mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t = \left(\prod_{s=j+1}^t \alpha_s\right) \beta_j \mathbf{e}_B.
+$$
+
+For general $m \in \{1, \dots, k - 1\}$, split the key and query vector into $m$ blocks of size $d_k / m$ and configure the key convolution on block $\delta \in \{1, \dots, m\}$ with tap weight $w_\delta^{(k)} = c_\delta$ (shifted by $1$ relative to step $j$), while configuring the query convolution on block $\delta$ with tap weight $w_{\delta-1}^{(q)} = c_\delta$ (aligned at step $t$). Then at write step $j$,
+$$
+\begin{aligned}
+\mathbf{k}_j &= \bigl[c_1 \mathbf{u}_{j-1}^\top, \, c_2 \mathbf{u}_{j-2}^\top, \, \dots, \, c_m \mathbf{u}_{j-m}^\top\bigr]^\top \\
+&= \bigl[c_1 \mathbf{e}_{A_m}^\top, \, c_2 \mathbf{e}_{A_{m-1}}^\top, \, \dots, \, c_m \mathbf{e}_{A_1}^\top\bigr]^\top,
+\end{aligned}
+$$
+and at trigger step $t$,
+$$
+\mathbf{q}_t = \bigl[c_1 \mathbf{u}_t^\top, \, c_2 \mathbf{u}_{t-1}^\top, \, \dots, \, c_m \mathbf{u}_{t-m+1}^\top\bigr]^\top = \mathbf{k}_j,
+$$
+with $\|\mathbf{k}_j\|_2 = \|\mathbf{q}_t\|_2 = 1$. The matrix state stores $\mathbf{v}_j \mathbf{k}_j^\top = \mathbf{e}_B \mathbf{k}_j^\top$ using a single rank-$1$ slot in $\mathbf{S}_t$, leaving all remaining $d_k - 1$ dimensions of $\mathbf{S}_t$ free for long-range associations rather than lag buffering.
+:::
+
+@fig-ch08-induction-conv diagrams this exact shift-and-bind write phase and triggered recall phase. The same construction extends directly to continuous multivariate streams: matching a local trajectory motif of $m \le k - 1$ consecutive patches $(\mathbf{u}_{j-m}, \dots, \mathbf{u}_{j-1})$ against its successor innovation $\mathbf{u}_j$ is continuous $m$-gram induction over patch embeddings, executed inside a single recurrent layer without consuming matrix-state capacity.
+
+![Single-layer induction circuit formed by pairing a causal depthwise Conv1d ($k=4$) with a recurrent matrix state $\mathbf{S}_t$. At write step $j$, the key convolution selects the lag-1 tap $\mathbf{u}_{j-1}=\mathbf{e}_A$ while the value convolution selects the lag-0 tap $\mathbf{u}_j=\mathbf{e}_B$, writing the cross-step binding $\mathbf{e}_B \mathbf{e}_A^\top$ directly into $\mathbf{S}_j$ with zero recurrent state rank spent on lag buffering. At trigger step $t$, the lag-0 query $\mathbf{q}_t=\mathbf{e}_A$ retrieves $\mathbf{e}_B$. Ablating the convolution removes access to $\mathbf{u}_{j-1}$ at step $j$, breaking single-layer induction.](../figures/ch08/fig08_02_induction_circuit_conv){#fig-ch08-induction-conv width="98%"}
+
+### Consequences of Convolutional Ablation {#sec-ch08-ablation}
+
+What breaks mathematically when the short causal convolution is removed? Two separate penalties occur simultaneously: single-layer induction becomes strictly impossible under memoryless projections, and recovering lag-1 transport inside a deeper recurrence forces an explicit trade-off between **signal-to-interference ratio (SIR)**, **gradient attenuation**, and **recurrent state rank**.
+
+::: {#thm-ch08-conv-ablation}
+## Impossibility and State-Rank Cost Under Convolutional Ablation
+
+Consider a recurrent block $\mathbf{S}_t = \mathbf{S}_{t-1} \mathbf{A}_t + \beta_t \mathbf{v}_t \mathbf{k}_t^\top$, $\mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t$ in which the causal convolution is ablated, so $\mathbf{q}_t, \mathbf{k}_t, \mathbf{v}_t, \alpha_t, \beta_t$ are pointwise functions of the current input $\mathbf{u}_t$ alone.
+
+1. **Single-layer induction impossibility**: Over an orthonormal token vocabulary $\{\mathbf{e}_1, \dots, \mathbf{e}_V\}$ mapped to mutually orthogonal keys $\mathbf{k}(\mathbf{e}_a) \perp \mathbf{k}(\mathbf{e}_b)$ ($a \neq b$), any single-layer additive, scalar-decay, diagonal-decay, or Gated DeltaNet block produces an output $\mathbf{o}_t$ at trigger $\mathbf{u}_t = \mathbf{e}_A$ that is strictly invariant to which token $B \neq A$ immediately followed $A$ at step $j$. Hence exact single-layer induction error is bounded below by the baseline guess rate over $\mathcal{V}$.
+2. **Tail-leakage and state-rank penalty in two-layer recovery**: Suppose a two-layer network without short convolutions attempts to implement a lag-1 shift $\hat{\mathbf{u}}_{t-1} \approx \mathbf{u}_{t-1}$ inside Layer $1$ using a constant scalar-decay recurrent head $\mathbf{S}_t^{(1)} = \alpha \mathbf{S}_{t-1}^{(1)} + \mathbf{u}_t \mathbf{k}_0^\top$ ($\|\mathbf{k}_0\|_2 = 1$, $\mathbf{q}_0 = \mathbf{k}_0$) with lag-0 subtraction $\mathbf{o}_t^{(1)} - \mathbf{u}_t$ through the residual connection. For i.i.d. isotropic unit-variance inputs $\mathbf{u}_s$, the lag-1 signal-to-interference ratio satisfies
+$$
+\operatorname{SIR}_{\mathrm{lag-1}}(\alpha) = \frac{\mathbb{E}\left[\|\alpha \mathbf{u}_{t-1}\|_2^2\right]}{\mathbb{E}\left[\left\|\sum_{\delta=2}^\infty \alpha^\delta \mathbf{u}_{t-\delta}\right\|_2^2\right]} = \frac{1 - \alpha^2}{\alpha^2}.
+$$ {#eq-ch08-sir-lag1}
+Achieving $\operatorname{SIR}_{\mathrm{lag-1}} \ge \varepsilon^{-1}$ therefore requires $\alpha \le \sqrt{\varepsilon / (1 + \varepsilon)}$, which attenuates the lag-1 signal amplitude (and its backward gradient into $\mathbf{u}_{t-1}$) by a factor of $\sqrt{\varepsilon}$ while dedicating an entire recurrent head's $d_v \times d_k$ matrix state solely to approximate a $1$-step delay.
+:::
+
+::: {.proof}
+For Part (1), because keys for distinct tokens are mutually orthogonal ($\mathbf{k}(\mathbf{e}_a)^\top \mathbf{k}(\mathbf{e}_b) = 0$ for $a \neq b$), each rank-$1$ write $\beta_s \mathbf{v}(\mathbf{u}_s) \mathbf{k}(\mathbf{u}_s)^\top$ acts solely on the $1$-dimensional subspace $\operatorname{span}\{\mathbf{k}(\mathbf{u}_s)\}$, and every transition matrix $\mathbf{A}_s = \alpha(\mathbf{u}_s)(\mathbf{I} - \beta(\mathbf{u}_s)\mathbf{k}(\mathbf{u}_s)\mathbf{k}(\mathbf{u}_s)^\top)$ maps $\mathbf{k}(\mathbf{e}_A)$ to a scalar multiple of $\mathbf{k}(\mathbf{e}_A)$. Unrolling the recurrence up to step $t$ shows that $\mathbf{S}_t$ is a linear combination of **self-outer-products** $\sum_{a \in \mathcal{V}} c_{a,t} \mathbf{v}(\mathbf{e}_a) \mathbf{k}(\mathbf{e}_a)^\top$, where the scalar weight $c_{A,t}$ depends only on the scalar decays $\alpha(\mathbf{u}_s)$ for $s > j - 1$ and the step sizes $\beta(\mathbf{e}_A)$ at occurrences of $A$. Contracting with $\mathbf{q}(\mathbf{e}_A)$ yields
+$$
+\mathbf{o}_t = \mathbf{S}_t \mathbf{q}(\mathbf{e}_A) = \sum_{a \in \mathcal{V}} c_{a,t} \left(\mathbf{k}(\mathbf{e}_a)^\top \mathbf{q}(\mathbf{e}_A)\right) \mathbf{v}(\mathbf{e}_a).
+$$
+Notice that the vector $\mathbf{v}(\mathbf{e}_B)$ appears with coefficient $c_{B,t} (\mathbf{k}(\mathbf{e}_B)^\top \mathbf{q}(\mathbf{e}_A))$, which depends only on the *positions* of $B$ and on $\mathbf{e}_A$, never on whether $B$ directly followed $A$ or followed a distractor token $C$. Swapping the positions of two tokens $(B, C)$ appearing after $A$ (e.g., $(A, B, \dots, C)$ versus $(A, C, \dots, B)$ with matched decay counts or constant $\alpha$) leaves the readout vector unable to distinguish $A$'s immediate successor from any other token in the context.
+
+For Part (2), unrolling $\mathbf{S}_t^{(1)} = \alpha \mathbf{S}_{t-1}^{(1)} + \mathbf{u}_t \mathbf{k}_0^\top$ and contracting with $\mathbf{q}_0 = \mathbf{k}_0$ yields $\mathbf{o}_t^{(1)} = \sum_{\delta=0}^{t-1} \alpha^\delta \mathbf{u}_{t-\delta}$. Subtracting the lag-0 term $\mathbf{u}_t$ leaves $\alpha \mathbf{u}_{t-1} + \sum_{\delta=2}^{t-1} \alpha^\delta \mathbf{u}_{t-\delta}$. Under i.i.d. zero-mean isotropic $\mathbf{u}_s$ with $\mathbb{E}[\|\mathbf{u}_s\|_2^2] = 1$, cross terms vanish in expectation, giving signal power $\alpha^2$ and asymptotic tail interference power $\sum_{\delta=2}^\infty \alpha^{2\delta} = \alpha^4 / (1 - \alpha^2)$. Dividing yields @eq-ch08-sir-lag1. Enforcing $(1 - \alpha^2) / \alpha^2 \ge \varepsilon^{-1}$ rearranges immediately to $\alpha^2 \le \varepsilon / (1 + \varepsilon)$, proving the $\sqrt{\varepsilon}$ amplitude and gradient collapse.
+:::
+
+A non-diagonal nilpotent transition matrix $\mathbf{A} = \mathbf{J}$ with $\mathbf{J}^2 = \mathbf{0}$ could in principle implement an exact unit delay without tail leakage, yet diagonal SSMs, GLA, and scalar-decay Mamba-2 exclude nilpotent Jordan blocks by construction, and even a full-rank transition still expends $O(d^2)$ state entries and an entire layer of depth to replicate what a $k$-tap depthwise convolution computes at $O(k d)$ cost inside the same layer.
+
+Still, causal depthwise convolutions carry an explicit systems cost and a concrete architectural blind spot. During streaming inference or truncated-BPTT state carryover (@sec-ch09-streaming), the $(k-1) d_{\mathrm{conv}}$ ring buffer must be checkpointed and restored alongside $\mathbf{S}_t$; omitting it corrupts the first $k - 1$ steps of every continuation chunk. More fundamentally, a width-$k$ convolution provides exact lag shifts only up to $\delta \le k - 1$. Whenever an induction trigger spans a multi-token or spaced pattern longer than $k - 1$ (for example, a delimiter-separated key of length $8$, or a continuous motif spanning $12$ patches at $k = 4$), the local convolution cannot span the full trigger window alone, forcing the model back onto multi-layer recurrent composition or an interleaved attention layer.
+
+## Signal Stability in Deep Hybrids {#sec-ch08-stability}
+
+Interleaving softmax attention with Mamba-2 or Gated DeltaNet blocks inside a shared residual stream exposes a training pathology rarely encountered at modest scale in homogeneous Transformers: activation scales, outlier channels, and gradient magnitudes evolve under fundamentally different scaling laws across the two sublayer types. At billion-parameter scale, unstabilized hybrids suffer recurrent activation spikes, attention logit blowup, and premature training divergence [@lieber2024jamba; @dehghani2023qknorm]. Diagnosing these failures requires analyzing how output variance propagates through a shared Pre-Norm residual highway.
+
+### Heterogeneous Sublayer Variance Drift {#sec-ch08-variance-drift}
+
+Write the shared Pre-Norm residual recursion across layers $\ell = 1, \dots, L$ as
+$$
+\begin{aligned}
+\tilde{\mathbf{u}}_t^{(\ell)} &= \mathbf{u}_t^{(\ell-1)} + \mathcal{F}_{\mathrm{temp}}^{(\ell)}\left(\operatorname{RMSNorm}(\mathbf{u}_{1:t}^{(\ell-1)})\right), \\
+\mathbf{u}_t^{(\ell)} &= \tilde{\mathbf{u}}_t^{(\ell)} + \mathcal{F}_{\mathrm{ffn}}^{(\ell)}\left(\operatorname{RMSNorm}(\tilde{\mathbf{u}}_t^{(\ell)})\right).
+\end{aligned}
+$$ {#eq-ch08-prenorm}
+Even though $\operatorname{RMSNorm}$ pins the RMS norm of the *input* entering every temporal mixer to unity, the *output* variance $\mathbb{E}[\|\mathbf{o}_t^{(\ell)}\|_2^2]$ produced by $\mathcal{F}_{\mathrm{temp}}^{(\ell)}$ behaves completely differently depending on whether $\ell \in \mathcal{L}_{\mathrm{attn}}$ or $\ell \in \mathcal{L}_{\mathrm{rec}}$.
+
+::: {#prp-ch08-variance-mismatch}
+## Output Variance Mismatch Between Softmax and Recurrent Sublayers
+
+Suppose the projected head vectors $\mathbf{q}_t, \mathbf{k}_s \in \mathbb{R}^{d_k}$ and $\mathbf{v}_s \in \mathbb{R}^{d_v}$ ($s \le t$) are zero-mean and mutually independent across time steps with per-coordinate variances $\sigma_q^2, \sigma_k^2, \sigma_v^2$.
+
+1. **Softmax Attention ($\ell \in \mathcal{L}_{\mathrm{attn}}$)**: For any causal attention weights $p_{t,1:t}$ on the probability simplex ($p_{tj} \ge 0$, $\sum_{j=1}^t p_{tj} = 1$), the readout $\mathbf{o}_t^{\mathrm{attn}} = \sum_{j=1}^t p_{tj} \mathbf{v}_j$ satisfies the deterministic upper bound
+$$
+\|\mathbf{o}_t^{\mathrm{attn}}\|_2^2 \le \max_{1 \le j \le t} \|\mathbf{v}_j\|_2^2,
+$$ {#eq-ch08-attn-var}
+and for weights independent of $\mathbf{v}_{1:t}$, $\mathbb{E}[\|\mathbf{o}_t^{\mathrm{attn}}\|_2^2] = \sigma_v^2 d_v \sum_{j=1}^t \mathbb{E}[p_{tj}^2] \le \sigma_v^2 d_v$, independent of horizon $t$ and scaling **linearly** in the projection variance $\sigma_v^2$.
+2. **Unnormalized Scalar-Decay Recurrence ($\ell \in \mathcal{L}_{\mathrm{rec}}$)**: For $\mathbf{S}_t = \alpha \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$ with fixed decay $\alpha \in (0, 1)$ and linear readout $\mathbf{o}_t^{\mathrm{rec}} = \mathbf{S}_t \mathbf{q}_t$, the exact second moment is
+$$
+\mathbb{E}\left[\|\mathbf{o}_t^{\mathrm{rec}}\|_2^2\right] = \left(\frac{1 - \alpha^{2t}}{1 - \alpha^2}\right) \sigma_k^2 \sigma_q^2 \sigma_v^2 \, d_k d_v.
+$$ {#eq-ch08-rec-var}
+As $t \to \infty$, this variance grows as $\Theta\left((1 - \alpha)^{-1} d_k\right)$ in the effective memory timescale $\tau = (1 - \alpha)^{-1}$ and scales **cubically** in the input projection variances ($\sigma_k^2 \sigma_q^2 \sigma_v^2$).
+3. **Normalized-Key Gated DeltaNet ($\ell \in \mathcal{L}_{\mathrm{rec}}$)**: When $\|\mathbf{k}_s\|_2 = \|\mathbf{q}_t\|_2 = 1$ with isotropic directions, $\mathbf{S}_t = \alpha \mathbf{S}_{t-1}(\mathbf{I} - \beta \mathbf{k}_t \mathbf{k}_t^\top) + \beta \mathbf{v}_t \mathbf{k}_t^\top$ with $\alpha \in (0, 1)$ and $\beta \in (0, 2)$, the expected squared readout satisfies the steady-state identity
+$$
+\lim_{t \to \infty} \mathbb{E}\left[\|\mathbf{o}_t^{\mathrm{gdn}}\|_2^2\right] = \frac{\beta^2 \sigma_v^2 d_v}{d_k - \alpha^2 \left(d_k - \beta(2 - \beta)\right)}.
+$$ {#eq-ch08-gdn-var}
+:::
+
+::: {.proof}
+Part (1) follows directly from convexity of $\|\cdot\|_2^2$: $\|\sum_j p_{tj} \mathbf{v}_j\|_2^2 \le \sum_j p_{tj} \|\mathbf{v}_j\|_2^2 \le \max_j \|\mathbf{v}_j\|_2^2$, and under independent zero-mean $\mathbf{v}_j$, cross terms vanish to yield $\sum_j \mathbb{E}[p_{tj}^2] \mathbb{E}[\|\mathbf{v}_j\|_2^2]$.
+
+For Part (2), expand $\mathbf{o}_t^{\mathrm{rec}} = \sum_{j=1}^t \alpha^{t-j} (\mathbf{k}_j^\top \mathbf{q}_t) \mathbf{v}_j$. By independence and zero mean of $\mathbf{v}_j$ across steps, cross terms $j \neq j'$ vanish:
+$$
+\mathbb{E}\left[\|\mathbf{o}_t^{\mathrm{rec}}\|_2^2\right] = \sum_{j=1}^t \alpha^{2(t-j)} \mathbb{E}\left[(\mathbf{k}_j^\top \mathbf{q}_t)^2\right] \mathbb{E}\left[\|\mathbf{v}_j\|_2^2\right].
+$$
+Since $\mathbb{E}[(\mathbf{k}_j^\top \mathbf{q}_t)^2] = \sum_{c=1}^{d_k} \mathbb{E}[k_{j,c}^2] \mathbb{E}[q_{t,c}^2] = d_k \sigma_k^2 \sigma_q^2$ and $\mathbb{E}[\|\mathbf{v}_j\|_2^2] = d_v \sigma_v^2$, summing the finite geometric series $\sum_{j=1}^t \alpha^{2(t-j)} = (1 - \alpha^{2t}) / (1 - \alpha^2)$ produces @eq-ch08-rec-var.
+
+For Part (3), take the expected squared Frobenius norm of $\mathbf{S}_t$ using independence of $(\mathbf{k}_t, \mathbf{v}_t)$ from $\mathbf{S}_{t-1}$ and $\|\mathbf{k}_t\|_2 = 1$. Since $(\mathbf{I} - \beta \mathbf{k}_t \mathbf{k}_t^\top)^2 = \mathbf{I} - \beta(2 - \beta)\mathbf{k}_t \mathbf{k}_t^\top$ and $\mathbb{E}[\mathbf{k}_t \mathbf{k}_t^\top] = d_k^{-1} \mathbf{I}$,
+$$
+\begin{aligned}
+\mathbb{E}\left[\|\mathbf{S}_t\|_F^2\right] &= \alpha^2 \operatorname{tr}\left(\mathbb{E}[\mathbf{S}_{t-1}^\top \mathbf{S}_{t-1}] \left(\mathbf{I} - \frac{\beta(2 - \beta)}{d_k}\mathbf{I}\right)\right) \\
+&\quad {} + \beta^2 \mathbb{E}\left[\|\mathbf{v}_t\|_2^2\right] \\
+&= \alpha^2 \left(1 - \frac{\beta(2 - \beta)}{d_k}\right) \mathbb{E}\left[\|\mathbf{S}_{t-1}\|_F^2\right] + \beta^2 \sigma_v^2 d_v.
+\end{aligned}
+$$
+At stationarity, $\lim_{t\to\infty} \mathbb{E}[\|\mathbf{S}_t\|_F^2] = \frac{\beta^2 \sigma_v^2 d_v}{1 - \alpha^2(1 - \beta(2 - \beta)/d_k)}$. For an isotropic unit query $\mathbf{q}_t$ independent of $\mathbf{S}_t$, $\mathbb{E}[\|\mathbf{S}_t \mathbf{q}_t\|_2^2] = d_k^{-1} \mathbb{E}[\|\mathbf{S}_t\|_F^2]$, which divides the stationary Frobenius norm by $d_k$ to give @eq-ch08-gdn-var.
+:::
+
+Three concrete instability mechanisms follow directly from the disparity among @eq-ch08-attn-var, @eq-ch08-rec-var, and @eq-ch08-gdn-var:
+
+1. **Multi-order timescale variance spread**: In an unnormalized scalar-decay SSM or GLA block (@eq-ch08-rec-var), a slow long-memory head with $\alpha = 0.999$ ($\tau = 1000$) produces readout variance roughly $500\times$ larger than a fast head with $\alpha = 0.5$ ($\tau = 2$), and $500 d_k \sigma_k^2 \sigma_q^2$ times larger than a softmax attention head. Even in normalized-key Gated DeltaNet (@eq-ch08-gdn-var), while $\beta = 1$ caps steady-state readout variance at $\sigma_v^2 d_v$ as $\alpha \to 1^-$, operating near an exact Householder reflection ($\beta \to 2^-$, where $\beta(2 - \beta) \to 0$) causes the denominator to shrink toward $d_k(1 - \alpha^2)$ and readout variance to scale as $\Theta((1 - \alpha^2)^{-1})$.
+2. **Cubic sensitivity to projection norm drift**: Because @eq-ch08-rec-var scales cubically in the projection variances ($\sigma_k^2 \sigma_q^2 \sigma_v^2$) rather than linearly in $\sigma_v^2$, a $2\times$ drift in query, key, and value weight norms during optimization induces an $8\times$ jump in recurrent sublayer output variance and a corresponding surge in residual-stream amplitude.
+3. **Downstream attention logit saturation and layer dominance**: When high-variance, heavy-tailed recurrent updates enter a sparse periodic attention layer $\ell \in \mathcal{L}_{\mathrm{full}}$, Pre-Norm $\operatorname{RMSNorm}(\mathbf{u}_t^{(\ell-1)})$ constrains only the average squared coordinate across width $d$ to unity. Outlier channels accumulated by long-horizon recurrent heads concentrate energy onto a few coordinates up to amplitude $O(\sqrt{d})$; projected into $\mathbf{q}_t$ and $\mathbf{k}_j$, those outliers drive scaled attention logits $\mathbf{q}_t^\top \mathbf{k}_j / \sqrt{d_k}$ into the saturated tail of $\operatorname{softmax}$, collapsing attention entropy toward zero and stalling gradient updates on the periodic attention layers. Simultaneously, mismatched update-to-residual ratios across the $r{:}1$ stack allow recurrent blocks to drown out sparse attention sublayers or produce erratic gradient spikes on shared feed-forward weights.
+
+### Query Key Normalization {#sec-ch08-qknorm}
+
+Preventing logit blowup inside periodic attention layers requires normalizing queries and keys *after* the head projections and *before* the dot product [@dehghani2023qknorm], mirroring the explicit $L_2$ normalization required on keys and queries in Gated DeltaNet [@yang2025gateddeltanet].
+
+::: {#thm-ch08-qknorm-bound}
+## Deterministic Logit Envelope Under QK-Norm
+
+Let $\mathbf{q}_t, \mathbf{k}_j \in \mathbb{R}^{d_k}$ be the unnormalized query and key vectors of an attention head, and define their RMS-normalized counterparts with learnable channel gains $\boldsymbol{\gamma}_q, \boldsymbol{\gamma}_k \in \mathbb{R}^{d_k}$ and numerical floor $\varepsilon > 0$:
+$$
+\begin{aligned}
+\tilde{\mathbf{q}}_t &= \boldsymbol{\gamma}_q \odot \frac{\mathbf{q}_t}{\sqrt{\frac{1}{d_k}\|\mathbf{q}_t\|_2^2 + \varepsilon}}, \\
+\tilde{\mathbf{k}}_j &= \boldsymbol{\gamma}_k \odot \frac{\mathbf{k}_j}{\sqrt{\frac{1}{d_k}\|\mathbf{k}_j\|_2^2 + \varepsilon}}.
+\end{aligned}
+$$ {#eq-ch08-qknorm}
+Then for every pair of time steps $(t, j)$ and arbitrary upstream residual-stream activations $\mathbf{u}_{1:T}^{(\ell-1)}$ (including arbitrary outlier amplitudes from preceding recurrent layers), the scaled dot-product attention logit obeys the strict bound
+$$
+\left|\frac{\tilde{\mathbf{q}}_t^\top \tilde{\mathbf{k}}_j}{\sqrt{d_k}}\right| \le \sqrt{d_k} \, \|\boldsymbol{\gamma}_q\|_\infty \|\boldsymbol{\gamma}_k\|_\infty.
+$$ {#eq-ch08-logit-bound}
+Furthermore, if $\mathbf{q}_t$ and $\mathbf{k}_j$ have independent isotropic directions and $\boldsymbol{\gamma}_q = \boldsymbol{\gamma}_k = \mathbf{1}$, then $\operatorname{Var}\left(\tilde{\mathbf{q}}_t^\top \tilde{\mathbf{k}}_j / \sqrt{d_k}\right) \le 1$, strictly invariant to upstream activation norm.
+:::
+
+::: {.proof}
+By definition of @eq-ch08-qknorm, $\|\tilde{\mathbf{q}}_t\|_2 \le \|\boldsymbol{\gamma}_q\|_\infty \cdot \sqrt{d_k}$ and $\|\tilde{\mathbf{k}}_j\|_2 \le \|\boldsymbol{\gamma}_k\|_\infty \cdot \sqrt{d_k}$ regardless of $\|\mathbf{q}_t\|_2$ or $\|\mathbf{k}_j\|_2$. Applying Cauchy-Schwarz gives
+$$
+\begin{aligned}
+\left|\frac{\tilde{\mathbf{q}}_t^\top \tilde{\mathbf{k}}_j}{\sqrt{d_k}}\right| &\le \frac{\|\tilde{\mathbf{q}}_t\|_2 \|\tilde{\mathbf{k}}_j\|_2}{\sqrt{d_k}} \\
+&\le \frac{\left(\sqrt{d_k} \|\boldsymbol{\gamma}_q\|_\infty\right)\left(\sqrt{d_k} \|\boldsymbol{\gamma}_k\|_\infty\right)}{\sqrt{d_k}} = \sqrt{d_k} \|\boldsymbol{\gamma}_q\|_\infty \|\boldsymbol{\gamma}_k\|_\infty.
+\end{aligned}
+$$
+Under independent isotropic directions with $\boldsymbol{\gamma}_q = \boldsymbol{\gamma}_k = \mathbf{1}$, $\tilde{\mathbf{q}}_t / \sqrt{d_k}$ and $\tilde{\mathbf{k}}_j / \sqrt{d_k}$ have norms bounded by $1$ and uniform orientation on the sphere $\mathbb{S}^{d_k - 1}$, whose inner product has zero mean and second moment $1 / d_k$. Scaling by $d_k / \sqrt{d_k} = \sqrt{d_k}$ yields variance at most $1$.
+:::
+
+Notice the exact structural unity between attention QK-Norm and recurrent key normalization:
+- In **full or sliding-window attention layers**, QK-Norm (@eq-ch08-qknorm) decouples softmax temperature from upstream SSM activation growth, guaranteeing that attention logits cannot blow up even when preceding Mamba-2 or Gated DeltaNet layers accumulate large residual norms.
+- In **Gated DeltaNet layers**, $L_2$-normalizing $\mathbf{k}_t \leftarrow \mathbf{k}_t / (\|\mathbf{k}_t\|_2 + \varepsilon)$ and $\mathbf{q}_t \leftarrow \mathbf{q}_t / (\|\mathbf{q}_t\|_2 + \varepsilon)$ simultaneously enforces the exact spectral contractivity condition $\|\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top\|_2 \le 1$ for $\beta_t \in [0, 2]$ (@sec-ch06-gated-delta) and eliminates the $\sigma_k^2 \sigma_q^2$ cubic scale blowup in @eq-ch08-rec-var.
+
+QK-Norm introduces one specific optimization trade-off. Because @eq-ch08-logit-bound bounds logit range by $\sqrt{d_k} \|\boldsymbol{\gamma}_q\|_\infty \|\boldsymbol{\gamma}_k\|_\infty$, overly aggressive weight decay on $\boldsymbol{\gamma}_q, \boldsymbol{\gamma}_k$ caps peak attention sharpness and can hinder exact needle retrieval over ultra-long contexts ($T \ge 10^5$), where separating a single matching key from $T - 1$ distractors requires logit margins of at least $\Omega(\log T)$. Excluding QK-Norm gain parameters from weight decay—or parameterizing a learnable per-head log-temperature—resolves this sharpness cap without reintroducing upstream norm coupling.
+
+### Gated Readout and Residual Scaling {#sec-ch08-gating-norm}
+
+QK-Norm protects attention layers from upstream recurrent variance, yet the recurrent blocks themselves still exhibit the head-by-head timescale disparity in @eq-ch08-rec-var and @eq-ch08-gdn-var: slow heads ($\alpha \approx 0.999$) accumulate orders of magnitude more energy than fast heads ($\alpha \approx 0.5$). Standard Mamba-2, GLA, and Gated DeltaNet blocks stabilize this disparity through **head-wise RMSNorm paired with multiplicative output gating**:
+$$
+\begin{aligned}
+\mathbf{y}_t^{(\ell)} &= \mathbf{W}_O^{(\ell)} \operatorname{concat}_{h=1}^{n_h}\left(\mathbf{g}_{t,h}^{(\ell)} \odot \operatorname{RMSNorm}\left(\mathbf{o}_{t,h}^{(\ell)}\right)\right), \\
+\mathbf{g}_t^{(\ell)} &= \operatorname{SiLU}\left(\mathbf{W}_G^{(\ell)} \operatorname{RMSNorm}(\mathbf{u}_t^{(\ell-1)})\right).
+\end{aligned}
+$$ {#eq-ch08-gated-rmsnorm}
+
+::: {#prp-ch08-gated-rmsnorm}
+## Coupled Stabilization by Head-Wise Normalization and Output Gating
+
+In the gated readout @eq-ch08-gated-rmsnorm applied to a multi-head recurrent layer whose head $h$ has effective decay $\alpha_h \in (0, 1)$:
+
+1. **Timescale equalization**: Applying $\operatorname{RMSNorm}$ *independently per head* $h \in \{1, \dots, n_h\}$ divides out the exact horizon-amplification factor $\sqrt{(1 - \alpha_h^{2t})/(1 - \alpha_h^2)}$ in @eq-ch08-rec-var before heads are concatenated. Conversely, applying a single global $\operatorname{RMSNorm}$ across concatenated heads weights head $h$ in the output by $\Theta\left(\sqrt{(1 - \alpha_{\max}^2)/(1 - \alpha_h^2)}\right)$, allowing the slowest head ($\alpha_{\max} \to 1^-$) to suppress all fast-decaying heads by $\sqrt{(1 - \alpha_h^2)/(1 - \alpha_{\max}^2)} \to 0$.
+2. **Noise-floor suppression via $\mathbf{g}_{t,h}$**: Because $\operatorname{RMSNorm}(\mathbf{o}_{t,h})$ forces unit RMS magnitude even when $\mathbf{o}_{t,h}$ contains pure background superposition noise ($\|\mathbf{o}_{t,h}\|_2 \ll 1$), removing the multiplicative gate $\mathbf{g}_{t,h}$ injects constant unit-variance noise from inactive heads into the residual stream at every time step. The data-dependent gate $\mathbf{g}_{t,h}$ restores dynamic sparsity by driving $\mathbf{g}_{t,h} \to \mathbf{0}$ whenever head $h$ carries no informative match at step $t$.
+:::
+
+::: {.proof}
+Let $v_h = \mathbb{E}[\|\mathbf{o}_{t,h}\|_2^2] / d_v$ denote the per-coordinate variance of head $h$. Under per-head normalization, $\operatorname{RMSNorm}(\mathbf{o}_{t,h}) \approx \mathbf{o}_{t,h} / \sqrt{v_h}$ has unit expected squared coordinate norm for every $h$, irrespective of $v_h / v_{h'}$. Under a single global normalization across $n_h$ heads, the shared denominator scales as $\sqrt{\frac{1}{n_h}\sum_{h'=1}^{n_h} v_{h'}} \ge \sqrt{v_{\max} / n_h}$, so the normalized energy of head $h$ scales as $v_h / (\frac{1}{n_h}\sum_{h'} v_{h'}) \le n_h (v_h / v_{\max})$. Substituting @eq-ch08-rec-var with $v_h \propto (1 - \alpha_h^2)^{-1}$ yields suppression factor $O((1 - \alpha_{\max}^2) / (1 - \alpha_h^2))$ for every fast head relative to the slowest head. For Part (2), whenever $\mathbf{o}_{t,h} = \boldsymbol{\varepsilon}_t$ is isotropic noise with tiny variance $\sigma_\varepsilon^2 \gg \varepsilon_{\mathrm{norm}}$, $\operatorname{RMSNorm}(\boldsymbol{\varepsilon}_t)$ rescales $\boldsymbol{\varepsilon}_t$ to RMS norm $1$; multiplying by $\mathbf{g}_{t,h}$ scales the injected variance by $\|\mathbf{g}_{t,h}\|_2^2 / d_v$, allowing the layer to silence irrelevant heads cleanly.
+:::
+
+Alongside QK-Norm and head-wise gated RMSNorm, large-scale hybrids deploy two complementary stabilization mechanisms inside the shared residual stream:
+
+- **Internal SSM projection normalization**: Jamba [@lieber2024jamba] inserts $\operatorname{RMSNorm}$ directly on the input-dependent discretization and projection tensors ($\Delta_t, \mathbf{B}_t, \mathbf{C}_t$) inside every Mamba block. Without this inner norm, outlier activations entering the exponential map $\alpha_t = \exp(-\Delta_t a)$ drive $\Delta_t$ into numerical saturation, producing abrupt gradient spikes during $52\mathrm{B}$-parameter training.
+- **Residual scaling and sandwich normalization**: Initializing output projections $\mathbf{W}_O^{(\ell)}$ and FFN down-projections with standard deviation $O(1 / \sqrt{2 L d})$ keeps total residual variance $O(1)$ at initialization across depth $L$, balancing update-to-residual ratios between recurrent and attention layers. **Sandwich normalization** further wraps each sublayer with a post-normalization step, $\mathbf{u}_t^{(\ell)} = \mathbf{u}_t^{(\ell-1)} + \operatorname{RMSNorm}_{\mathrm{post}}(\mathcal{F}^{(\ell)}(\operatorname{RMSNorm}_{\mathrm{pre}}(\mathbf{u}_{1:t}^{(\ell-1)})))$, bounding every sublayer's additive residual contribution deterministically. The trade-off of sandwich normalization is reduced amplitude expressivity: on heavy-tailed continuous streams exhibiting legitimate abrupt jumps (regime shocks), capping post-sublayer norm forces the model to distribute large innovations across multiple layers and can dampen gradient flow early in training if post-norm gains are poorly initialized.
+
+The following compact PyTorch-style tensor listing specifies the exact forward contraction structure of one stabilized $r{:}1$ hybrid macro-block combining Gated DeltaNet layers (with causal Conv1d, $L_2$ QK-normalization, and head-wise gated RMSNorm) and a periodic full GQA attention layer (with QK-Norm):
+
+```python
+def hybrid_macro_block(u, gdn_layers, attn_layer, moe_ffn):
+    # u: [B, T, d] shared Pre-Norm residual stream
+    for rec in gdn_layers:  # r fixed-state Gated DeltaNet blocks
+        h = rms_norm(u)                                 # [B, T, d]
+        q, k, v = rec.proj_qkv(h).split([d, d, d], -1)  # each [B, T, d]
+        # Causal depthwise Conv1d (k=4) supplies lag shifts for induction
+        q = silu(rec.conv_q(q))                         # [B, T, d]
+        k = silu(rec.conv_k(k))                         # [B, T, d]
+        v = silu(rec.conv_v(v))                         # [B, T, d]
+        q = l2_norm(q.view(B, T, n_h, d_k).transpose(1, 2))  # [B, n_h, T, d_k]
+        k = l2_norm(k.view(B, T, n_h, d_k).transpose(1, 2))  # [B, n_h, T, d_k]
+        v = v.view(B, T, n_h, d_v).transpose(1, 2)           # [B, n_h, T, d_v]
+        alpha = sigmoid(rec.proj_alpha(h))              # [B, n_h, T, 1]
+        beta  = 2.0 * sigmoid(rec.proj_beta(h))         # [B, n_h, T, 1] in (0,2)
+        # Chunkwise Gated DeltaNet core (Chapter 9): state [B, n_h, d_v, d_k]
+        o = chunk_gated_deltanet(q, k, v, alpha, beta)  # [B, n_h, T, d_v]
+        g = silu(rec.proj_gate(h)).view(B, T, n_h, d_v).transpose(1, 2)
+        # Per-head RMSNorm equalizes timescale variance; gate g silences noise
+        o_stab = (g * rms_norm_head(o)).transpose(1, 2).reshape(B, T, d)
+        u = u + rec.w_o(o_stab)                         # [B, T, d]
+        u = u + moe_ffn(rms_norm(u))                    # [B, T, d]
+
+    # Periodic full GQA attention layer (1 per r recurrent layers)
+    h = rms_norm(u)                                     # [B, T, d]
+    q = qk_rms_norm(attn_layer.w_q(h).view(B, T, n_h, d_k)).transpose(1, 2)
+    k = qk_rms_norm(attn_layer.w_k(h).view(B, T, n_kv, d_k)).transpose(1, 2)
+    v = attn_layer.w_v(h).view(B, T, n_kv, d_v).transpose(1, 2)
+    o_attn = causal_gqa(q, k, v).transpose(1, 2).reshape(B, T, d)
+    u = u + attn_layer.w_o(o_attn)                      # [B, T, d]
+    u = u + moe_ffn(rms_norm(u))                        # [B, T, d]
+    return u
+```
+
+Every stabilization element in this listing corresponds directly to a proven mathematical mechanism: `conv_q/k/v` resolves single-layer induction (@thm-ch08-conv-induction), `l2_norm` enforces delta-rule spectral contractivity and bounds recurrent variance (@prp-ch08-variance-mismatch), `rms_norm_head` plus `g` equalizes fast and slow head scales while suppressing inactive-head noise (@prp-ch08-gated-rmsnorm), and `qk_rms_norm` prevents upstream recurrent outliers from saturating periodic attention logits (@thm-ch08-qknorm-bound).
+
+## Conditional Computation {#sec-ch08-moe}
+
+Even after hybrid interleaving reduces temporal-mixing memory by an order of magnitude, dense feed-forward networks (FFNs) account for roughly two-thirds of total model parameters and per-token FLOPs. Pairing hybrid temporal mixers with **sparse Mixture-of-Experts (MoE)** FFNs—as introduced at scale in Jamba [@lieber2024jamba] and refined via fine-grained shared-plus-routed architectures in DeepSeek-V2 and DeepSeek-V3 [@deepseek2024v2; @deepseek2024v3]—decouples total representational capacity from active per-step computation. In non-stationary continuous streams that switch abruptly across distinct dynamical regimes, conditional FFN routing provides a natural mechanism for modular specialization, yet introduces a subtle optimization failure when regime occupation frequencies are strongly unbalanced.
+
+### Sparse Fine Grained Routing {#sec-ch08-sparse-routing}
+
+Early sparse MoE layers activated $K_r \in \{1, 2\}$ coarse experts out of $E_r \in \{8, 16\}$ large FFNs, each matching the full dense FFN width $d_{\mathrm{ff}}$. Two structural defects limit coarse routing: first, common cross-regime features (such as baseline smoothing, residual scaling, or ubiquitous syntactic/structural transformations) must be redundantly duplicated inside every routed expert; second, activating only $1$ or $2$ coarse experts yields at most $\binom{E_r}{K_r}$ coarse partitions of feature space, limiting compositional flexibility.
+
+**Fine-grained shared-plus-routed MoE** [@deepseek2024v2; @deepseek2024v3] resolves both defects by splitting each coarse expert into $m$ narrower experts of width $d_{\mathrm{ff}} / m$, dedicating $E_s$ **shared experts** that process every time step unconditionally, and activating $K_r$ out of $E_r$ **routed experts** per token via normalized affinity scores.
+
+::: {#def-ch08-finegrained-moe}
+## Fine-Grained Shared-Plus-Routed MoE Layer
+
+Let $\mathbf{h}_t = \operatorname{RMSNorm}(\tilde{\mathbf{u}}_t^{(\ell)}) \in \mathbb{R}^d$ denote the normalized input entering the FFN sublayer at step $t$. A fine-grained shared-plus-routed MoE layer consists of $E_s$ shared feed-forward blocks $\{\mathrm{FFN}_s^{\mathrm{shared}}\}_{s=1}^{E_s}$, $E_r$ routed feed-forward blocks $\{\mathrm{FFN}_i^{\mathrm{routed}}\}_{i=1}^{E_r}$ (each of intermediate width $d_{\mathrm{ff}}^{\mathrm{exp}}$), router centroids $\{\mathbf{e}_i\}_{i=1}^{E_r} \subset \mathbb{R}^d$, and load-balancing bias scalars $\mathbf{b} = (b_1, \dots, b_{E_r})^\top \in \mathbb{R}^{E_r}$. Given affinity scores $s_{i,t} = \sigma(\mathbf{h}_t^\top \mathbf{e}_i)$ (with sigmoid or softmax activation $\sigma$), the layer selects the active set $\mathcal{I}_t$ of size $K_r$ using bias-shifted scores and combines outputs using the *unbiased* affinities:
+$$
+\begin{aligned}
+\mathcal{I}_t &= \operatorname{TopK}_{K_r}\left(\left\{s_{j,t} + b_j\right\}_{j=1}^{E_r}\right), \\
+g_{i,t} &= \frac{s_{i,t} \, \mathbb{I}[i \in \mathcal{I}_t]}{\sum_{m \in \mathcal{I}_t} s_{m,t} + \varepsilon},
+\end{aligned}
+$$ {#eq-ch08-moe-gate}
+producing the FFN update
+$$
+\mathcal{F}_{\mathrm{MoE}}(\mathbf{h}_t) = \sum_{s=1}^{E_s} \mathrm{FFN}_s^{\mathrm{shared}}(\mathbf{h}_t) + \sum_{i=1}^{E_r} g_{i,t} \, \mathrm{FFN}_i^{\mathrm{routed}}(\mathbf{h}_t).
+$$ {#eq-ch08-moe-out}
+:::
+
+Holding active FFN FLOPs constant while subdividing each expert by factor $m$ (so $E_r \leftarrow m E_r$, $K_r \leftarrow m K_r$, and $d_{\mathrm{ff}}^{\mathrm{exp}} \leftarrow d_{\mathrm{ff}}^{\mathrm{exp}} / m$) leaves per-step compute unchanged at $O\left((E_s + K_r) d \cdot d_{\mathrm{ff}}^{\mathrm{exp}}\right)$ while expanding the number of distinct active expert combinations super-exponentially from $\binom{E_r}{K_r}$ to $\binom{m E_r}{m K_r}$. For example, refining $(E_r, K_r) = (16, 2)$ by $m = 4$ to $(64, 8)$ raises the number of unique active expert compositions from $120$ to over $4.4 \times 10^9$ at identical active FLOPs, allowing fine-grained combinations of specialized nonlinearities without duplicating universal transformations already handled by the $E_s$ shared experts.
+
+The exact new systems cost of fine-grained MoE is **all-to-all communication and memory footprint**: total parameter storage scales with $E_s + E_r$ (often $8\times$–$32\times$ larger than active parameters), and distributing routed experts across devices requires cross-device token dispatch whose wall-clock latency is governed by the single most overloaded expert rather than the average load.
+
+### Auxiliary Loss Free Balancing {#sec-ch08-auxfree}
+
+Left unconstrained, sparse top-$K_r$ routing suffers positive-feedback **routing collapse**: whichever experts receive slightly more tokens early in training receive more gradient updates, improve faster, attract even higher affinity scores $s_{i,t}$, and starve the remaining experts of data. The classical remedy adds a differentiable auxiliary load-balancing penalty to the training objective:
+$$
+\mathcal{L}_{\mathrm{total}} = \mathcal{L}_{\mathrm{pred}} + \lambda_{\mathrm{bal}} E_r \sum_{i=1}^{E_r} f_i p_i,
+$$ {#eq-ch08-aux-loss}
+where $f_i = \frac{1}{N_{\mathrm{tok}}}\sum_{t=1}^{N_{\mathrm{tok}}} \mathbb{I}[i \in \mathcal{I}_t]$ is the empirical fraction of tokens routed to expert $i$ and $p_i = \frac{1}{N_{\mathrm{tok}}}\sum_{t=1}^{N_{\mathrm{tok}}} s_{i,t}$ is its mean affinity score.
+
+The exact mathematical defect of @eq-ch08-aux-loss is **gradient interference on the representation stream**. Differentiating $\mathcal{L}_{\mathrm{total}}$ with respect to the hidden state $\mathbf{h}_t$ and router centroids $\mathbf{e}_i$ yields
+$$
+\nabla_{\mathbf{h}_t} \mathcal{L}_{\mathrm{total}} = \nabla_{\mathbf{h}_t} \mathcal{L}_{\mathrm{pred}} + \frac{\lambda_{\mathrm{bal}} E_r}{N_{\mathrm{tok}}} \sum_{i=1}^{E_r} f_i \, \sigma'(\mathbf{h}_t^\top \mathbf{e}_i) \, \mathbf{e}_i.
+$$ {#eq-ch08-aux-grad}
+Every token—even one belonging unambiguously to an overloaded regime—receives a repulsive gradient pushing its upstream temporal representation $\mathbf{h}_t$ away from overloaded centroids $\mathbf{e}_i$, directly corrupting the primary prediction objective whenever $\lambda_{\mathrm{bal}}$ is large enough to enforce tight hardware load balance [@wang2024auxfree].
+
+**Auxiliary-loss-free load balancing** [@wang2024auxfree; @deepseek2024v3] eliminates this gradient conflict by removing $\mathcal{L}_{\mathrm{bal}}$ from backpropagation ($\lambda_{\mathrm{bal}} = 0$) and instead dynamically adjusting the discrete selection biases $b_i$ in @eq-ch08-moe-gate after each optimization step:
+$$
+b_i^{(n+1)} = b_i^{(n)} + \gamma_b \, \operatorname{sign}\left(\bar{c} - c_i^{(n)}\right), \qquad \bar{c} = \frac{K_r N_{\mathrm{tok}}}{E_r},
+$$ {#eq-ch08-auxfree-update}
+where $c_i^{(n)} = \sum_{t=1}^{N_{\mathrm{tok}}} \mathbb{I}[i \in \mathcal{I}_t^{(n)}]$ is the realized token load on expert $i$ at step $n$ and $\gamma_b > 0$ is a small bias update rate (typically $\gamma_b \approx 10^{-3}$). The bias $b_i$ enters strictly inside the discrete $\operatorname{TopK}_{K_r}$ indicator and is excluded from the continuous gating weight $g_{i,t}$ in @eq-ch08-moe-gate.
+
+::: {#prp-ch08-auxfree-balancing}
+## Lagrangian Dual Interpretation of Bias Load Balancing
+
+For fixed affinity matrix $S_{i,t} = s_{i,t}$ over $N_{\mathrm{tok}}$ tokens, consider the capacity-constrained maximum-affinity routing linear program:
+$$
+\begin{aligned}
+\max_{z_{i,t} \in [0, 1]} &\sum_{t=1}^{N_{\mathrm{tok}}} \sum_{i=1}^{E_r} s_{i,t} z_{i,t} \\
+\text{subject to}\quad &\sum_{i=1}^{E_r} z_{i,t} = K_r \;\; (\forall t), \qquad \sum_{t=1}^{N_{\mathrm{tok}}} z_{i,t} = \bar{c} \;\; (\forall i).
+\end{aligned}
+$$ {#eq-ch08-routing-lp}
+Introducing Lagrange multipliers $\mathbf{b} \in \mathbb{R}^{E_r}$ for the expert-capacity constraints $\sum_t z_{i,t} = \bar{c}$ yields the dual objective
+$$
+\mathcal{D}(\mathbf{b}) = \sum_{t=1}^{N_{\mathrm{tok}}} \max_{\substack{z_{i,t} \in [0,1] \\ \sum_i z_{i,t} = K_r}} \sum_{i=1}^{E_r} (s_{i,t} + b_i) z_{i,t} - \bar{c} \sum_{i=1}^{E_r} b_i.
+$$ {#eq-ch08-routing-dual}
+Then:
+
+1. For any $\mathbf{b}$, an exact inner maximizer of @eq-ch08-routing-dual is the bias-shifted top-$K_r$ selection $z_{i,t}^\star(\mathbf{b}) = \mathbb{I}[i \in \mathcal{I}_t(\mathbf{b})]$ from @eq-ch08-moe-gate.
+2. The partial subgradient of the convex dual function $\mathcal{D}(\mathbf{b})$ with respect to $b_i$ is $\partial_{b_i} \mathcal{D}(\mathbf{b}) = c_i(\mathbf{b}) - \bar{c}$, so the update @eq-ch08-auxfree-update executes a **sign-normalized dual subgradient descent step** on $\mathcal{D}(\mathbf{b})$ toward the balanced capacity equilibrium $c_i = \bar{c}$.
+3. Because $g_{i,t}$ does not depend on $\mathbf{b}$ and $\partial \mathcal{I}_t / \partial \mathbf{h}_t = 0$ almost everywhere, $\nabla_{\mathbf{h}_t} \mathcal{L}_{\mathrm{total}} = \nabla_{\mathbf{h}_t} \mathcal{L}_{\mathrm{pred}}$ carries **zero load-balancing gradient interference** into the temporal backbone.
+:::
+
+::: {.proof}
+Because the feasible polytope $\{z_{:,t} \in [0, 1]^{E_r} : \sum_i z_{i,t} = K_r\}$ has integral extreme points with exactly $K_r$ ones and $E_r - K_r$ zeros, the linear objective $\sum_i (s_{i,t} + b_i) z_{i,t}$ is maximized at step $t$ by setting $z_{i,t}^\star(\mathbf{b}) = 1$ on the $K_r$ largest entries of $s_{i,t} + b_i$ (breaking ties arbitrarily), which is precisely @eq-ch08-moe-gate. By Danskin's theorem, $\mathcal{D}(\mathbf{b})$ is convex in $\mathbf{b}$ with subgradient coordinate
+$$
+\frac{\partial \mathcal{D}}{\partial b_i} = \sum_{t=1}^{N_{\mathrm{tok}}} z_{i,t}^\star(\mathbf{b}) - \bar{c} = c_i(\mathbf{b}) - \bar{c}.
+$$
+Minimizing $\mathcal{D}(\mathbf{b})$ by sign-normalized subgradient descent yields $b_i \leftarrow b_i - \gamma_b \operatorname{sign}(c_i - \bar{c}) = b_i + \gamma_b \operatorname{sign}(\bar{c} - c_i)$, matching @eq-ch08-auxfree-update identically. Finally, differentiating $\mathcal{F}_{\mathrm{MoE}}(\mathbf{h}_t)$ at any non-tie point where $\mathcal{I}_t$ is locally constant involves only $g_{i,t}$ and $\mathrm{FFN}_i^{\mathrm{routed}}$, neither of which contains $\mathbf{b}$ or an auxiliary penalty term, confirming zero gradient distortion.
+:::
+
+The new cost of dual bias balancing is twofold. First, the sign step size $\gamma_b$ creates a discrete limit-cycle oscillation around equilibrium: if $\gamma_b$ is set too large, tokens jitter across expert boundaries from step to step; if $\gamma_b$ is set too small, the dual controller lags behind rapid shifts in expert affinities during early training. Second, balancing strictly at the **global batch level** permits an entire *single sequence* to collapse onto a tiny subset of experts as long as different sequences in the batch select complementary subsets—degrading per-sequence representation diversity and complicating single-sequence inference parallelism. In practice, @deepseek2024v3 pairs @eq-ch08-auxfree-update with a negligible sequence-wise balance penalty ($\lambda_{\mathrm{seq}} \approx 10^{-4}$) specifically to prevent intra-sequence collapse without reintroducing meaningful gradient interference.
+
+### Nonstationary Regime Specialization {#sec-ch08-regime-moe}
+
+For continuous multivariate time streams driven by regime-switching dynamics (@sec-ch01-nonstationarity), pairing a hybrid temporal backbone with shared-plus-routed MoE FFNs addresses a fundamental representational bottleneck of dense models. Suppose the underlying continuous process switches among $R$ dynamical regimes $z_t \in \{1, \dots, R\}$ with stationary occupation probabilities $\boldsymbol{\pi} = (\pi_1, \dots, \pi_R)$—for instance, high-frequency quiet mean-reversion, persistent directional drift, and rare high-dispersion shock episodes. While the hybrid temporal mixer filters the causal trajectory and detects regime transitions via its gated state $\mathbf{S}_t$ and periodic global attention lookbacks, a dense FFN must approximate the distinct local nonlinear response surfaces of all $R$ regimes inside a single set of weights. Under squared or log-likelihood objectives, gradient updates from dominant quiet regimes ($\pi_{\mathrm{quiet}} \gg \pi_{\mathrm{shock}}$) continually overwrite parameters needed exclusively during rare shock regimes.
+
+Shared-plus-routed conditional computation mitigates this cross-regime interference: the $E_s$ shared experts learn baseline transformations invariant across all regimes, while the router directs regime-specific representations $\mathbf{h}_t$ to dedicated subsets of the $E_r$ routed experts. However, enforcing uniform expert load balance collides directly with **unbalanced regime frequencies**.
+
+::: {#prp-ch08-regime-imbalance}
+## Rare-Regime Contamination Under Strict Uniform Load Balancing
+
+Consider a regime-switching stream in which a rare shock regime $r^\star$ occurs with empirical frequency $\pi_{\mathrm{rare}} > 0$, and suppose a sparse MoE layer with $E_r$ routed experts and top-$K_r$ selection enforces strict uniform batch load $c_i = \bar{c} = K_r N_{\mathrm{tok}} / E_r$ via either auxiliary loss @eq-ch08-aux-loss or dual bias control @eq-ch08-auxfree-update. Whenever the rare-regime occupation probability satisfies
+$$
+\pi_{\mathrm{rare}} < \frac{K_r}{E_r},
+$$ {#eq-ch08-rare-threshold}
+no routed expert $i^\star$ can be exclusively specialized to regime $r^\star$. Even if every shock-regime token routes to $i^\star$, non-shock tokens must occupy at least a fraction
+$$
+\eta_{\mathrm{contam}} \ge 1 - \frac{\pi_{\mathrm{rare}} E_r}{K_r} > 0
+$$ {#eq-ch08-contamination}
+of expert $i^\star$'s total updates.
+:::
+
+::: {.proof}
+In a batch of $N_{\mathrm{tok}}$ time steps, at most $\pi_{\mathrm{rare}} N_{\mathrm{tok}}$ tokens originate from regime $r^\star$. Under strict uniform load balance, expert $i^\star$ must process $c_{i^\star} = (K_r / E_r) N_{\mathrm{tok}}$ tokens. The number of non-shock tokens forced into expert $i^\star$ is therefore at least $c_{i^\star} - \pi_{\mathrm{rare}} N_{\mathrm{tok}} = \left(\frac{K_r}{E_r} - \pi_{\mathrm{rare}}\right) N_{\mathrm{tok}}$. Dividing by $c_{i^\star}$ gives the minimum contamination fraction
+$$
+\frac{c_{i^\star} - \pi_{\mathrm{rare}} N_{\mathrm{tok}}}{c_{i^\star}} = 1 - \frac{\pi_{\mathrm{rare}} E_r}{K_r},
+$$
+which is strictly positive whenever $\pi_{\mathrm{rare}} < K_r / E_r$. Under the dual bias update @eq-ch08-auxfree-update, any expert initially receiving only the $\pi_{\mathrm{rare}} N_{\mathrm{tok}} < \bar{c}$ shock tokens satisfies $\bar{c} - c_{i^\star} > 0$ at every step, driving $b_{i^\star}$ upward monotonically until enough off-regime tokens cross its top-$K_r$ threshold to restore $c_{i^\star} = \bar{c}$.
+:::
+
+@prp-ch08-regime-imbalance exposes a crisp design trade-off for continuous foundation models built on hybrid MoE backbones. Relaxing load balance altogether risks expert collapse under unbalanced streams: rare-regime experts receive too few gradient steps to converge before dominant-regime experts absorb their affinity mass, and hardware utilization collapses under imbalanced expert dispatch. Enforcing strict uniform load balance with coarse experts ($E_r / K_r = 4$ or $8$), conversely, forces any regime occurring less than $12.5\%$–$25\%$ of the time to share its experts predominantly with unrelated quiet-regime tokens, degrading shock-regime calibration via @eq-ch08-contamination.
+
+Three architectural levers bound this tension without abandoning load balance:
+
+1. **Fine-grained expert sizing**: Increasing the granularity ratio $E_r / K_r$ directly lowers the contamination threshold $K_r / E_r$ in @eq-ch08-rare-threshold. Moving from $E_r / K_r = 4$ ($25\%$ minimum load per expert) to fine-grained $E_r / K_r = 32$ (e.g., $E_r = 256, K_r = 8$ as in @deepseek2024v3) drops the single-expert specialization threshold to $\pi_{\mathrm{rare}} \approx 3.1\%$, enabling clean separation of rare regimes without starving hardware lanes.
+2. **Shared-expert absorption of dominant regimes**: Allocating sufficient capacity to the $E_s$ unconditional shared experts captures common stationary background dynamics, allowing routed experts to represent residual *deviations* rather than duplicating baseline behavior across all $E_r$ experts.
+3. **Pooled multi-regime batching and late-stage bias annealing**: Computing load counts $c_i^{(n)}$ across broad pooled batches spanning heterogeneous series and historical volatility epochs (rather than single-window contiguous batches) reduces batch-to-batch variance in $\pi_{\mathrm{rare}}$; setting $\gamma_b = 0$ during final annealing stages [@deepseek2024v3] freezes the dual thresholds once balanced expert utilization has been established, preventing transient regime bursts from perturbing converged specializations.
+
+Together, interleaved fixed-state and attention layers, local convolutional delay circuits, variance-equalized QK and gated-RMS normalization, and fine-grained bias-balanced MoE layers form a coherent macro-architecture. The next chapter addresses how the fixed-state recurrent layers inside these hybrids achieve Tensor-Core hardware utilization during training and exact state preservation during streaming deployment.
+
+## Bibliographic Notes {.unnumbered}
+
+The formal separation between fixed-state sequence models and causal softmax attention on exact copying and associative recall rests on the communication-complexity lower bounds of @jelassi2024repeat and the controlled recall taxonomy of @arora2024zoology, complemented on the state-tracking axis by the $\mathsf{TC}^0$ circuit bounds of @merrill2024illusion and the negative-eigenvalue Householder construction of @grazzi2025negative. Systematic synthetic design of hybrid schedules was formalized in MAD [@poli2024mad], which isolated how sparse interleaving of global attention with gated recurrences and short convolutions jointly optimizes recall, compression, and scaling laws.
+
+Production hybrid macro-architectures span three distinct structural families that are frequently conflated in informal discussions. Interleaved full-attention hybrids with independent per-layer KV caches include Jamba [@lieber2024jamba] (which introduced a $7{:}1$ Mamba-to-GQA ratio with NoPE attention layers and MoE FFNs) and Gated DeltaNet-H1/H2 [@yang2025gateddeltanet] (which replaced Mamba blocks with error-correcting Gated DeltaNet blocks interleaved with GQA or sliding-window attention). Parameter-shared attention was introduced in Zamba [@glorioso2024zamba], where tied global attention weights reduce parameter count while retaining depth-specific KV caches; by contrast, genuine cross-layer KV-cache sharing was developed in CLA [@brandon2024cla] and YOCO [@sun2024yoco], and head-level latent KV compression in MLA [@deepseek2024v2]. Strictly bounded-memory local-window hybrids were pioneered by Griffin [@de2024griffin] ($2{:}1$ RG-LRU with local attention) and Samba [@ren2025samba] ($1{:}1$ Mamba with sliding-window attention), building on the sliding-window sink analysis of @xiao2024streamingllm.
+
+The mechanistic theory of two-layer induction heads originated in @olsson2022induction; its single-layer realization via short depthwise causal convolutions placed ahead of linear recurrences was highlighted empirically in Mamba [@gu2024mamba], Mamba-2 [@dao2024mamba2], GLA [@yang2024gla], MAD [@poli2024mad], and Gated DeltaNet [@yang2025gateddeltanet]. Notice a subtle implementation divergence across papers: Mamba applies a single short Conv1d to the combined pre-SSM channel stream before $\Delta_t, \mathbf{B}_t, \mathbf{C}_t$ projection (or jointly over $\mathbf{x}, \mathbf{B}, \mathbf{C}$ in Mamba-2), whereas Gated DeltaNet applies separate depthwise short convolutions directly to $\mathbf{q}_t, \mathbf{k}_t, \mathbf{v}_t$ before $L_2$ normalization, exposing independent delay taps for keys, queries, and values as constructed in @thm-ch08-conv-induction.
+
+Training stability across heterogeneous sublayers draws directly on QK-Norm [@dehghani2023qknorm] to cap softmax logit blowup, internal projection normalization introduced for large-scale Mamba hybrids in @lieber2024jamba, and head-wise gated RMSNorm standardized across @dao2024mamba2, @yang2024gla, and @yang2025gateddeltanet. Fine-grained shared-plus-routed MoE architectures follow DeepSeek-V2 and DeepSeek-V3 [@deepseek2024v2; @deepseek2024v3], and auxiliary-loss-free dual bias load balancing was introduced and analyzed by @wang2024auxfree.
+
+Three open mathematical problems remain unresolved in hybrid sequence modeling. First, existing interleaving ratios ($3{:}1$, $7{:}1$) are static architectural hyperparameters; principled theory relating optimal attention density $L_{\mathrm{full}} / L$ and layer placement to a stream's multi-hop dependency depth and non-stationarity spectrum is still lacking. Second, while @thm-ch08-conv-ablation proves the single-layer necessity of local shift circuits, whether learnable multi-rate FIR or dilated delay banks can cleanly replace periodic sliding-window attention without sacrificing induction fidelity remains open. Third, under severely heavy-tailed non-stationary continuous streams where extreme regime probabilities lie orders of magnitude below $K_r / E_r$, designing capacity-aware MoE routers that guarantee both hardware throughput and uncontaminated rare-regime specialization remains an active frontier.

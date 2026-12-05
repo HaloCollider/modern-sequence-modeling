@@ -1,0 +1,106 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[
+  edge/.style={tensoredge, font=\scriptsize\ttfamily, inner sep=1.5pt}
+]
+
+  % --- Input embedding node ---
+  \node[dlblockNeutral, minimum width=1.45cm, minimum height=0.95cm] (u) at (0.0, 0.25)
+    {$\mathbf{u}_t$\\[-1pt]{\scriptsize Input}};
+
+  % --- Linear projection & gate blocks ---
+  \node[dlblock, minimum width=2.25cm, minimum height=0.84cm] (projQ) at (3.65, 2.75)
+    {Query Proj.\\[-1pt]{\scriptsize $\mathbf{q}_t = \phi(\mathbf{W}_q \mathbf{u}_t)$}};
+
+  \node[dlblockAmber, minimum width=2.25cm, minimum height=0.84cm] (projK) at (3.65, 1.05)
+    {Key / Slot Proj.\\[-1pt]{\scriptsize $\mathbf{k}_t = \phi(\mathbf{W}_k \mathbf{u}_t)$}};
+
+  \node[dlblockAmber, minimum width=2.25cm, minimum height=0.84cm] (projV) at (3.65, -0.55)
+    {Value Proj.\\[-1pt]{\scriptsize $\mathbf{v}_t = \mathbf{W}_v \mathbf{u}_t$}};
+
+  \node[dlblockPurple, minimum width=2.25cm, minimum height=0.88cm] (projG) at (3.65, -2.55)
+    {Decay Gate\\[-1pt]{\scriptsize $\mathbf{G}_t(\mathbf{u}_t)$ or $\mathbf{A}_t(\mathbf{u}_t)$}};
+
+  % --- Split bus from u_t to projections ---
+  \coordinate (bus) at (1.95, 0.25);
+  \draw[dlarrow] (u.east) -- node[edge, above=2pt] {[B, d]} (bus);
+  \draw[dlarrow] (bus) |- (projQ.west);
+  \draw[dlarrow] (bus) |- (projK.west);
+  \draw[dlarrow] (bus) |- (projV.west);
+  \draw[dlarrow] (bus) |- (projG.west);
+
+  % --- Outer-product write operator ---
+  \node[dlop, draw=dlAmber, fill=dlAmberFill] (outer) at (8.55, 0.25) {$\otimes$};
+  \node[dlcaption, text=dlAmber, above=4pt of outer] {Outer Write};
+
+  \draw[dlarrow] (projK.east) -- ++(2.65, 0) node[edge, pos=0.47, above=2pt] {[B, n\_h, d\_k]} |- ([yshift=3pt]outer.west);
+  \draw[dlarrow] (projV.east) -- ++(2.65, 0) node[edge, pos=0.47, below=2pt] {[B, n\_h, d\_v]} |- ([yshift=-3pt]outer.west);
+
+  % --- Forgetting operator block ---
+  \node[dlblockPurple, minimum width=2.75cm, minimum height=0.92cm] (decay) at (8.55, -2.55)
+    {Forgetting Op.\\[-1pt]{\scriptsize $\mathbf{G}_t \odot \mathbf{S}_{t-1}$ or $\mathbf{S}_{t-1}\mathbf{A}_t$}};
+
+  \draw[dlarrow] (projG.east) -- node[edge, above=2pt] {gate} (decay.west);
+
+  % --- State summation node ---
+  \node[dlop, draw=dlTeal, fill=dlTealFill] (add) at (12.25, 0.25) {$+$};
+
+  \draw[dlarrow] (outer.east) --
+    node[edge, above=3pt] {[B, n\_h, d\_v, d\_k]}
+    node[font=\scriptsize, text=dlAmber, below=3pt] {$\mathbf{v}_t \mathbf{k}_t^\top$ (or $\mathbf{v}_t \boldsymbol{\pi}_t^\top$)}
+    (add.west);
+
+  \draw[dlarrow] (decay.east) -| node[edge, pos=0.73, left=3pt] {[B, n\_h, d\_v, d\_k]} (add.south);
+
+  % --- Updated matrix state S_t ---
+  \node[dlblockTeal, minimum width=2.0cm, minimum height=0.92cm] (St) at (14.45, 0.25)
+    {State $\mathbf{S}_t$\\[-1pt]{\scriptsize Matrix Memory}};
+
+  \draw[dlarrow] (add.east) -- (St.west);
+
+  % --- Unit-delay state feedback S_t -> S_{t-1} ---
+  \node[dlblockTeal, minimum width=2.2cm, minimum height=0.80cm] (Sprev) at (11.55, -4.15)
+    {Prev. State $\mathbf{S}_{t-1}$\\[-1pt]{\scriptsize Delay $z^{-1}$}};
+
+  \draw[dlarrow, draw=dlTeal, line width=1.05pt]
+    (St.south) |- node[edge, pos=0.25, right=3pt] {[B, n\_h, d\_v, d\_k]} (Sprev.east);
+  \draw[dlarrow, draw=dlTeal, line width=1.05pt]
+    (Sprev.west) -| (decay.south);
+
+  % --- Linear readout block ---
+  \node[dlblock, minimum width=2.35cm, minimum height=0.92cm] (readout) at (19.75, 0.25)
+    {Linear Readout\\[-1pt]{\scriptsize $\mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t$}};
+
+  \draw[dlarrow] (St.east) -- node[edge, above=3pt] {[B, n\_h, d\_v, d\_k]} (readout.west);
+  \draw[dlarrow] (projQ.east) -- node[edge, pos=0.52, above=2pt] {[B, n\_h, d\_k]} (19.75, 2.75) -- (readout.north);
+
+  % --- Output ---
+  \draw[dlarrow, line width=1.1pt, draw=dlBlue]
+    (readout.east) -- ++(2.35, 0)
+    node[edge, pos=0.47, above=3pt] {[B, n\_h, d\_v]}
+    node[right=2pt, font=\small\bfseries, text=dlBlue] {$\mathbf{o}_t$};
+
+  % --- Background container around core recurrence ---
+  \begin{scope}[on background layer]
+    \node[dlgroup, fit=(outer)(decay)(add)(St)(Sprev), inner xsep=16pt, inner ysep=18pt] (recbox) {};
+    \node[dlcaption, text=dlSlate, anchor=south] at ([yshift=2pt]recbox.north)
+      {Canonical Matrix-State Recurrence: $\mathbf{S}_t = \mathbf{G}_t \odot \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$};
+  \end{scope}
+
+  % --- Bottom legend strip for gate entry points ---
+  \node[dlframe, draw=dlPurple!65, fill=dlPurpleFill!45, minimum width=6.6cm, minimum height=1.10cm, align=left, inner sep=7pt] (g1) at (3.6, -5.95)
+    {{\footnotesize\bfseries\color{dlPurple}1. Forgetting Gate ($\mathbf{G}_t$ / $\mathbf{A}_t$)}\\[-1pt]
+     {\scriptsize Scalar $\gamma$, dynamic $\alpha_t$, or diagonal $\operatorname{diag}(\boldsymbol{\alpha}_t)$}};
+
+  \node[dlframe, draw=dlAmber!65, fill=dlAmberFill!45, minimum width=6.6cm, minimum height=1.10cm, align=left, inner sep=7pt] (g2) at (11.0, -5.95)
+    {{\footnotesize\bfseries\color{dlAmber}2. Write and Slot Control ($\mathbf{k}_t, \boldsymbol{\pi}_t$)}\\[-1pt]
+     {\scriptsize Convex write $(1-\alpha_t)$ or softmax slots $\boldsymbol{\pi}_t \in \Delta^{M-1}$}};
+
+  \node[dlframe, draw=dlBlue!65, fill=dlBlueFill!45, minimum width=6.6cm, minimum height=1.10cm, align=left, inner sep=7pt] (g3) at (18.4, -5.95)
+    {{\footnotesize\bfseries\color{dlBlue}3. Readout Stabilization}\\[-1pt]
+     {\scriptsize Normalizer $\mathbf{z}_t^\top \mathbf{q}_t$ or $\operatorname{RMSNorm}(\mathbf{S}_t \mathbf{q}_t)$}};
+
+\end{tikzpicture}
+\end{document}

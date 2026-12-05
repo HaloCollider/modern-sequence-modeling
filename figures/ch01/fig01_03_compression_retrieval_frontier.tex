@@ -1,0 +1,118 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}
+  \begin{loglogaxis}[
+    dlplot,
+    width=12.0cm,
+    height=7.0cm,
+    xlabel={Exact Recall Horizon $T$ (steps)},
+    ylabel={Resident State Memory per Sequence (MiB, BF16)},
+    xmin=16, xmax=262144,
+    ymin=0.005, ymax=150000,
+    xtick={16, 128, 1024, 8192, 32768, 262144},
+    xticklabels={$16$, $128$, $1024$, $8\text{K}$, $32\text{K}$, $256\text{K}$},
+    ytick={0.01, 0.1, 1, 10, 100, 1000, 10000, 100000},
+    yticklabels={$10^{-2}$, $10^{-1}$, $10^{0}$, $10^{1}$, $10^{2}$, $10^{3}$, $10^{4}$, $10^{5}$},
+    legend pos=north west,
+    legend cell align=left,
+    legend style={font=\scriptsize\sffamily, fill=white, fill opacity=0.95, draw=dlLightGray, inner sep=3.5pt},
+    clip=true
+  ]
+
+    % --- Exact Shaded Infeasible Region below Copy Lower Bound (y = T / 2048) ---
+    \fill[dlCoralFill, fill opacity=0.75]
+      (axis cs:16, 0.005) --
+      (axis cs:16, 0.0078125) --
+      (axis cs:262144, 128) --
+      (axis cs:262144, 0.005) -- cycle;
+
+    % --- 1. Full Causal Attention (32 layers, d=2048, BF16): 0.25 * T MiB ---
+    \addplot[
+      color=dlBlue,
+      line width=1.65pt,
+      domain=16:262144,
+      samples=60
+    ] {0.25 * x};
+    \addlegendentry{Full Causal Attention ($L=32$, $\Theta(T)$ KV cache)}
+
+    % --- 2. Hybrid Stack 7:1 (4 Attn + 28 Rec layers): 14 + T/32 MiB ---
+    \addplot[
+      color=dlAmber,
+      line width=1.65pt,
+      domain=16:262144,
+      samples=80
+    ] {14 + x / 32};
+    \addlegendentry{7:1 Hybrid Stack ($4$ Attn $+ 28$ Matrix Rec.)}
+
+    % --- 3. Fixed-State Matrix Recurrence (32 layers, 16 MiB constant) ---
+    % Exact linear associative regime (T <= d_k = 128)
+    \addplot[
+      color=dlTeal,
+      line width=1.75pt,
+      domain=16:128,
+      samples=10
+    ] {16};
+    \addlegendentry{Fixed-State Recurrence ($O(1)$ state, $16$ MiB)}
+
+    % Superposition / lossy compression regime (128 < T <= 32768)
+    \addplot[
+      color=dlTeal,
+      line width=1.55pt,
+      dashed,
+      domain=128:32768,
+      samples=30,
+      forget plot
+    ] {16};
+
+    % Beyond information-theoretic copy bound (T > 32768)
+    \addplot[
+      color=dlTeal!65,
+      line width=1.25pt,
+      dotted,
+      domain=32768:262144,
+      samples=20,
+      forget plot
+    ] {16};
+
+    % --- 4. Information-Theoretic Copy Lower Bound: T / 2048 MiB ---
+    \addplot[
+      color=dlCoral,
+      line width=1.55pt,
+      dash pattern=on 5pt off 2.5pt,
+      domain=16:262144,
+      samples=40
+    ] {x / 2048};
+    \addlegendentry{Copy Lower Bound $\Omega(T)$ ($C=256$, $16$-bit)}
+
+    % --- Critical Regime Markers & Non-Overlapping Callouts ---
+    % 1. Single-head orthogonal rank limit T = d_k = 128
+    \draw[dlGray, densely dotted, line width=0.85pt] (axis cs:128, 0.005) -- (axis cs:128, 16);
+    \addplot[only marks, mark=*, mark size=2.5pt, color=dlTeal, forget plot] coordinates {(128, 16)};
+    \node[font=\scriptsize\sffamily, text=dlSlate, anchor=west, fill=white, fill opacity=0.90, inner sep=1.8pt]
+      at (axis cs:155, 1.8) {Linear rank limit ($T = d_k$)};
+    \draw[->, dlGray, line width=0.65pt] (axis cs:155, 2.3) -- (axis cs:132, 12.5);
+
+    % 2. Lossy compression label cleanly below the dashed teal line in wide-open space
+    \node[font=\scriptsize\sffamily, text=dlTeal, anchor=north, fill=white, fill opacity=0.90, inner sep=1.5pt]
+      at (axis cs:1550, 11.2) {Lossy compression (dashed)};
+
+    % 3. Pigeonhole intersection T = 32768 with leader arrow from open corridor above
+    \addplot[only marks, mark=square*, mark size=2.6pt, color=dlCoral, forget plot] coordinates {(32768, 16)};
+    \node[font=\scriptsize\sffamily\bfseries, text=dlCoral, align=center, fill=white, fill opacity=0.92, inner sep=1.4pt]
+      at (axis cs:52000, 185) {Exact copy impossible\\[-1pt]{\normalfont ($B_{\mathrm{state}} < T h$)}};
+    \draw[->, dlCoral, line width=0.75pt] (axis cs:44000, 92) -- (axis cs:33600, 21);
+
+    % 4. 8x KV savings callout placed cleanly in open channel between blue & amber curves
+    \draw[<->, dlSlate, line width=0.85pt] (axis cs:45000, 1520) -- (axis cs:45000, 10600);
+    \node[font=\scriptsize\sffamily\bfseries, text=dlSlate, anchor=west, fill=white, fill opacity=0.90, inner sep=1.4pt]
+      at (axis cs:52000, 8200) {$8\times$ less KV};
+
+    % 5. Infeasible region label inside the shaded coral triangle
+    \node[font=\scriptsize\sffamily\bfseries, text=dlCoral, align=center]
+      at (axis cs:28000, 0.12) {Information-Theoretically Infeasible\\for Lossless Copying};
+
+  \end{loglogaxis}
+\end{tikzpicture}
+\end{document}

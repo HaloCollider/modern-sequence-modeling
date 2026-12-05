@@ -1,0 +1,125 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[
+  rawbar/.style={
+    rectangle, rounded corners=1.5pt, draw=dlBlue, fill=dlBlueFill,
+    line width=0.75pt, minimum width=0.88cm, minimum height=0.64cm,
+    font=\scriptsize\sffamily, text=dlSlate, inner sep=1pt
+  },
+  horbar/.style={
+    rectangle, rounded corners=1.5pt, draw=dlAmber, fill=dlAmberFill,
+    line width=0.75pt, minimum width=0.88cm, minimum height=0.64cm,
+    font=\scriptsize\sffamily, text=dlAmber, inner sep=1pt
+  },
+  patchA/.style={
+    rectangle, rounded corners=2.5pt, draw=dlTeal, fill=dlTealFill,
+    line width=0.85pt, minimum height=0.50cm, font=\scriptsize\sffamily, text=dlSlate
+  },
+  patchB/.style={
+    rectangle, rounded corners=2.5pt, draw=dlBlue, fill=dlBlueFill,
+    line width=0.85pt, minimum height=0.50cm, font=\scriptsize\sffamily, text=dlSlate
+  },
+  patchBad/.style={
+    rectangle, rounded corners=2.5pt, draw=dlCoral, fill=dlCoralFill,
+    dashed, line width=0.9pt, minimum height=0.50cm, font=\scriptsize\sffamily, text=dlCoral
+  }
+]
+
+% --- Top framing container ---
+\draw[dlframe] (-0.40, 3.00) rectangle (15.10, 9.20);
+\node[dlcaption, anchor=west] at (0.00, 8.80)
+  {Temporal Patch Framing ($P = 4$, stride $S_p = 2$, right-aligned causal timestamps $\tau_p = P + (p-1)S_p$)};
+
+% --- Raw time bars t = 1..10 (context) and t = 11..13 (horizon H = 3) ---
+\foreach \i in {1,...,10} {
+  \pgfmathsetmacro{\xpos}{0.65 + (\i-1)*1.05}
+  \node[rawbar] (x\i) at (\xpos, 7.25) {$\mathbf{x}_{\i}$};
+}
+\foreach \i/\lbl in {11/$t{+}1$, 12/$t{+}2$, 13/$t{+}H$} {
+  \pgfmathsetmacro{\xpos}{0.65 + (\i-1)*1.05 + 0.36}
+  \node[horbar] (x\i) at (\xpos, 7.25) {$\mathbf{y}_{\text{\lbl}}$};
+}
+
+% Top braces for context and horizon (generous clearance below header)
+\draw[decorate, decoration={brace, amplitude=4pt}, draw=dlBlue, line width=0.8pt]
+  (0.21, 7.72) -- (10.54, 7.72)
+  node[midway, above=4pt, font=\scriptsize\sffamily\bfseries, text=dlBlue]
+  {Causal Input Window $\mathbf{x}_{1:T}$ ($T = 10$, shape $[B, T, C]$)};
+
+\draw[decorate, decoration={brace, amplitude=4pt}, draw=dlAmber, line width=0.8pt]
+  (11.07, 7.72) -- (14.05, 7.72)
+  node[midway, above=4pt, font=\scriptsize\sffamily\bfseries, text=dlAmber]
+  {Horizon $H$};
+
+% Causal alignment boundary wall at t = 10
+\draw[dashed, line width=1.25pt, draw=dlTeal] (10.80, 3.18) -- (10.80, 8.35);
+\node[font=\scriptsize\sffamily\bfseries, text=dlTeal, fill=white, inner sep=2pt]
+  at (10.80, 3.36) {causal boundary $t = 10$};
+
+% --- Causal Patches (P = 4, S_p = 2) ---
+% x1 left = 0.21, x4 right = 4.24 -> width 4.03, center 2.225
+\node[patchA, minimum width=4.03cm] (p1) at (2.225, 6.12) {Patch $p=1$: $\mathbf{x}_{1:4}$ \;\;($\tau_1 = 4$)};
+
+% x3 left = 2.31, x6 right = 6.34 -> center 4.325
+\node[patchB, minimum width=4.03cm] (p2) at (4.325, 5.36) {Patch $p=2$: $\mathbf{x}_{3:6}$ \;\;($\tau_2 = 6$)};
+
+% x5 left = 4.41, x8 right = 8.44 -> center 6.425
+\node[patchA, minimum width=4.03cm] (p3) at (6.425, 4.60) {Patch $p=3$: $\mathbf{x}_{5:8}$ \;\;($\tau_3 = 8$)};
+
+% x7 left = 6.51, x10 right = 10.54 -> center 8.525 (flush against causal boundary!)
+\node[patchB, minimum width=4.03cm] (p4) at (8.525, 3.84) {Patch $p=4$: $\mathbf{x}_{7:10}$ \;\;($\tau_4 = 10$)};
+
+% Forbidden straddling patch crossing causal boundary: [9:12]
+% x9 left = 8.61, x12 right = 13.00 -> width 4.39, center 10.805
+\node[patchBad, minimum width=4.39cm] (pbad) at (10.805, 6.12)
+  {\textbf{Forbidden Straddle} $[9{:}12]$};
+\node[font=\scriptsize\sffamily, text=dlCoral, align=center] (badtxt) at (12.60, 5.10)
+  {crosses boundary $t$\\[-1pt](leaks horizon targets)};
+\draw[dlbackarrow] (12.35, 5.87) -- (12.35, 5.44);
+
+% Dimension annotations: P = 4 and S_p = 2
+\draw[<->, draw=dlTeal, line width=0.8pt] (0.21, 6.56) -- (4.24, 6.56)
+  node[midway, fill=white, inner sep=1.5pt, font=\scriptsize\sffamily\bfseries, text=dlTeal] {patch length $P = 4$};
+
+\draw[<->, draw=dlSlate, line width=0.8pt] (0.21, 5.36) -- (2.31, 5.36)
+  node[midway, below=3pt, font=\scriptsize\sffamily\bfseries, text=dlSlate] {stride $S_p = 2$};
+\draw[dotted, draw=dlGray, line width=0.7pt] (0.21, 5.87) -- (0.21, 5.18);
+
+% Flush alignment callout at right edge of p4
+\node[font=\scriptsize\sffamily, text=dlBlue, align=left, anchor=west] at (11.12, 4.02)
+  {Right-aligned terminal patch:\\[-1pt]$\tau_{N_p} = t$ (zero lookahead)};
+\draw[dlarrow, draw=dlBlue] (11.08, 3.92) -- (10.58, 3.85);
+
+% --- Bottom Tensor Pipeline ---
+\draw[dlframe] (-0.40, -0.45) rectangle (15.10, 2.65);
+\node[dlcaption, anchor=west] at (0.00, 2.28)
+  {Tensor Contraction Front-End and Effective Patch Rate};
+
+\node[dlblockNeutral, minimum width=2.25cm, minimum height=0.88cm] (s1) at (1.05, 1.12)
+  {\textbf{Raw Stream}\\[-1pt]\scriptsize $\boldsymbol{\mathsf{X}}$};
+
+\node[dlblockTeal, minimum width=2.50cm, minimum height=0.88cm] (s2) at (5.05, 1.12)
+  {\textbf{Causal Unfold}\\[-1pt]\scriptsize left-pad, $(P, S_p)$};
+
+\node[dlblock, minimum width=2.60cm, minimum height=0.88cm] (s3) at (9.60, 1.12)
+  {\textbf{Patch Projection}\\[-1pt]\scriptsize $\mathbf{W}_{\mathrm{in}} \in \mathbb{R}^{d \times PC}$};
+
+\node[dlblockPurple, minimum width=2.25cm, minimum height=0.88cm] (s4) at (13.65, 1.12)
+  {\textbf{Backbone}\\[-1pt]\scriptsize $\mathbf{u}_{1:N_p}$};
+
+\draw[dlarrow] (s1.east) -- node[tensoredge, above=4pt] {[B,T,C]} (s2.west);
+\draw[dlarrow] (s2.east) -- node[tensoredge, above=4pt] {[B,N\_p,PC]} (s3.west);
+\draw[dlarrow] (s3.east) -- node[tensoredge, above=4pt] {[B,N\_p,d]} (s4.west);
+
+% Formula strip at bottom of lower box
+\node[font=\scriptsize\sffamily, text=dlSlate] at (7.35, 0.08)
+  {Patch count: $N_p = \lfloor (T - P)/S_p \rfloor + 1$
+   \quad $\bullet$ \quad
+   Compression: $T \to N_p \approx T / S_p$
+   \quad $\bullet$ \quad
+   Patch Nyquist cutoff: $\omega_{\mathrm{Nyq}}^{\mathrm{patch}} = \pi / S_p$};
+
+\end{tikzpicture}
+\end{document}

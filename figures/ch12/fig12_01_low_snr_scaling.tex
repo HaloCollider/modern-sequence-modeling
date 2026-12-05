@@ -1,0 +1,133 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}
+  % =========================================================================
+  % Left Panel: Raw Total Loss L(C) = L_inf + E0 * (C/C0)^(-gamma)
+  % =========================================================================
+  \begin{axis}[
+    name=leftplot,
+    dlplot,
+    width=7.7cm,
+    height=6.4cm,
+    xmode=log,
+    ymode=log,
+    xmin=1e16, xmax=1e22,
+    ymin=0.08, ymax=14.0,
+    xtick={1e16,1e18,1e20,1e22},
+    ytick={0.1,0.2,0.5,1,2,5,10},
+    yticklabels={0.1,0.2,0.5,1,2,5,10},
+    xlabel={Training Compute $\mathcal{C}$ (FLOPs)},
+    ylabel={Raw Total Loss $L(\mathcal{C})$},
+    title={\textbf{(a) Raw Total Loss Flattens Near $L_\infty$}},
+    title style={font=\small\sffamily, text=dlSlate, yshift=4pt},
+    legend pos=north east,
+    legend cell align=left,
+    legend style={font=\scriptsize\sffamily, fill opacity=0.95}
+  ]
+    % Low-SNR continuous stream: L_inf = 2.50, E(C) = 0.25*(C/1e16)^(-0.15)
+    \addplot[domain=1e16:1e22, samples=80, color=dlCoral, line width=1.55pt]
+      {2.50 + 0.25 * (x / 1e16)^(-0.15)};
+    \addlegendentry{Low SNR ($L_\infty = 2.50$)}
+
+    % Irreducible floor dashed line for Low SNR
+    \addplot[domain=1e16:1e22, samples=2, color=dlCoral!75, dashed, line width=0.9pt, forget plot]
+      {2.50};
+
+    % Moderate-SNR continuous stream: L_inf = 0.80
+    \addplot[domain=1e16:1e22, samples=80, color=dlAmber, line width=1.55pt]
+      {0.80 + 0.25 * (x / 1e16)^(-0.15)};
+    \addlegendentry{Moderate SNR ($L_\infty = 0.80$)}
+
+    \addplot[domain=1e16:1e22, samples=2, color=dlAmber!75, dashed, line width=0.9pt, forget plot]
+      {0.80};
+
+    % High-SNR / Language-like stream: L_inf = 0.10
+    \addplot[domain=1e16:1e22, samples=80, color=dlBlue, line width=1.55pt]
+      {0.10 + 0.25 * (x / 1e16)^(-0.15)};
+    \addlegendentry{High SNR ($L_\infty = 0.10$)}
+
+    \addplot[domain=1e16:1e22, samples=2, color=dlBlue!65, dashed, line width=0.9pt, forget plot]
+      {0.10};
+
+    % Clean non-overlapping annotations placed in open bands
+    \node[font=\scriptsize\sffamily, text=dlCoral, anchor=north west]
+      at (axis cs:1.8e16, 1.95) {Apparent $|\hat{\gamma}| \approx 0.006$};
+    \draw[->, dlCoral, line width=0.75pt]
+      (axis cs:8.0e16, 1.92) -- (axis cs:8.0e16, 2.55);
+    \node[font=\scriptsize\sffamily, text=dlCoral, anchor=north east]
+      at (axis cs:8.0e21, 2.28) {$L_\infty = 2.50$};
+    \node[font=\scriptsize\sffamily, text=dlAmber, anchor=north east]
+      at (axis cs:8.0e21, 0.74) {$L_\infty = 0.80$};
+    \node[font=\scriptsize\sffamily, text=dlBlue, anchor=south west]
+      at (axis cs:5.0e17, 0.27) {Identical reducible $E(\mathcal{C})$};
+  \end{axis}
+
+  % =========================================================================
+  % Right Panel: Excess Risk E(C) = L(C) - L_inf (clean power law + peel-off)
+  % =========================================================================
+  \begin{axis}[
+    name=rightplot,
+    at={(leftplot.outer east)},
+    anchor=outer west,
+    xshift=0.95cm,
+    dlplot,
+    width=7.7cm,
+    height=6.4cm,
+    xmode=log,
+    ymode=log,
+    xmin=1e16, xmax=1e22,
+    ymin=0.012, ymax=0.50,
+    xtick={1e16,1e18,1e20,1e22},
+    ytick={0.02,0.05,0.1,0.2,0.4},
+    yticklabels={0.02,0.05,0.10,0.20,0.40},
+    xlabel={Training Compute $\mathcal{C}$ (FLOPs)},
+    ylabel={Excess Risk $L(\mathcal{C}) - L_\infty$},
+    title={\textbf{(b) Excess Risk Reveals Power Law and Peel-Off}},
+    title style={font=\small\sffamily, text=dlSlate, yshift=4pt},
+    legend style={
+      at={(0.02,0.02)},
+      anchor=south west,
+      font=\scriptsize\sffamily,
+      fill opacity=0.95,
+      inner sep=2.5pt
+    },
+    legend cell align=left
+  ]
+    % Compute-optimal frontier: E*(C) = 0.25 * (C/1e16)^(-0.15)
+    \addplot[domain=1e16:1e22, samples=80, color=dlBlue, line width=1.65pt]
+      {0.25 * (x / 1e16)^(-0.15)};
+    \addlegendentry{Compute-optimal $E^*(\mathcal{C})$}
+
+    % Fixed effective data budget N_eff^(2) (peels off around 1e20)
+    \addplot[domain=1e16:1e22, samples=90, color=dlTeal, dashdotted, line width=1.45pt]
+      {0.25 * (x / 1e16)^(-0.15) + 0.036 * (1 - exp(-(x / 8e19)^0.45))};
+    \addlegendentry{Fixed $N_{\mathrm{eff}}^{(2)}$ (saturates)}
+
+    % Fixed smaller effective data budget N_eff^(1) (peels off around 1e18)
+    \addplot[domain=1e16:1e22, samples=90, color=dlAmber, dashed, line width=1.45pt]
+      {0.25 * (x / 1e16)^(-0.15) + 0.090 * (1 - exp(-(x / 1.5e18)^0.45))};
+    \addlegendentry{Fixed $N_{\mathrm{eff}}^{(1)}$ (data-bound)}
+
+    % Multi-epoch over-parameterized noise memorization in low SNR (uptick)
+    \addplot[domain=1e18:1e22, samples=80, color=dlCoral, dotted, line width=1.65pt]
+      {0.25 * (x / 1e16)^(-0.15) + 0.090 * (1 - exp(-(x / 1.5e18)^0.45)) + 0.024 * ln(1 + (x / 2e19)^0.85)};
+    \addlegendentry{Over-repeated ($R \gg R^*$)}
+
+    % Clean slope triangle BELOW the compute-optimal curve, cleanly right of legend
+    \draw[dlBlue, line width=0.85pt]
+      (axis cs:2e20, {0.25 * (2e20/1e16)^(-0.15)})
+      -- (axis cs:2e20, {0.25 * (8e21/1e16)^(-0.15)})
+      -- (axis cs:8e21, {0.25 * (8e21/1e16)^(-0.15)});
+    \node[font=\scriptsize\sffamily, text=dlBlue, anchor=north east]
+      at (axis cs:8.8e21, 0.030) {$-\gamma = -0.15$};
+
+    % Callout annotation for noise memorization
+    \node[font=\scriptsize\sffamily, text=dlCoral, align=center, anchor=south]
+      at (axis cs:1.8e21, 0.305) {Noise\\memorization};
+    \draw[->, dlCoral, line width=0.85pt]
+      (axis cs:1.8e21, 0.296) -- (axis cs:2.5e21, 0.242);
+  \end{axis}
+\end{tikzpicture}
+\end{document}

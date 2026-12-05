@@ -1,0 +1,87 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}
+\begin{loglogaxis}[
+  dlplot,
+  width=11.0cm,
+  height=6.8cm,
+  xmin=256, xmax=1048576,
+  ymin=0.005, ymax=1000,
+  xlabel={Sequence length $T$ (tokens / patches)},
+  ylabel={Per-sequence inference state memory (GiB)},
+  xtick={256, 1024, 4096, 16384, 65536, 262144, 1048576},
+  xticklabels={$256$, $1\mathrm{K}$, $4\mathrm{K}$, $16\mathrm{K}$, $64\mathrm{K}$, $256\mathrm{K}$, $1\mathrm{M}$},
+  ytick={0.01, 0.1, 1, 10, 100},
+  yticklabels={$0.01$, $0.1$, $1$, $10$, $100$},
+  legend style={
+    at={(1.03,0.98)},
+    anchor=north west,
+    font=\scriptsize\sffamily,
+    fill=white,
+    draw=dlLightGray,
+    row sep=3pt,
+    inner sep=5pt
+  },
+  legend cell align=left,
+  title style={font=\small\sffamily\bfseries, text=dlSlate},
+  title={Inference KV-Cache and Recurrent State Footprint ($L{=}32,\, d{=}4096,\, n_h{=}32,\, d_k{=}128$)}
+]
+
+% Reference formulas (GiB = 2^30 bytes; BF16 KV = 2 bytes; FP32 matrix state = 4 bytes):
+% 1. Pure Transformer (MHA): 32 * 2 * 2 * 32 * 128 * T / 2^30 = 0.00048828125 * T
+\addplot[color=dlCoral, line width=1.55pt, domain=256:1048576, samples=80]
+  {0.00048828125 * x};
+\addlegendentry{Pure Transformer (MHA, $\rho_{\mathrm{KV}}{=}1$)}
+
+% 2. 3:1 Hybrid (8 MHA + 24 GDN): 24 * 0.0020218 + 0.0001220703125 * T
+\addplot[color=dlAmber, line width=1.55pt, domain=256:1048576, samples=80]
+  {0.04852 + 0.0001220703125 * x};
+\addlegendentry{$3{:}1$ Hybrid (MHA + GDN, $\rho_{\mathrm{KV}}{=}\tfrac{1}{4}$)}
+
+% 3. 7:1 Hybrid (4 MHA + 28 GDN): 28 * 0.0020218 + 0.00006103515625 * T
+\addplot[color=dlBlue, line width=1.55pt, domain=256:1048576, samples=80]
+  {0.05661 + 0.00006103515625 * x};
+\addlegendentry{$7{:}1$ Hybrid (MHA + GDN, $\rho_{\mathrm{KV}}{=}\tfrac{1}{8}$)}
+
+% 4. Pure MLA (32 layers, d_c=512, d_r=64): 32 * 2 * 576 * T / 2^30 = 0.000034332275 * T
+\addplot[color=dlPurple, line width=1.50pt, dashed, domain=256:1048576, samples=80]
+  {0.000034332275 * x};
+\addlegendentry{Pure MLA ($d_c{=}512, d_r{=}64$, $\rho_{\mathrm{KV}}{\approx}\tfrac{1}{14.2}$)}
+
+% 5. 7:1 Hybrid (4 GQA-4 + 28 GDN): 28 * 0.0020218 + 0.000015258789 * T
+\addplot[color=dlBlue, line width=1.55pt, densely dotted, domain=256:1048576, samples=80]
+  {0.05661 + 0.000015258789 * x};
+\addlegendentry{$7{:}1$ Hybrid + GQA-4 ($\rho_{\mathrm{KV}}{=}\tfrac{1}{32}$)}
+
+% 6. Pure Gated DeltaNet (32 rec layers, FP32 state + Conv1d): 0.06470 GiB
+\addplot[color=dlTeal, line width=1.65pt, domain=256:1048576, samples=40]
+  {0.06470};
+\addlegendentry{Pure Gated DeltaNet ($O(1)$ state)}
+
+% Horizontal reference line: Single 80 GiB H100 HBM limit (completely unobstructed!)
+\addplot[color=dlGray, line width=0.95pt, dashdotted, domain=256:1048576, samples=2]
+  {80};
+\node[font=\scriptsize\sffamily, text=dlSlate, anchor=south west, fill=white, fill opacity=0.85, inner sep=2pt]
+  at (axis cs:360, 96) {Single H100 HBM ceiling ($80$\,GiB)};
+
+% Annotate crossover point T_crit where 7:1 Hybrid GQA-4 matches Pure MLA (~2965 tokens)
+\addplot[only marks, mark=*, mark size=2.2pt, color=dlSlate]
+  coordinates {(2965, 0.1018)};
+\draw[->, dlSlate, line width=0.8pt]
+  (axis cs:10500, 0.016) -- (axis cs:3350, 0.088);
+\node[font=\scriptsize\sffamily, text=dlSlate, align=left, fill=white, fill opacity=0.92, inner sep=2pt]
+  at (axis cs:38000, 0.016) {Fixed-state crossover\\[-1pt]($T \approx 3\mathrm{K}$)};
+
+% Annotate asymptotic 32x KV reduction cleanly in open region between dotted blue and flat teal
+\draw[<->, dlSlate, line width=0.9pt]
+  (axis cs:720000, 11.4) -- (axis cs:720000, 345);
+\node[font=\scriptsize\sffamily, text=dlSlate, fill=white, fill opacity=0.92, inner sep=2pt, align=center]
+  at (axis cs:280000, 0.65) {Asymptotic $32\times$ saving\\[-1pt]($\rho_{\mathrm{KV}} = \frac{1}{32}$)};
+\draw[->, dlSlate, line width=0.75pt]
+  (axis cs:360000, 1.35) -- (axis cs:700000, 35);
+
+\end{loglogaxis}
+\end{tikzpicture}
+\end{document}

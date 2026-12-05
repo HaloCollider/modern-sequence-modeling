@@ -1,0 +1,213 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[
+  panelbox/.style={
+    rectangle,
+    rounded corners=5pt,
+    draw=dlLightGray,
+    line width=0.95pt,
+    fill=white
+  },
+  cell/.style={
+    rectangle,
+    draw=dlLightGray,
+    line width=0.45pt,
+    minimum width=0.36cm,
+    minimum height=0.28cm,
+    inner sep=0pt
+  },
+  smallblock/.style={
+    rectangle,
+    rounded corners=3pt,
+    line width=0.8pt,
+    align=center,
+    inner sep=4.5pt,
+    font=\sffamily\scriptsize,
+    text=dlSlate
+  },
+  badge/.style={
+    rectangle,
+    rounded corners=2.5pt,
+    fill=dlSlateFill,
+    draw=dlLightGray,
+    line width=0.5pt,
+    inner xsep=5pt,
+    inner ysep=2.2pt,
+    font=\sffamily\scriptsize,
+    text=dlSlate
+  }
+]
+
+% =========================================================================
+% PANEL (a): CHANNEL-INDEPENDENT (CI)
+% =========================================================================
+\begin{scope}[shift={(0,0)}]
+  \draw[panelbox] (0,0) rectangle (9.8, 5.45);
+  \node[anchor=west, dlcaption] at (0.32, 5.05) {(a) Channel-Independent (CI)};
+  \node[anchor=east, badge, draw=dlBlue!55, fill=dlBlueFill] at (9.48, 5.05) {Shared across $C$, $S_C$-equivariant};
+
+  % Mini tensor grid: rows = C, cols = N_p
+  \node[font=\sffamily\scriptsize, text=dlGray] at (1.35, 4.34) {Time $N_p \rightarrow$};
+  \node[font=\sffamily\scriptsize, text=dlGray, rotate=90] at (0.34, 3.38) {Channels $C$};
+  \foreach \r in {0,1,2} {
+    \foreach \c in {0,1,2,3} {
+      \node[cell, fill=dlBlueFill] (a-\r-\c) at (0.80 + 0.38*\c, 3.80 - 0.38*\r) {};
+    }
+    \draw[->, dlBlue, line width=0.8pt] (0.66, 3.80 - 0.38*\r) -- (2.10, 3.80 - 0.38*\r);
+  }
+  \node[font=\sffamily\scriptsize, text=dlBlue] at (1.38, 2.54) {No cross-row edges};
+
+  % Pipeline blocks
+  \node[smallblock, draw=dlSlate, fill=dlSlateFill, minimum width=1.95cm, minimum height=0.74cm] (a-in) at (3.78, 3.42) {Patch \& Fold\\[-1pt]axis $C \to B$};
+  \node[smallblock, draw=dlBlue, fill=dlBlueFill, minimum width=2.40cm, minimum height=0.86cm] (a-op) at (8.18, 3.42) {\textbf{Shared Temporal}\\[-1pt]Backbone $f_{\boldsymbol{\theta}}$};
+  \node[smallblock, draw=dlSlate, fill=dlSlateFill, minimum width=2.40cm, minimum height=0.64cm] (a-out) at (8.18, 1.54) {Unfold \& Readout};
+
+  \draw[dlarrow] (2.22, 3.42) -- (a-in.west);
+  \draw[dlarrow] (a-in.east) -- (a-op.west)
+    node[midway, above=4pt, tensoredge] {[B*C, N\_p, d]};
+  \draw[dlarrow] (a-op.south) -- (a-out.north)
+    node[midway, left=4pt, tensoredge] {[B*C, N\_p, d]};
+
+  \node[font=\footnotesize\ttfamily, text=dlGray, anchor=west] (a-raw) at (0.35, 1.54) {In: [B, T, C]};
+  \node[font=\footnotesize\ttfamily, text=dlGray, anchor=east] (a-res) at (5.65, 1.54) {Out: [B, C, H]};
+  \draw[dlarrow] (a-out.west) -- (a-res.east);
+
+  % Footer stats
+  \draw[dlLightGray, line width=0.5pt] (0.30, 0.78) -- (9.50, 0.78);
+  \node[anchor=west, font=\sffamily\scriptsize, text=dlSlate] at (0.32, 0.40)
+    {Cost: $O(C N_p d^2)$ (recurrent) / $O(C N_p^2 d)$};
+  \node[anchor=east, font=\sffamily\scriptsize, text=dlCoral] at (9.48, 0.40)
+    {Zero cross-channel coupling};
+\end{scope}
+
+% =========================================================================
+% PANEL (b): EARLY CHANNEL-MIXING (CM)
+% =========================================================================
+\begin{scope}[shift={(10.35,0)}]
+  \draw[panelbox] (0,0) rectangle (9.8, 5.45);
+  \node[anchor=west, dlcaption] at (0.32, 5.05) {(b) Early Channel-Mixing (CM)};
+  \node[anchor=east, badge, draw=dlCoral!55, fill=dlCoralFill, text=dlCoral] at (9.48, 5.05) {Fixed $C$, not $S_C$-equivariant};
+
+  % Mini tensor grid: collapsed vertically into single 1D row
+  \node[font=\sffamily\scriptsize, text=dlGray] at (1.35, 4.34) {Time $T \rightarrow$};
+  \node[font=\sffamily\scriptsize, text=dlGray, rotate=90] at (0.34, 3.45) {Collapse $C$};
+  \foreach \r in {0,1,2} {
+    \foreach \c in {0,1,2,3} {
+      \node[cell, fill=dlAmberFill, draw=dlAmber!60] (b-\r-\c) at (0.80 + 0.38*\c, 3.88 - 0.34*\r) {};
+    }
+  }
+  \foreach \c in {0,1,2,3} {
+    \draw[->, dlCoral, line width=0.75pt] (0.80 + 0.38*\c, 3.00) -- (0.80 + 0.38*\c, 2.60);
+    \node[cell, fill=dlCoralFill, draw=dlCoral] at (0.80 + 0.38*\c, 2.40) {};
+  }
+  \node[font=\sffamily\scriptsize, text=dlCoral] at (1.38, 1.96) {Mixed vector $\mathbf{u}_t \in \mathbb{R}^d$};
+
+  % Pipeline blocks
+  \node[smallblock, draw=dlAmber, fill=dlAmberFill, minimum width=2.10cm, minimum height=0.82cm] (b-proj) at (3.92, 3.42) {Joint Projection\\[-1pt]$\mathbf{W}_{\mathrm{in}} \in \mathbb{R}^{d \times C}$};
+  \node[smallblock, draw=dlBlue, fill=dlBlueFill, minimum width=2.30cm, minimum height=0.86cm] (b-op) at (8.22, 3.42) {\textbf{Temporal}\\[-1pt]Backbone};
+  \node[smallblock, draw=dlAmber, fill=dlAmberFill, minimum width=2.30cm, minimum height=0.66cm] (b-out) at (8.22, 1.54) {Linear Head $\mathbb{R}^{d \to C H}$};
+
+  \draw[dlarrow] (2.22, 3.42) -- (b-proj.west);
+  \draw[dlarrow] (b-proj.east) -- (b-op.west)
+    node[midway, above=4pt, tensoredge] {[B, T, d]};
+  \draw[dlarrow] (b-op.south) -- (b-out.north)
+    node[midway, left=4pt, tensoredge] {[B, T, d]};
+
+  \node[font=\footnotesize\ttfamily, text=dlGray, anchor=east] (b-res) at (5.68, 1.54) {Out: [B, C, H]};
+  \draw[dlarrow] (b-out.west) -- (b-res.east);
+
+  % Footer stats
+  \draw[dlLightGray, line width=0.5pt] (0.30, 0.78) -- (9.50, 0.78);
+  \node[anchor=west, font=\sffamily\scriptsize, text=dlSlate] at (0.32, 0.40)
+    {Cost: $O(T C d + T^2 d)$};
+  \node[anchor=east, font=\sffamily\scriptsize, text=dlCoral] at (9.48, 0.40)
+    {$O(C^2)$ variance under low SNR};
+\end{scope}
+
+% =========================================================================
+% PANEL (c): INVERTED VARIATE ATTENTION (iTransformer)
+% =========================================================================
+\begin{scope}[shift={(0,-6.05)}]
+  \draw[panelbox] (0,0) rectangle (9.8, 5.45);
+  \node[anchor=west, dlcaption] at (0.32, 5.05) {(c) Inverted Attention (iTransformer)};
+  \node[anchor=east, badge, draw=dlTeal!60, fill=dlTealFill] at (9.48, 5.05) {$S_C$-equivariant, fixed $T$};
+
+  % Mini tensor grid: variate tokens with vertical mixing
+  \node[font=\sffamily\scriptsize, text=dlGray] at (1.30, 4.34) {Embed $T \to d$};
+  \foreach \r in {0,1,2,3} {
+    \node[rectangle, draw=dlTeal, fill=dlTealFill, rounded corners=2pt, minimum width=1.24cm, minimum height=0.29cm, inner sep=0pt, font=\tiny\sffamily, text=dlTeal] (c-tok-\r) at (1.08, 3.90 - 0.42*\r) {$\mathbf{h}_{c=\the\numexpr\r+1\relax} \in \mathbb{R}^d$};
+  }
+  \draw[<->, dlTeal, line width=0.85pt] (1.96, 3.90) -- (1.96, 2.64);
+  \draw[<->, dlTeal, line width=0.65pt, bend left=30] (1.78, 3.90) to (1.78, 3.06);
+  \draw[<->, dlTeal, line width=0.65pt, bend left=30] (1.78, 3.48) to (1.78, 2.64);
+  \node[font=\sffamily\scriptsize, text=dlTeal] at (1.30, 2.15) {Attend over axis $C$};
+
+  % Pipeline blocks
+  \node[smallblock, draw=dlSlate, fill=dlSlateFill, minimum width=2.00cm, minimum height=0.76cm] (c-emb) at (3.92, 3.42) {Per-Variate\\[-1pt]Embed $T \to d$};
+  \node[smallblock, draw=dlTeal, fill=dlTealFill, minimum width=2.40cm, minimum height=0.86cm] (c-mha) at (8.18, 3.42) {\textbf{Variate Self-Attn}\\[-1pt]$\operatorname{MHA}_C$ ($C \times C$)};
+  \node[smallblock, draw=dlAmber, fill=dlAmberFill, minimum width=2.40cm, minimum height=0.72cm] (c-ffn) at (8.18, 1.54) {Shared Temporal\\[-1pt]FFN (across $d$)};
+
+  \draw[dlarrow] (2.22, 3.42) -- (c-emb.west);
+  \draw[dlarrow] (c-emb.east) -- (c-mha.west)
+    node[midway, above=4pt, tensoredge] {[B, C, d]};
+  \draw[dlarrow] (c-mha.south) -- (c-ffn.north)
+    node[midway, left=4pt, tensoredge] {[B, C, d]};
+
+  \node[font=\footnotesize\ttfamily, text=dlGray, anchor=east] (c-res) at (5.65, 1.54) {Out: [B, C, H]};
+  \draw[dlarrow] (c-ffn.west) -- (c-res.east);
+
+  % Footer stats
+  \draw[dlLightGray, line width=0.5pt] (0.30, 0.78) -- (9.50, 0.78);
+  \node[anchor=west, font=\sffamily\scriptsize, text=dlSlate] at (0.32, 0.40)
+    {Cost: $O(C T d + C^2 d + C d^2)$};
+  \node[anchor=east, font=\sffamily\scriptsize, text=dlCoral] at (9.48, 0.40)
+    {Non-streaming (window-level)};
+\end{scope}
+
+% =========================================================================
+% PANEL (d): FACTORIZED SPACE-TIME BLOCK
+% =========================================================================
+\begin{scope}[shift={(10.35,-6.05)}]
+  \draw[panelbox] (0,0) rectangle (9.8, 5.45);
+  \node[anchor=west, dlcaption] at (0.32, 5.05) {(d) Factorized Space-Time Block};
+  \node[anchor=east, badge, draw=dlPurple!60, fill=dlPurpleFill, text=dlPurple] at (9.48, 5.05) {Causal, $S_C$-equivariant};
+
+  % Mini tensor grid: BOTH horizontal causal (blue) and vertical synchronous (teal)
+  \node[font=\sffamily\scriptsize, text=dlGray] at (1.18, 4.34) {Causal $N_p$ + Sync $C$};
+  \foreach \r in {0,1,2} {
+    \foreach \c in {0,1,2,3} {
+      \node[cell, fill=dlPurpleFill!75, draw=dlPurple!55] (d-\r-\c) at (0.64 + 0.36*\c, 3.82 - 0.42*\r) {};
+    }
+    \draw[->, dlBlue, line width=0.75pt] (0.50, 3.82 - 0.42*\r) -- (1.88, 3.82 - 0.42*\r);
+  }
+  \foreach \c in {0,1,2,3} {
+    \draw[<->, dlTeal, line width=0.72pt] (0.64 + 0.36*\c, 3.92) -- (0.64 + 0.36*\c, 2.88);
+  }
+  \node[font=\sffamily\scriptsize, text=dlPurple] at (1.20, 2.40) {4D grid $[B, N_p, C, d]$};
+
+  % Pipeline blocks
+  \node[smallblock, draw=dlBlue, fill=dlBlueFill, minimum width=2.15cm, minimum height=0.88cm] (d-temp) at (3.82, 3.42) {\textbf{Temporal Op ($N_p$)}\\[-1pt]Gated DeltaNet / SSD};
+  \node[smallblock, draw=dlTeal, fill=dlTealFill, minimum width=2.10cm, minimum height=0.88cm] (d-cross) at (8.40, 3.42) {\textbf{Cross-Attn ($C$)}\\[-1pt]Sync mask $\omega_{p,c'}$};
+  \node[smallblock, draw=dlPurple, fill=dlPurpleFill, minimum width=2.10cm, minimum height=0.66cm] (d-ffn) at (8.40, 1.54) {Zero-Gate + FFN};
+
+  \draw[dlarrow] (1.96, 3.42) -- (d-temp.west);
+  \draw[dlarrow] (d-temp.east) -- (d-cross.west)
+    node[midway, above=5pt, tensoredge] {[B*N\_p, C, d]};
+  \draw[dlarrow] (d-cross.south) -- (d-ffn.north)
+    node[midway, left=4pt, tensoredge] {[B, N\_p, C, d]};
+
+  \node[font=\footnotesize\ttfamily, text=dlGray, anchor=east] (d-rep) at (5.85, 1.54) {Repeat $\times L$ layers};
+  \draw[dlarrow] (d-ffn.west) -- (d-rep.east);
+
+  % Footer stats
+  \draw[dlLightGray, line width=0.5pt] (0.30, 0.78) -- (9.50, 0.78);
+  \node[anchor=west, font=\sffamily\scriptsize, text=dlSlate] at (0.32, 0.40)
+    {Cost: $O(N_p C d^2 + N_p C^2 d)$};
+  \node[anchor=east, font=\sffamily\scriptsize, text=dlTeal] at (9.48, 0.40)
+    {State: $O(C n_h d_v d_k)$};
+\end{scope}
+
+\end{tikzpicture}
+\end{document}

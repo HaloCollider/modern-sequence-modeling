@@ -1,0 +1,594 @@
+# Multivariate Panels {#sec-ch10}
+
+Extending a strictly causal temporal operator from a single univariate stream to a pooled panel of $C$ coupled variates exposes an immediate statistical and computational conflict. Treating all $C$ channels as a single unstructured observation vector $\mathbf{x}_t \in \mathbb{R}^C$ forces the model to estimate $\Theta(C^2)$ cross-sectional dependencies per temporal lag or layer, inflating out-of-sample estimation variance catastrophically whenever panel width $C$ is large and cross-sectional signal-to-noise ratio is low. Conversely, discarding all cross-channel interaction by applying a single shared univariate operator independently to every channel suppresses parameter variance by a factor of $C^2$ and enables pooling across $N$ heterogeneous series, yet incurs an irreducible approximation bias whenever genuine lead-lag relations or latent common factors couple the panel.
+
+Every multivariate time-series foundation model occupies a specific point on this bias-variance-compute frontier. Part II constructed high-capacity temporal operators—causal attention (@sec-ch03), linear recurrences and structured state-space models (@sec-ch05), error-correcting delta transitions (@sec-ch06), online test-time regressors (@sec-ch07), and chunkwise hardware-aligned hybrids (@sec-ch08 and @sec-ch09)—acting on an embedded sequence $\mathbf{u}_{1:T} \in \mathbb{R}^{T \times d}$. Scaling those operators to pooled multi-sensor and multi-entity foundation models requires solving four structural problems: quantifying when shared univariate pooling dominates full cross-variate mixing, designing scalable cross-sectional operators that preserve permutation equivariance and strict causality, conditioning a shared backbone on static entity descriptors and known exogenous covariates without sacrificing zero-shot generalization, and preventing cross-entity lookahead when panels arrive with variable channel cardinalities, observation halts, and asynchronous clocks.
+
+## Channel Independence {#sec-ch10-ci}
+
+### Pooled Panel Formulation {#sec-ch10-panel-formulation}
+
+Let a pre-training corpus consist of $M_{\mathrm{pan}}$ multivariate panels indexed by $s \in \{1, \dots, M_{\mathrm{pan}}\}$. Panel $s$ contains $C_s$ channels observed over $T_s$ discrete steps (or $N_{p,s}$ temporal patches after the front-end framing of @sec-ch02), forming a matrix $\mathbf{X}^{(s)} \in \mathbb{R}^{T_s \times C_s}$ whose $(t, c)$ entry is $x_{t,c}^{(s)}$. Stacking a mini-batch of $B$ panels with common dimensions $T$ and $C$ produces the third-order tensor $\boldsymbol{\mathsf{X}} \in \mathbb{R}^{B \times T \times C}$. The total number of pooled scalar series across the corpus is $N = \sum_{s=1}^{M_{\mathrm{pan}}} C_s$, reducing to $N = C$ when training on a single $C$-variate panel.
+
+::: {#def-ch10-panel}
+### Channel Independence and Permutation Equivariance
+Let $\mathcal{F}_{\boldsymbol{\theta}}: \mathbb{R}^{T \times C} \to \mathbb{R}^{H \times C}$ denote a multi-horizon multivariate forecasting operator mapping a historical panel $\mathbf{X} = [\mathbf{x}_{1:T, 1}, \dots, \mathbf{x}_{1:T, C}]$ to $H$-step predictions $\widehat{\mathbf{Y}} = [\widehat{\mathbf{y}}_{1:H, 1}, \dots, \widehat{\mathbf{y}}_{1:H, C}]$.
+
+1. The operator $\mathcal{F}_{\boldsymbol{\theta}}$ is **cross-variate permutation equivariant** (or $S_C$-equivariant) if for every $C \times C$ permutation matrix $\mathbf{P} \in S_C$,
+   $$
+   \mathcal{F}_{\boldsymbol{\theta}}(\mathbf{X} \mathbf{P}) = \mathcal{F}_{\boldsymbol{\theta}}(\mathbf{X}) \mathbf{P}.
+   $$ {#eq-ch10-equivariance}
+2. The operator $\mathcal{F}_{\boldsymbol{\theta}}$ is **Channel-Independent (CI)** if there exists a single univariate temporal operator $f_{\boldsymbol{\theta}}: \mathbb{R}^{T} \to \mathbb{R}^{H}$ shared across all channels such that
+   $$
+   \left[\mathcal{F}_{\boldsymbol{\theta}}(\mathbf{X})\right]_{:, c} = f_{\boldsymbol{\theta}}(\mathbf{x}_{1:T, c}) \qquad \forall c \in \{1, \dots, C\}.
+   $$ {#eq-ch10-ci-def}
+:::
+
+Every Channel-Independent operator is automatically $S_C$-equivariant and defined identically for arbitrary channel cardinality $C \ge 1$. Computationally, CI folds the channel axis into the mini-batch dimension, reshaping $\boldsymbol{\mathsf{X}} \in \mathbb{R}^{B \times T \times C}$ to $[B \cdot C, T, 1]$ (or $[B \cdot C, N_p, d]$ after causal patching) before passing all $B C$ streams in parallel through one shared temporal backbone $f_{\boldsymbol{\theta}}$ [@nie2023patchtst; @das2024timesfm; @ansari2024chronos]. This single structural restriction drives the empirical robustness of univariate-pooled foundation models on noisy continuous panels [@zeng2023dlinear; @han2024channel].
+
+The mathematical reason is not that real multivariate processes lack cross-channel coupling, but rather that parameter sharing across $N$ series changes both the parameter count and the effective sample size simultaneously. To isolate this mechanism cleanly from nonlinear optimization artifacts, we analyze a canonical multivariate linear-Gaussian forecasting model that captures both shared temporal dynamics, channel-specific univariate heterogeneity, and arbitrary linear cross-sectional lead-lag dependencies.
+
+### Bias Variance Decomposition {#sec-ch10-bias-variance}
+
+Consider a $C$-channel process observed across $T$ prediction windows indexed by $t = 1, \dots, T$. At each step $t$, let $\boldsymbol{\varphi}_{t,c} \in \mathbb{R}^{r}$ denote the $r$-dimensional causal temporal feature vector extracted from channel $c$'s own history (for example, the $r$ most recent causally normalized observations $x_{t-r+1:t, c}$ as in DLinear [@zeng2023dlinear], or a fixed lag basis), and stack all channels into $\boldsymbol{\varphi}_t = [\boldsymbol{\varphi}_{t,1}^\top, \dots, \boldsymbol{\varphi}_{t,C}^\top]^\top \in \mathbb{R}^{rC}$. Let the target vector $\mathbf{y}_t \in \mathbb{R}^C$ follow the coupled heterogeneous linear model
+$$
+\begin{aligned}
+y_{t,c} &= (\mathbf{w}_0 + \boldsymbol{\delta}_c)^\top \boldsymbol{\varphi}_{t,c} + \sum_{c' \ne c} \boldsymbol{\psi}_{c,c'}^\top \boldsymbol{\varphi}_{t,c'} + \varepsilon_{t,c}, \\
+\boldsymbol{\varepsilon}_t &\stackrel{\mathrm{i.i.d.}}{\sim} \mathcal{N}(\mathbf{0}, \sigma_\varepsilon^2 \mathbf{I}_C),
+\end{aligned}
+$$ {#eq-ch10-dgp}
+where $\mathbf{w}_0 \in \mathbb{R}^r$ is the panel-wide shared temporal filter, $\boldsymbol{\delta}_c \in \mathbb{R}^r$ is the zero-mean channel-specific univariate heterogeneity satisfying $\frac{1}{C}\sum_{c=1}^C \boldsymbol{\delta}_c = \mathbf{0}$, and $\boldsymbol{\psi}_{c,c'} \in \mathbb{R}^r$ ($c' \ne c$) encodes cross-sectional lead-lag or spillover coupling from channel $c'$ to channel $c$. Collecting the rows into $\mathbf{W}^\star \in \mathbb{R}^{C \times rC}$ yields $\mathbf{y}_t = \mathbf{W}^\star \boldsymbol{\varphi}_t + \boldsymbol{\varepsilon}_t$.
+
+We compare three ordinary least-squares estimators trained on $\{(\boldsymbol{\varphi}_t, \mathbf{y}_t)\}_{t=1}^T$:
+
+1. **Full Channel-Mixing (CM)**: estimates the unconstrained matrix $\widehat{\mathbf{W}}_{\mathrm{CM}} \in \mathbb{R}^{C \times rC}$ with $r C^2$ total parameters ($rC$ parameters per channel).
+2. **Unpooled Channel-Specific (CS)**: fits a separate univariate filter $\widehat{\mathbf{w}}_{\mathrm{CS}, c} \in \mathbb{R}^r$ to each channel $c$ using only $\boldsymbol{\varphi}_{1:T, c}$, totaling $r C$ parameters with zero cross-channel weight sharing.
+3. **Pooled Channel-Independent (CI)**: pools all $N$ series into a single shared filter $\widehat{\mathbf{w}}_{\mathrm{CI}} \in \mathbb{R}^r$ with only $r$ parameters, where $N = C$ for the single $C$-channel panel (and $N = M_{\mathrm{pan}} C$ when pooling $M_{\mathrm{pan}}$ identically distributed panels jointly).
+
+To measure predictive accuracy independently of the irreducible noise floor $\sigma_\varepsilon^2$, define the **average per-channel out-of-sample excess risk** on an independent test point $\boldsymbol{\varphi}_{\mathrm{new}}$:
+$$
+\mathcal{R}(\widehat{\mathbf{W}}) := \frac{1}{C} \mathbb{E}\left[\|\mathbf{W}^\star \boldsymbol{\varphi}_{\mathrm{new}} - \widehat{\mathbf{W}} \boldsymbol{\varphi}_{\mathrm{new}}\|_2^2\right],
+$$ {#eq-ch10-excess-risk}
+where the expectation is taken over both the training sample and $\boldsymbol{\varphi}_{\mathrm{new}}$. Under standardized isotropic Gaussian features $\boldsymbol{\varphi}_t \stackrel{\mathrm{i.i.d.}}{\sim} \mathcal{N}(\mathbf{0}, \sigma_x^2 \mathbf{I}_{rC})$, define the per-channel univariate heterogeneity energy and cross-sectional coupling energy respectively by
+$$
+\bar{\nu}_\delta^2 := \frac{\sigma_x^2}{C} \sum_{c=1}^C \|\boldsymbol{\delta}_c\|_2^2, \qquad \bar{\nu}_\psi^2 := \frac{\sigma_x^2}{C} \sum_{c=1}^C \sum_{c' \ne c} \|\boldsymbol{\psi}_{c,c'}\|_2^2.
+$$ {#eq-ch10-bias-energies}
+
+::: {#thm-ch10-ci-cm-risk}
+### Bias-Variance and Sample-Complexity Comparison of CI and Full CM
+Under the data-generating process of @eq-ch10-dgp with isotropic Gaussian features $\boldsymbol{\varphi}_t \stackrel{\mathrm{i.i.d.}}{\sim} \mathcal{N}(\mathbf{0}, \sigma_x^2 \mathbf{I}_{rC})$ independent of $\boldsymbol{\varepsilon}_t \stackrel{\mathrm{i.i.d.}}{\sim} \mathcal{N}(\mathbf{0}, \sigma_\varepsilon^2 \mathbf{I}_C)$, assume $T > rC + 1$. Then:
+
+1. The exact per-channel excess risk of **Full Channel-Mixing** is unbiased and equals
+   $$
+   \mathcal{R}(\widehat{\mathbf{W}}_{\mathrm{CM}}) = \sigma_\varepsilon^2 \frac{r C}{T - r C - 1},
+   $$ {#eq-ch10-risk-cm}
+   corresponding to total panel excess risk $C \mathcal{R}(\widehat{\mathbf{W}}_{\mathrm{CM}}) = \Theta(r C^2 \sigma_\varepsilon^2 / T)$.
+2. The exact per-channel excess risk of **Unpooled Channel-Specific** estimation is
+   $$
+   \mathcal{R}(\widehat{\mathbf{W}}_{\mathrm{CS}}) = \bar{\nu}_\psi^2 + (\sigma_\varepsilon^2 + \bar{\nu}_\psi^2) \frac{r}{T - r - 1}.
+   $$ {#eq-ch10-risk-cs}
+3. The exact per-channel excess risk of **Pooled Channel-Independent** estimation over $N$ series ($N = C$ within one panel, or $N = M_{\mathrm{pan}} C$ across $M_{\mathrm{pan}}$ independent panels) decomposes orthogonally as
+   $$
+   \mathcal{R}(\widehat{\mathbf{W}}_{\mathrm{CI}}) = \bar{\nu}_\delta^2 + \bar{\nu}_\psi^2 + \sigma_\varepsilon^2 \frac{r}{N T - r - 1} + \mathcal{V}_{\mathrm{mis}}(N, T),
+   $$ {#eq-ch10-risk-ci}
+   where $\mathcal{V}_{\mathrm{mis}}(N, T) \ge 0$ is the finite-sample fluctuation induced by design randomness interacting with model misspecification, satisfying $\mathcal{V}_{\mathrm{mis}}(N, T) = 0$ whenever $\bar{\nu}_\delta^2 = \bar{\nu}_\psi^2 = 0$ and obeying the asymptotic bound
+   $$
+   \mathcal{V}_{\mathrm{mis}}(N, T) \le \frac{(r + 1)(\bar{\nu}_\delta^2 + \bar{\nu}_\psi^2)}{N T} \left(1 + O\left(\frac{r}{NT}\right)\right)
+   $$ {#eq-ch10-vmis-bound}
+   as $NT / r \to \infty$.
+:::
+
+::: {.proof}
+For part 1, let $\boldsymbol{\Phi} \in \mathbb{R}^{T \times rC}$ stack rows $\boldsymbol{\varphi}_t^\top$ and let $\mathbf{E} \in \mathbb{R}^{T \times C}$ stack rows $\boldsymbol{\varepsilon}_t^\top$. Since $\widehat{\mathbf{W}}_{\mathrm{CM}}^\top = (\boldsymbol{\Phi}^\top \boldsymbol{\Phi})^{-1} \boldsymbol{\Phi}^\top (\boldsymbol{\Phi} (\mathbf{W}^\star)^\top + \mathbf{E})$, the estimation error is $\widehat{\mathbf{W}}_{\mathrm{CM}} - \mathbf{W}^\star = \mathbf{E}^\top \boldsymbol{\Phi} (\boldsymbol{\Phi}^\top \boldsymbol{\Phi})^{-1}$. Because $\boldsymbol{\varphi}_{\mathrm{new}}$ has covariance $\sigma_x^2 \mathbf{I}_{rC}$ and $\mathbf{E}$ is independent of $\boldsymbol{\Phi}$ with $\mathbb{E}[\mathbf{E}\mathbf{E}^\top] = C \sigma_\varepsilon^2 \mathbf{I}_T$, conditioning on $\boldsymbol{\Phi}$ gives
+$$
+\begin{aligned}
+\mathcal{R}(\widehat{\mathbf{W}}_{\mathrm{CM}})
+&= \frac{\sigma_x^2}{C} \mathbb{E}\left[\operatorname{tr}\left((\widehat{\mathbf{W}}_{\mathrm{CM}} - \mathbf{W}^\star)(\widehat{\mathbf{W}}_{\mathrm{CM}} - \mathbf{W}^\star)^\top\right)\right] \\
+&= \sigma_x^2 \sigma_\varepsilon^2 \operatorname{tr}\left(\mathbb{E}\left[(\boldsymbol{\Phi}^\top \boldsymbol{\Phi})^{-1}\right]\right).
+\end{aligned}
+$$
+Under $\boldsymbol{\varphi}_t \stackrel{\mathrm{i.i.d.}}{\sim} \mathcal{N}(\mathbf{0}, \sigma_x^2 \mathbf{I}_{rC})$, the Gram matrix $\boldsymbol{\Phi}^\top \boldsymbol{\Phi}$ follows a Wishart distribution $\mathcal{W}_{rC}(\sigma_x^2 \mathbf{I}_{rC}, T)$, whose inverse expectation exists for $T > rC + 1$ and equals $\mathbb{E}[(\boldsymbol{\Phi}^\top \boldsymbol{\Phi})^{-1}] = \sigma_x^{-2}(T - rC - 1)^{-1} \mathbf{I}_{rC}$. Taking the trace of this $rC \times rC$ matrix establishes @eq-ch10-risk-cm.
+
+For part 2, channel $c$'s unpooled regression treats $\eta_{t,c} := \sum_{c' \ne c} \boldsymbol{\psi}_{c,c'}^\top \boldsymbol{\varphi}_{t,c'}$ as part of the unobserved residual $\tilde{\varepsilon}_{t,c} := \eta_{t,c} + \varepsilon_{t,c}$. Because $\boldsymbol{\varphi}_{t,c'}$ is independent of $\boldsymbol{\varphi}_{t,c}$ for all $c' \ne c$, $\tilde{\varepsilon}_{t,c}$ is Gaussian with mean zero and variance $\sigma_\varepsilon^2 + \nu_c^2$, where $\nu_c^2 := \sigma_x^2 \sum_{c' \ne c} \|\boldsymbol{\psi}_{c,c'}\|_2^2$, and is independent of $\boldsymbol{\Phi}_c \in \mathbb{R}^{T \times r}$. On a test point $\boldsymbol{\varphi}_{\mathrm{new}}$, orthogonality between $\boldsymbol{\varphi}_{\mathrm{new}, c}$ and $\boldsymbol{\varphi}_{\mathrm{new}, c'}$ ($c' \ne c$) separates the out-of-sample risk into
+$$
+\begin{aligned}
+\mathcal{R}_c(\widehat{\mathbf{w}}_{\mathrm{CS}, c})
+&= \nu_c^2 + \sigma_x^2 \mathbb{E}\left[\|\widehat{\mathbf{w}}_{\mathrm{CS}, c} - (\mathbf{w}_0 + \boldsymbol{\delta}_c)\|_2^2\right] \\
+&= \nu_c^2 + (\sigma_\varepsilon^2 + \nu_c^2)\frac{r}{T - r - 1},
+\end{aligned}
+$$
+applying the $r$-dimensional inverse-Wishart expectation to $\boldsymbol{\Phi}_c^\top \boldsymbol{\Phi}_c \sim \mathcal{W}_r(\sigma_x^2 \mathbf{I}_r, T)$. Averaging over $c = 1, \dots, C$ yields @eq-ch10-risk-cs.
+
+For part 3, expand the per-channel test risk of any shared vector $\widehat{\mathbf{w}}_{\mathrm{CI}} \in \mathbb{R}^r$ using the independence of $\boldsymbol{\varphi}_{\mathrm{new}, c}$ across $c$:
+$$
+\mathcal{R}(\widehat{\mathbf{W}}_{\mathrm{CI}})
+= \frac{\sigma_x^2}{C} \sum_{c=1}^C \mathbb{E}\left[\|\mathbf{w}_0 - \widehat{\mathbf{w}}_{\mathrm{CI}} + \boldsymbol{\delta}_c\|_2^2\right] + \bar{\nu}_\psi^2.
+$$
+Expanding the squared norm yields $\|\mathbf{w}_0 - \widehat{\mathbf{w}}_{\mathrm{CI}}\|_2^2 + 2(\mathbf{w}_0 - \widehat{\mathbf{w}}_{\mathrm{CI}})^\top \boldsymbol{\delta}_c + \|\boldsymbol{\delta}_c\|_2^2$. Since $\sum_{c=1}^C \boldsymbol{\delta}_c = \mathbf{0}$, the cross term vanishes identically upon averaging over $c$, giving the exact finite-sample identity
+$$
+\mathcal{R}(\widehat{\mathbf{W}}_{\mathrm{CI}}) = \bar{\nu}_\delta^2 + \bar{\nu}_\psi^2 + \sigma_x^2 \mathbb{E}\left[\|\widehat{\mathbf{w}}_{\mathrm{CI}} - \mathbf{w}_0\|_2^2\right].
+$$
+Let $\mathbf{G} := \sum_{i=1}^N \sum_{t=1}^T \boldsymbol{\varphi}_{t,i} \boldsymbol{\varphi}_{t,i}^\top \sim \mathcal{W}_r(\sigma_x^2 \mathbf{I}_r, NT)$ be the pooled Gram matrix across all $N$ series. Substituting @eq-ch10-dgp into the pooled OLS estimator yields
+$$
+\begin{aligned}
+\widehat{\mathbf{w}}_{\mathrm{CI}} - \mathbf{w}_0
+&= \mathbf{G}^{-1} \sum_{i=1}^N \sum_{t=1}^T \boldsymbol{\varphi}_{t,i} \varepsilon_{t,i} \\
+&\quad {} + \mathbf{G}^{-1} \sum_{i=1}^N \sum_{t=1}^T \boldsymbol{\varphi}_{t,i} \left(\boldsymbol{\delta}_i^\top \boldsymbol{\varphi}_{t,i} + \eta_{t,i}\right).
+\end{aligned}
+$$
+Because $\boldsymbol{\varepsilon}$ has mean zero and is independent of all features $\boldsymbol{\varphi}$, the two error vectors are orthogonal in expectation. The squared norm of the noise term satisfies
+$$
+\begin{aligned}
+\sigma_x^2 \mathbb{E}\left[\left\|\mathbf{G}^{-1} \sum_{i=1}^N \sum_{t=1}^T \boldsymbol{\varphi}_{t,i} \varepsilon_{t,i}\right\|_2^2\right]
+&= \sigma_x^2 \sigma_\varepsilon^2 \operatorname{tr}\left(\mathbb{E}[\mathbf{G}^{-1}]\right) \\
+&= \sigma_\varepsilon^2 \frac{r}{NT - r - 1},
+\end{aligned}
+$$
+proving @eq-ch10-risk-ci with $\mathcal{V}_{\mathrm{mis}}(N, T) := \sigma_x^2 \mathbb{E}[\|\mathbf{G}^{-1}\mathbf{u}\|_2^2]$, where $\mathbf{u} := \sum_{i,t} \boldsymbol{\varphi}_{t,i}(\boldsymbol{\delta}_i^\top \boldsymbol{\varphi}_{t,i} + \eta_{t,i})$. Clearly $\mathbf{u} = \mathbf{0}$ when $\bar{\nu}_\delta^2 = \bar{\nu}_\psi^2 = 0$. To bound $\mathcal{V}_{\mathrm{mis}}$ as $NT/r \to \infty$, write $\mathbf{G}_i = \sum_{t=1}^T \boldsymbol{\varphi}_{t,i}\boldsymbol{\varphi}_{t,i}^\top$ and note that $\sum_i \mathbf{G}_i \boldsymbol{\delta}_i = \sum_i (\mathbf{G}_i - T \sigma_x^2 \mathbf{I}_r)\boldsymbol{\delta}_i$ since $\sum_i \boldsymbol{\delta}_i = \mathbf{0}$. For $\boldsymbol{\varphi} \sim \mathcal{N}(\mathbf{0}, \sigma_x^2 \mathbf{I}_r)$, fourth-order Gaussian moments give $\mathbb{E}[\|(\boldsymbol{\varphi}\boldsymbol{\varphi}^\top - \sigma_x^2 \mathbf{I}_r)\boldsymbol{\delta}_i\|_2^2] = \sigma_x^4 (r + 1) \|\boldsymbol{\delta}_i\|_2^2$. Similarly, for the cross-sectional term $\mathbf{u}_\psi := \sum_{i,t} \boldsymbol{\varphi}_{t,i}\eta_{t,i}$, summing over each $C$-channel panel and using independence across $t$ and across distinct channel pairs yields
+$$
+\begin{aligned}
+\mathbb{E}\left[\|\mathbf{u}_\psi\|_2^2\right]
+&= T \sigma_x^4 \frac{N}{C} \sum_{c \ne j} \left(r \|\boldsymbol{\psi}_{c,j}\|_2^2 + \boldsymbol{\psi}_{c,j}^\top \boldsymbol{\psi}_{j,c}\right) \\
+&\le (r + 1) N T \sigma_x^2 \bar{\nu}_\psi^2,
+\end{aligned}
+$$
+where the inequality follows from Cauchy-Schwarz and $\sum_{c \ne j} \|\boldsymbol{\psi}_{c,j}\|_2 \|\boldsymbol{\psi}_{j,c}\|_2 \le \sum_{c \ne j} \|\boldsymbol{\psi}_{c,j}\|_2^2$. Since $\mathbf{u}_\delta$ and $\mathbf{u}_\psi$ are uncorrelated across zero-mean independent channel blocks and $\mathbf{G}/(NT \sigma_x^2) \to \mathbf{I}_r$ in operator norm with fluctuations of order $O_p(\sqrt{r/(NT)})$, substituting $\mathbf{G}^{-1} = (NT\sigma_x^2)^{-1}\mathbf{I}_r (1 + o_p(1))$ gives @eq-ch10-vmis-bound.
+:::
+
+@thm-ch10-ci-cm-risk reveals a two-stage variance collapse that explains why pooling outperforms both full mixing and independent per-channel fitting in noisy panels. Passing from Full Channel-Mixing to Unpooled Channel-Specific estimation drops the $C - 1$ cross-sectional blocks per channel, reducing per-channel estimation variance by a factor of $C$ (from $rC / T$ to $r / T$). Passing from Unpooled Channel-Specific estimation to Pooled Channel-Independence shares the remaining $r$ parameters across all $N$ series, reducing estimation variance by a second factor of $N$ (from $r / T$ to $r / (NT)$). Within a single $C$-variate panel ($N = C$), total variance suppression relative to unconstrained mixing is therefore **$C^2$-fold** whenever $T \gg rC$; pooling $M_{\mathrm{pan}}$ panels across a foundation-model corpus amplifies this factor further to $M_{\mathrm{pan}} C^2$.
+
+::: {#cor-ch10-crossover}
+### Low-SNR Sample-Complexity Crossover
+Define the **cross-sectional and heterogeneity signal-to-noise ratio** $\mathrm{SNR}_{\mathrm{cross}} := (\bar{\nu}_\delta^2 + \bar{\nu}_\psi^2) / \sigma_\varepsilon^2$. For $N = C \ge 2$ and $NT \gg r$, Pooled Channel Independence achieves strictly lower out-of-sample excess MSE than Full Channel-Mixing whenever
+$$
+T < T_{\mathrm{crit}} \approx r C \left(1 + \frac{1}{\mathrm{SNR}_{\mathrm{cross}}}\right) \approx \frac{r C}{\mathrm{SNR}_{\mathrm{cross}}}.
+$$ {#eq-ch10-tcrit}
+When $T \le r C + 1$, unregularized full channel mixing becomes rank-deficient and incurs unbounded OLS variance, whereas CI remains well-conditioned whenever $N T > r + 1$.
+:::
+
+![Analytical per-channel excess MSE decomposition from @thm-ch10-ci-cm-risk under low cross-sectional signal-to-noise ratio ($\sigma_\varepsilon^2 = 1$, $\bar{\nu}_\delta^2 = 0.005$, $\bar{\nu}_\psi^2 = 0.015$, $\mathrm{SNR}_{\mathrm{cross}} = 0.02$). Panel (a) fixes $T = 1600$ and $r = 32$: full Channel-Mixing diverges as $C \to T/r = 50$, unpooled Channel-Specific estimation remains flat at $0.036$, and pooled Channel Independence declines monotonically toward its irreducible bias floor $0.020$. Panel (b) fixes $C = 64$ and $r = 32$: full CM overtakes CI only above $T_{\mathrm{crit}} \approx 1.04 \times 10^5$, whereas a rank-$K$ structured cross-sectional operator ($K = 2$) achieves zero factor bias and surpasses CI roughly $12\times$ earlier.](../figures/ch10/fig10_03_ci_vs_mixing_bias_variance){#fig-ch10-risk width="95%"}
+
+@fig-ch10-risk illustrates both slices of @thm-ch10-ci-cm-risk for realistic low-SNR continuous parameters ($\sigma_\varepsilon^2 = 1$, $r = 32$, $\bar{\nu}_\delta^2 = 0.005$, $\bar{\nu}_\psi^2 = 0.015$, corresponding to $2\%$ incremental cross-sectional predictability). Even at a modest panel width of $C = 64$ channels, full unconstrained mixing requires more than $T_{\mathrm{crit}} \approx 10^5$ independent windows before its variance drops below the CI bias floor. On high-dimensional sensor networks with $C = 500$ channels and $r = 32$, the crossover expands to $T_{\mathrm{crit}} \approx 8 \times 10^5$ independent transitions—far exceeding the stationary span of most non-stationary physical streams (compare the regime-drift horizon in @sec-ch01).
+
+Although ridge regularization $\lambda \|\mathbf{W}\|_F^2$ prevents finite-sample divergence when $T \le rC$, it cannot eliminate the fundamental $O(rC^2)$ dimensionality penalty without an informative structural prior: optimal isotropic shrinkage on $\mathbf{W}_{\mathrm{CM}}$ scales the risk down to $\sigma_\varepsilon^2 \frac{r C}{T} \cdot \frac{\mathrm{SNR}_{\mathrm{cross}}}{\mathrm{SNR}_{\mathrm{cross}} + r C / T}$, which still converges to the full cross-sectional bias $\bar{\nu}_\psi^2$ whenever $r C / T \gg \mathrm{SNR}_{\mathrm{cross}}$. In that regime, isotropic ridge shrinks all off-diagonal mixing weights back toward zero, effectively recovering Channel Independence at much higher compute cost.
+
+### Irreducible Cross Sectional Bias {#sec-ch10-irred-bias}
+
+The exact mirror image of @cor-ch10-crossover defines the failure regime of Channel Independence. Even with infinite history ($T \to \infty$) and infinite pooled breadth ($N \to \infty$), @eq-ch10-risk-ci converges to the strictly positive floor $\bar{\nu}_\delta^2 + \bar{\nu}_\psi^2$. Two distinct mechanisms generate this irreducible error in real multivariate panels: direct cross-channel lead-lag propagation ($\boldsymbol{\psi}_{c,c'} \ne \mathbf{0}$) and latent common-factor separation.
+
+Direct lead-lag error is transparent: if an upstream sensor $c'$ records a disturbance at time $t$ that propagates physically to downstream sensor $c$ at time $t + \tau$, a CI model observing only $x_{1:t, c}$ possesses zero mutual information with that upstream shock until it arrives at $c$. More subtle, and pervasive across large multivariate panels, is **common-factor separation bias**, which persists even when all channels are contemporaneously correlated and share identical univariate marginal distributions.
+
+::: {#prp-ch10-factor-bias}
+### Irreducible Common-Factor Separation Bias
+Consider a stationary dynamic factor panel with $K \ll C$ latent factors $\mathbf{f}_t \in \mathbb{R}^K$ and idiosyncratic components $\mathbf{u}_t \in \mathbb{R}^C$ [@hamilton1994time]:
+$$
+\begin{aligned}
+\mathbf{x}_t &= \boldsymbol{\Lambda} \mathbf{f}_t + \mathbf{u}_t, \\
+\mathbf{f}_{t+1} &= \phi_f \mathbf{f}_t + \boldsymbol{\xi}_{t+1}, \qquad \mathbf{u}_{t+1} = \phi_u \mathbf{u}_t + \boldsymbol{\zeta}_{t+1},
+\end{aligned}
+$$ {#eq-ch10-factor-dgp}
+where $\boldsymbol{\Lambda} \in \mathbb{R}^{C \times K}$ has pervasive orthogonal columns satisfying $\frac{1}{C} \boldsymbol{\Lambda}^\top \boldsymbol{\Lambda} = \mathbf{I}_K$ and uniform row energy $\|\boldsymbol{\lambda}_c\|_2^2 = K$, $\mathbf{f}_t \sim \mathcal{N}(\mathbf{0}, \sigma_f^2 \mathbf{I}_K)$ and $\mathbf{u}_t \sim \mathcal{N}(\mathbf{0}, \sigma_u^2 \mathbf{I}_C)$ are independent stationary Gaussian processes with distinct persistence parameters $\phi_f \ne \phi_u$, and innovations $\boldsymbol{\xi}_{t+1}, \boldsymbol{\zeta}_{t+1}$ are independent of $(\mathbf{f}_t, \mathbf{u}_t)$. Then the gap in one-step-ahead conditional mean squared error between the Bayes-optimal univariate (CI) predictor $\mathbb{E}[x_{t+1,c} \mid x_{t,c}]$ and the Bayes-optimal cross-sectional predictor $\mathbb{E}[x_{t+1,c} \mid \mathbf{x}_t]$ is identically
+$$
+\mathcal{B}_{\mathrm{CI\text{-}factor}}(C)
+= (\phi_f - \phi_u)^2 K \sigma_f^2 \sigma_u^2 \left(\frac{1}{K \sigma_f^2 + \sigma_u^2} - \frac{1}{C \sigma_f^2 + \sigma_u^2}\right).
+$$ {#eq-ch10-factor-gap}
+In particular, as panel width $C \to \infty$, cross-sectional conditioning recovers the latent factor $\mathbf{f}_t$ at rate $O(1/C)$, whereas univariate CI suffers the strictly positive asymptotic floor $(\phi_f - \phi_u)^2 \frac{K \sigma_f^2 \sigma_u^2}{K \sigma_f^2 + \sigma_u^2} > 0$.
+:::
+
+::: {.proof}
+Because $(\boldsymbol{\xi}_{t+1}, \boldsymbol{\zeta}_{t+1})$ are independent of the history at time $t$, the predictable signal for channel $c$ is
+$$
+\begin{aligned}
+\mu_{t,c} := \mathbb{E}[x_{t+1,c} \mid \mathbf{f}_t, \mathbf{u}_t]
+&= \phi_f \boldsymbol{\lambda}_c^\top \mathbf{f}_t + \phi_u u_{t,c} \\
+&= \phi_u x_{t,c} + (\phi_f - \phi_u) \boldsymbol{\lambda}_c^\top \mathbf{f}_t,
+\end{aligned}
+$$
+where the second equality substitutes $u_{t,c} = x_{t,c} - \boldsymbol{\lambda}_c^\top \mathbf{f}_t$. For any conditioning $\sigma$-algebra $\mathcal{G}$ containing $x_{t,c}$, the term $\phi_u x_{t,c}$ is $\mathcal{G}$-measurable, so the excess conditional MSE over the full-information oracle $(\mathbf{f}_t, \mathbf{u}_t)$ is simply
+$$
+\mathbb{E}\left[(\mu_{t,c} - \mathbb{E}[\mu_{t,c} \mid \mathcal{G}])^2\right]
+= (\phi_f - \phi_u)^2 \operatorname{Var}\left(\boldsymbol{\lambda}_c^\top \mathbf{f}_t \mid \mathcal{G}\right).
+$$
+When $\mathcal{G} = \sigma(x_{t,c})$ (univariate CI oracle), $x_{t,c} = \boldsymbol{\lambda}_c^\top \mathbf{f}_t + u_{t,c}$ is a sum of two independent zero-mean Gaussians with variances $K \sigma_f^2$ and $\sigma_u^2$, giving posterior variance
+$$
+\operatorname{Var}(\boldsymbol{\lambda}_c^\top \mathbf{f}_t \mid x_{t,c})
+= K \sigma_f^2 - \frac{(K \sigma_f^2)^2}{K \sigma_f^2 + \sigma_u^2}
+= \frac{K \sigma_f^2 \sigma_u^2}{K \sigma_f^2 + \sigma_u^2}.
+$$
+When $\mathcal{G} = \sigma(\mathbf{x}_t)$ (cross-sectional oracle), the Gaussian posterior precision of $\mathbf{f}_t$ given $\mathbf{x}_t = \boldsymbol{\Lambda}\mathbf{f}_t + \mathbf{u}_t$ is
+$$
+\operatorname{Cov}(\mathbf{f}_t \mid \mathbf{x}_t)^{-1}
+= \sigma_f^{-2}\mathbf{I}_K + \sigma_u^{-2} \boldsymbol{\Lambda}^\top \boldsymbol{\Lambda}
+= \left(\sigma_f^{-2} + C \sigma_u^{-2}\right)\mathbf{I}_K,
+$$
+using $\boldsymbol{\Lambda}^\top \boldsymbol{\Lambda} = C \mathbf{I}_K$. Hence $\operatorname{Var}(\boldsymbol{\lambda}_c^\top \mathbf{f}_t \mid \mathbf{x}_t) = \|\boldsymbol{\lambda}_c\|_2^2 \frac{\sigma_f^2 \sigma_u^2}{C \sigma_f^2 + \sigma_u^2} = \frac{K \sigma_f^2 \sigma_u^2}{C \sigma_f^2 + \sigma_u^2}$. Subtracting the two conditional variances yields @eq-ch10-factor-gap.
+:::
+
+@prp-ch10-factor-bias pinpoints why pure Channel Independence cannot serve as a universal architecture for coupled panels: observing channel $c$ alone confounds the persistent common factor $\mathbf{f}_t$ with the transient idiosyncratic component $u_{t,c}$ (an errors-in-variables attenuation that does not vanish with $T$). Cross-sectional aggregation across $C$ channels averages away idiosyncratic noise at rate $1/C$ and identifies the $K$-dimensional factor state immediately at every time step $t$. Moreover, estimating a rank-$K$ cross-sectional transition $\boldsymbol{\Psi}_\ell = \mathbf{U}_\ell \mathbf{V}_\ell^\top$ ($\mathbf{U}_\ell, \mathbf{V}_\ell \in \mathbb{R}^{C \times K}$) requires only $r K(2C - K)$ total parameters—$O(rK)$ degrees of freedom per channel rather than $O(rC)$. As plotted by the dash-dotted teal curve in @fig-ch10-risk(b), a structured low-rank cross-sectional mixer escapes both the $O(C^2)$ variance explosion of full early mixing and the irreducible bias floor of Channel Independence.
+
+## Cross Variate Mixing {#sec-ch10-mixing}
+
+Moving beyond Channel Independence without relapsing into $O(C^2)$ overfitting or quartic space-time compute requires structuring how information flows along the temporal axis ($T$ or $N_p$) and the variate axis ($C$). Naive **early channel mixing** projects all $C$ raw variates into a single residual vector $\mathbf{u}_t = \mathbf{W}_{\mathrm{in}} \mathbf{x}_t \in \mathbb{R}^d$ at layer $0$ before applying a temporal sequence model. That design suffers three fatal defects for foundation modeling: the projection matrix $\mathbf{W}_{\mathrm{in}} \in \mathbb{R}^{d \times C}$ hard-codes the training channel count $C$ (making zero-shot transfer to a panel with $C' \ne C$ impossible), breaks $S_C$ permutation equivariance, and entangles heterogeneous channel scales prior to temporal filtering. Conversely, naive **joint space-time self-attention** over all $N_p C$ flattened patches preserves equivariance but incurs $O(N_p^2 C^2 d)$ compute and $O(N_p^2 C^2)$ attention memory per layer. Three architectural mechanisms resolve these defects along distinct structural axes, summarized visually in @fig-ch10-topologies.
+
+![Tensor-axis comparison of four multivariate panel topologies. (a) Channel Independence folds $C$ into the batch axis and applies one shared temporal operator with zero cross-row interaction. (b) Early Channel-Mixing collapses axis $C$ via a fixed $\mathbf{W}_{\mathrm{in}} \in \mathbb{R}^{d \times C}$ prior to temporal modeling, sacrificing $S_C$ equivariance and incurring $O(C^2)$ overfitting. (c) Inverted Attention embeds each channel's entire lookback $T$ into one variate token and attends along axis $C$. (d) Factorized Space-Time preserves the 4D grid $\mathbb{R}^{B \times N_p \times C \times d}$ by alternating a causal Part II temporal operator along $N_p$ with synchronous cross-sectional attention along $C$.](../figures/ch10/fig10_01_panel_topologies){#fig-ch10-topologies width="96%"}
+
+### Inverted Variate Attention {#sec-ch10-inverted}
+
+Inverted Transformers (iTransformer [@liu2024itransformer]) resolve the entanglement and $S_C$-equivariance defects of early channel mixing by transposing the semantic roles of the attention and feed-forward sublayers. Rather than embedding the cross-section $\mathbf{x}_t \in \mathbb{R}^C$ at step $t$ into a temporal token, each variate's entire lookback window $\mathbf{x}_{1:T, c} \in \mathbb{R}^T$ is projected independently through a shared temporal encoder $\psi_{\mathrm{enc}}: \mathbb{R}^T \to \mathbb{R}^d$ into a single **variate token**:
+$$
+\mathbf{h}_c^{(0)} = \psi_{\mathrm{enc}}(\mathbf{x}_{1:T, c}) \in \mathbb{R}^d, \qquad \mathbf{H}^{(0)} = \left[\mathbf{h}_1^{(0)}, \dots, \mathbf{h}_C^{(0)}\right]^\top \in \mathbb{R}^{C \times d}.
+$$ {#eq-ch10-itrans-emb}
+Each block $\ell = 1, \dots, L$ then performs multi-head self-attention along the **variate axis** $C$ and applies the feed-forward network independently to each variate's $d$-dimensional temporal summary:
+$$
+\begin{aligned}
+\widetilde{\mathbf{H}}^{(\ell)} &= \mathbf{H}^{(\ell-1)} + \operatorname{MHA}_C\left(\operatorname{RMSNorm}(\mathbf{H}^{(\ell-1)})\right), \\
+\mathbf{H}^{(\ell)} &= \widetilde{\mathbf{H}}^{(\ell)} + \operatorname{FFN}\left(\operatorname{RMSNorm}(\widetilde{\mathbf{H}}^{(\ell)})\right),
+\end{aligned}
+$$ {#eq-ch10-itrans-layer}
+followed by a shared linear readout $\mathbf{W}_{\mathrm{out}} \in \mathbb{R}^{H \times d}$ mapping $\mathbf{h}_c^{(L)} \mapsto \widehat{\mathbf{y}}_{1:H, c}$. Because $\psi_{\mathrm{enc}}$, $\operatorname{FFN}$, and $\mathbf{W}_{\mathrm{out}}$ act row-wise identically and unmasked self-attention $\operatorname{MHA}_C$ has no variate-index positional encoding, every sublayer commutes with left-multiplication by any permutation matrix $\mathbf{P} \in S_C$:
+$$
+\begin{aligned}
+\operatorname{MHA}_C(\mathbf{P}\mathbf{H})
+&= \operatorname{softmax}\left(\frac{\mathbf{P}\mathbf{Q}_C \mathbf{K}_C^\top \mathbf{P}^\top}{\sqrt{d_k}}\right) \mathbf{P}\mathbf{V}_C \\
+&= \mathbf{P} \operatorname{MHA}_C(\mathbf{H}),
+\end{aligned}
+$$ {#eq-ch10-mha-equiv}
+proving exact $S_C$ permutation equivariance and decoupling parameter count entirely from $C$. Moreover, the $C \times C$ attention matrix $\mathbf{A}_C = \operatorname{softmax}(\mathbf{Q}_C \mathbf{K}_C^\top / \sqrt{d_k})$ forms a data-dependent cross-sectional operator capable of extracting common factors dynamically across subsets of channels without memorizing a static $C \times C$ matrix.
+
+Inverted Attention introduces two steep structural costs and breaks down in streaming foundation settings. First, compressing the entire temporal axis $1:T$ into a single fixed-width embedding $\mathbf{h}_c^{(0)}$ via $\psi_{\mathrm{enc}}: \mathbb{R}^T \to \mathbb{R}^d$ hard-codes the lookback length $T$ into layer $0$ and collapses all intra-window temporal structure into one static summary before any cross-variate interaction occurs. Consequently, Inverted Attention **cannot operate as a strictly causal step-by-step streaming model**: generating causal forecasts at every step $t = 1, \dots, T$ in a single forward pass is impossible because $\mathbf{h}_c^{(0)}$ mixes future and past observations inside $1:T$, forcing $O(T)$ separate sliding-window evaluations during training or streaming inference. Second, when cross-sectional coupling is time-varying or lag-specific—for example, a transient regime shift in which sensor $c'$ leads sensor $c$ by two steps during an impulse burst but decouples afterward—a single static $C \times C$ attention map over the entire lookback blurs the localized cross-channel event. Third, dense attention along $C$ scales as $O(C^2 d)$ per layer, which becomes prohibitive once panel width reaches several thousand entities.
+
+### Factorized Space Time Blocks {#sec-ch10-factorized}
+
+Factorized axial space-time blocks eliminate both the non-streaming bottleneck of Inverted Attention and the $O(N_p^2 C^2 d)$ explosion of joint space-time attention by retaining the full four-dimensional panel representation $\boldsymbol{\mathsf{U}}^{(\ell)} \in \mathbb{R}^{B \times N_p \times C \times d}$ (or $[B, T, C, d]$ at raw resolution) and alternating two specialized 1D operators inside each layer $\ell$: a **strictly causal temporal operator** along axis $N_p$ and a **synchronous cross-sectional operator** along axis $C$.
+
+Specifically, let $\mathcal{T}_{\mathrm{temp}}^{(\ell)}$ denote any Part II causal sequence operator—such as chunkwise Gated DeltaNet [@yang2025gateddeltanet] (@sec-ch06 and @sec-ch09) or Mamba-2 SSD [@dao2024mamba2] (@sec-ch05)—applied independently across the $C$ channels by folding axis $C$ into the batch dimension ($[B, N_p, C, d] \to [B \cdot C, N_p, d]$). For Gated DeltaNet, each channel $c$ and head maintains its own recurrent matrix state $\mathbf{S}_{p,c} \in \mathbb{R}^{d_v \times d_k}$ evolving along patch index $p = 1, \dots, N_p$:
+$$
+\begin{aligned}
+\mathbf{S}_{p,c} &= \alpha_{p,c} \mathbf{S}_{p-1,c}\left(\mathbf{I}_{d_k} - \beta_{p,c} \mathbf{k}_{p,c} \mathbf{k}_{p,c}^\top\right) + \beta_{p,c} \mathbf{v}_{p,c} \mathbf{k}_{p,c}^\top, \\
+\mathbf{o}_{p,c} &= \mathbf{S}_{p,c} \mathbf{q}_{p,c},
+\end{aligned}
+$$ {#eq-ch10-factorized-gdn}
+where $\|\mathbf{k}_{p,c}\|_2 = 1$, $\alpha_{p,c} \in (0, 1)$, and $\beta_{p,c} \in (0, 2)$. Next, the tensor is reshaped to $[B \cdot N_p, C, d]$ so that multi-head cross-sectional attention $\operatorname{MHA}_C^{(\ell)}$ mixes across the $C$ channels at each **fixed** causal step $p$ independently, modulated by a zero-initialized residual gate $\boldsymbol{\gamma}_{\mathrm{cross}}^{(\ell)} \in \mathbb{R}^d$ (matching the stability discipline of @sec-ch08):
+$$
+\begin{aligned}
+\mathbf{U}_{:,c}^{(\ell, 1)} &= \mathbf{U}_{:,c}^{(\ell-1)} + \mathcal{T}_{\mathrm{temp}}^{(\ell)}\left(\operatorname{RMSNorm}(\mathbf{U}_{:,c}^{(\ell-1)})\right), \\
+\mathbf{U}_{p,:}^{(\ell, 2)} &= \mathbf{U}_{p,:}^{(\ell, 1)} + \boldsymbol{\gamma}_{\mathrm{cross}}^{(\ell)} \odot \operatorname{MHA}_C^{(\ell)}\left(\operatorname{RMSNorm}(\mathbf{U}_{p,:}^{(\ell, 1)}); \boldsymbol{\omega}_{p,:}\right), \\
+\mathbf{U}_{p,c}^{(\ell)} &= \mathbf{U}_{p,c}^{(\ell, 2)} + \operatorname{FFN}^{(\ell)}\left(\operatorname{RMSNorm}(\mathbf{U}_{p,c}^{(\ell, 2)})\right),
+\end{aligned}
+$$ {#eq-ch10-factorized-block}
+where $\boldsymbol{\omega}_{p,:} \in \{0, 1\}^C$ is a binary channel-validity mask preventing attention to halted or padded variates at step $p$. Initializing $\boldsymbol{\gamma}_{\mathrm{cross}}^{(\ell)} = \mathbf{0}$ starts the entire network as a strictly Channel-Independent backbone, allowing gradient descent to activate cross-sectional coupling only where the data supports $\mathrm{SNR}_{\mathrm{cross}}$ above the variance threshold of @cor-ch10-crossover.
+
+::: {#prp-ch10-factorized-causality}
+### Strict Causality and Multi-Lag Coupling of Factorized Stacks
+Let a synchronous $C$-variate panel satisfy $\tau^{\mathrm{avail}}(p, c) = \tau_p$ for all $c \in \{1, \dots, C\}$ with $\tau_1 < \dots < \tau_{N_p}$. Then an $L$-layer Factorized Space-Time stack defined by @eq-ch10-factorized-block satisfies:
+
+1. **Exact block-lower-triangular causality**: for every layer $\ell \in \{1, \dots, L\}$, every pair of channels $c, c' \in \{1, \dots, C\}$, and every $s > p$,
+   $$
+   \frac{\partial \mathbf{U}_{p, c}^{(\ell)}}{\partial \mathbf{x}_{s, c'}} = \mathbf{0}.
+   $$ {#eq-ch10-block-causality}
+2. **Multi-lag cross-sectional reachability**: for depth $L \ge 2$, the output $\mathbf{U}_{p, c}^{(L)}$ depends on arbitrary lagged cross-channel pairs $\mathbf{x}_{s, c'}$ ($s \le p$, $c' \ne c$) with lag-specific weights, even though each cross-sectional sublayer operates strictly synchronously at equal time index $s$.
+:::
+
+::: {.proof}
+We induct on layer $\ell$. At $\ell = 0$, $\mathbf{U}_{p,c}^{(0)}$ is formed causally from channel $c$ up to $\tau_p$, so $\partial \mathbf{U}_{p,c}^{(0)} / \partial \mathbf{x}_{s,c'} = \mathbf{0}$ for $s > p$. Assuming the property holds at layer $\ell - 1$, the temporal sublayer $\mathcal{T}_{\mathrm{temp}}^{(\ell)}$ is strictly causal along $p$ and acts independently per channel $c$, so $\mathbf{U}_{p,c}^{(\ell, 1)}$ depends solely on $\{\mathbf{U}_{j,c}^{(\ell-1)}\}_{j \le p}$ and thus on $\{\mathbf{x}_{j,c'}\}_{j \le p}$. The cross-sectional sublayer $\operatorname{MHA}_C^{(\ell)}$ at step $p$ combines only $\{\mathbf{U}_{p, c''}^{(\ell, 1)}\}_{c''=1}^C$ at the identical index $p$; by the chain rule,
+$$
+\frac{\partial \mathbf{U}_{p, c}^{(\ell, 2)}}{\partial \mathbf{x}_{s, c'}}
+= \sum_{c''=1}^C \frac{\partial \mathbf{U}_{p, c}^{(\ell, 2)}}{\partial \mathbf{U}_{p, c''}^{(\ell, 1)}} \frac{\partial \mathbf{U}_{p, c''}^{(\ell, 1)}}{\partial \mathbf{x}_{s, c'}}
+= \mathbf{0} \qquad \forall s > p.
+$$
+The pointwise FFN preserves this zero pattern, completing the induction for part 1. For part 2, layer $1$'s synchronous cross-sectional sublayer injects information from $\mathbf{x}_{s, c'}$ into channel $c$'s intermediate representation $\mathbf{U}_{s, c}^{(1)}$ at time $s$; layer $2$'s temporal operator $\mathcal{T}_{\mathrm{temp}}^{(2)}$ then propagates $\mathbf{U}_{s, c}^{(1)}$ forward across arbitrary lag $p - s \ge 0$ into $\mathbf{U}_{p, c}^{(2)}$ via its recurrent state $\mathbf{S}_{p,c}^{(2)}$.
+:::
+
+When panel width $C$ grows into the thousands, replacing dense $O(N_p C^2 d)$ cross-sectional attention in @eq-ch10-factorized-block with **Bottleneck Factor Cross-Attention** lowers cross-sectional complexity to linear in $C$ while directly operationalizing the low-rank factor model of @prp-ch10-factor-bias. Introducing $K_{\mathrm{lat}} \ll C$ learnable latent factor prototypes $\mathbf{Z}_{\mathrm{lat}}^{(\ell)} \in \mathbb{R}^{K_{\mathrm{lat}} \times d}$, each synchronous slice executes a two-step cross-attention contraction (with arguments ordered as query, key, value):
+$$
+\begin{aligned}
+\widehat{\mathbf{F}}_p^{(\ell)} &= \operatorname{CrossAttn}\left(\mathbf{Z}_{\mathrm{lat}}^{(\ell)},\; \mathbf{U}_{p,:}^{(\ell, 1)},\; \mathbf{U}_{p,:}^{(\ell, 1)};\; \boldsymbol{\omega}_{p,:}\right) \in \mathbb{R}^{K_{\mathrm{lat}} \times d}, \\
+\Delta \mathbf{U}_{p,:}^{(\ell, 2)} &= \operatorname{CrossAttn}\left(\mathbf{U}_{p,:}^{(\ell, 1)},\; \widehat{\mathbf{F}}_p^{(\ell)},\; \widehat{\mathbf{F}}_p^{(\ell)}\right) \in \mathbb{R}^{C \times d}.
+\end{aligned}
+$$ {#eq-ch10-bottleneck-attn}
+The first contraction extracts $K_{\mathrm{lat}}$ nonlinear panel-wide factor summaries in $O(C K_{\mathrm{lat}} d)$ FLOPs; the second broadcasts factor loadings back to all $C$ channels in $O(C K_{\mathrm{lat}} d)$ FLOPs, preserving exact $S_C$ equivariance and cutting per-layer memory from $O(N_p C^2)$ to $O(N_p C K_{\mathrm{lat}})$. Notice that cross-sectional attention can also be placed sparsely—for instance at every $k$-th layer ($k \in \{2, 4\}$)—matching the hybrid interleaving economics of @sec-ch08.
+
+The following concise PyTorch-style listing makes the exact tensor reshapes, chunkwise Gated DeltaNet call (@sec-ch09), and validity-masked cross-sectional attention concrete:
+
+```python
+def factorized_spacetime_block(
+    u: Tensor,           # [B, N_p, C, d]   4D panel activations
+    valid_mask: Tensor,  # [B, N_p, C]      1 if channel active/valid, 0 if halted/pad
+    params: BlockParams, # projections, RMSNorm weights, zero-init gamma_cross [d]
+    B_c: int = 64,       # chunk length for hardware-efficient Gated DeltaNet
+) -> Tensor:             # [B, N_p, C, d]
+    B, N_p, C, d = u.shape
+    n_h, d_k = params.n_h, d // params.n_h
+
+    # 1. Strictly causal temporal sublayer along axis N_p (independent across C)
+    h = rms_norm(u, params.norm_temp)                    # [B, N_p, C, d]
+    h_t = h.transpose(1, 2).reshape(B * C, N_p, d)       # [B*C, N_p, d]
+    q, k, v, alpha, beta = project_gdn_inputs(h_t, params.gdn_proj)
+    # q, k, v: [B*C, n_h, N_p, d_k];  alpha, beta: [B*C, n_h, N_p]
+    k = l2_normalize(k, dim=-1)                          # unit-norm keys for delta rule
+    o_t = chunkwise_gated_deltanet(q, k, v, alpha, beta, chunk_size=B_c)
+    o_t = o_t.transpose(1, 2).reshape(B, C, N_p, d).transpose(1, 2)  # [B, N_p, C, d]
+    u = u + o_t @ params.W_o_temp                        # [B, N_p, C, d]
+
+    # 2. Synchronous cross-sectional attention along axis C at each step p
+    h = rms_norm(u, params.norm_cross).reshape(B * N_p, C, d)        # [B*N_p, C, d]
+    Q = (h @ params.W_q_c).view(B * N_p, C, n_h, d_k).transpose(1, 2)  # [B*N_p, n_h, C, d_k]
+    K = (h @ params.W_k_c).view(B * N_p, C, n_h, d_k).transpose(1, 2)
+    V = (h @ params.W_v_c).view(B * N_p, C, n_h, d_k).transpose(1, 2)
+    Q, K = rms_norm(Q, params.qk_q), rms_norm(K, params.qk_k)          # QK-Norm stability
+
+    scores = (Q @ K.transpose(-1, -2)) * (d_k ** -0.5)   # [B*N_p, n_h, C, C]
+    key_ok = valid_mask.reshape(B * N_p, 1, 1, C)        # broadcast across heads & queries
+    # Preserve self-loop when a channel is isolated or all peers are halted (no NaN)
+    eye = torch.eye(C, device=u.device, dtype=torch.bool).view(1, 1, C, C)
+    scores = scores.masked_fill(~(key_ok.bool() | eye), float("-inf"))
+    attn = torch.softmax(scores, dim=-1)                 # [B*N_p, n_h, C, C]
+    o_c = (attn @ V).transpose(1, 2).reshape(B, N_p, C, d)
+    u = u + params.gamma_cross * (o_c @ params.W_o_c)    # zero-initialized residual gate
+
+    # 3. Pointwise channel-and-time shared FFN
+    u = u + swiglu_ffn(rms_norm(u, params.norm_ffn), params.ffn)
+    return u                                             # [B, N_p, C, d]
+```
+
+Despite its clean computational profile—linear $O(N_p C d^2)$ along time, constant $O(C n_h d_v d_k)$ streaming state independent of $T$, and exact causality—Factorized Space-Time carries two concrete operational trade-offs and failure regimes. First, maintaining the 4D activation tensor $[B, N_p, C, d]$ across layers scales activation memory proportionally to $C$, and training batches of heterogeneous panels with wildly different $C_i$ requires either padding to $C_{\max}$ or dynamic grouping by channel width. Second, and more fundamentally, **synchronous cross-sectional mixing assumes aligned observation clocks**: at streaming inference step $p$, the cross-sectional layer stalls until all $C$ channels have reported at $\tau_p$. On ragged or asynchronous panels where different sensors report on incompatible schedules, forcing alignment onto a common integer index $p$ either degrades latency or introduces subtle cross-entity lookahead leakage, a defect analyzed rigorously in @sec-ch10-asynchronous. Third, stacking many unregularized cross-sectional attention layers without residual scaling or QK-Norm [@dehghani2023qknorm] induces **cross-sectional oversmoothing**, driving distinct variate representations toward a rank-1 panel mean and erasing idiosyncratic temporal dynamics.
+
+### Any Variate Attention {#sec-ch10-any-variate}
+
+Any-Variate Attention, introduced in Moirai [@woo2024moirai], addresses the exact geometric constraint that limits Factorized Space-Time on multi-domain corpora: real foundation-model pre-training datasets combine univariate streams ($C_s = 1$), low-dimensional physical systems ($C_s \in [2, 20]$), and wide spatial networks ($C_s > 100$) with different patch counts $N_{p,s}$ and sampling frequencies inside the same gradient step. Rather than padding every panel into a wasteful 4D rectangle $[B, N_{p,\max}, C_{\max}, d]$, Any-Variate Attention flattens each panel's $C_s \times N_{p,s}$ patches into a 1D token sequence of length $M_s = C_s N_{p,s}$ and **packs** multiple heterogeneous panels back-to-back into a fixed hardware context buffer of length $L_{\mathrm{pack}}$ with zero padding waste (@fig-ch10-packing).
+
+![Sequence packing and block-diagonal causal Any-Variate Attention. Heterogeneous panels with differing variate counts and patch horizons ($C_1 = 3, N_{p,1} = 3$ and $C_2 = 2, N_{p,2} = 2$) are flattened into a contiguous buffer of length $L_{\mathrm{pack}} = 13$ accompanied by panel, variate, and temporal metadata coordinates. Block-diagonal panel isolation prevents cross-sample leakage, wall-clock causality masks future keys, and the binary variate-identity bias separates same-channel temporal edges ($u^{(h)}$) from cross-channel edges ($v^{(h)}$) while preserving exact $S_C$ permutation equivariance.](../figures/ch10/fig10_02_any_variate_packing){#fig-ch10-packing width="95%"}
+
+Each packed token $a \in \{1, \dots, L_{\mathrm{pack}}\}$ carries three metadata coordinates: its panel identifier $s(a)$, its variate identifier $c(a) \in \{1, \dots, C_{s(a)}\}$, and its temporal coordinate $t(a)$ (or physical wall-clock availability timestamp $\tau^{\mathrm{avail}}(a)$). For attention head $h \in \{1, \dots, n_h\}$, the unnormalized attention logit between query token $a$ and key token $b$ applies Rotary Position Embeddings $\mathbf{R}_{t}$ [@su2024roformer] (@sec-ch03) along the temporal coordinate and adds a **learnable binary variate-identity bias** $(u^{(h)}, v^{(h)}) \in \mathbb{R}^2$:
+$$
+\begin{aligned}
+E_{ab}^{(h)}
+&= \frac{(\mathbf{R}_{t(a)} \mathbf{q}_a^{(h)})^\top (\mathbf{R}_{t(b)} \mathbf{k}_b^{(h)})}{\sqrt{d_k}} + \log M_{ab}^{\mathrm{panel}} \\
+&\quad {} + u^{(h)} \mathbb{I}[c(a) = c(b)] + v^{(h)} \mathbb{I}[c(a) \ne c(b)],
+\end{aligned}
+$$ {#eq-ch10-any-variate}
+where $\log 0 := -\infty$ and the strictly causal packed mask is
+$$
+M_{ab}^{\mathrm{panel}} = \mathbb{I}[s(a) = s(b)] \cdot \mathbb{I}[\tau^{\mathrm{avail}}(b) \le \tau^{\mathrm{query}}(a)].
+$$ {#eq-ch10-any-variate-mask}
+(In Moirai's original masked-encoder pre-training [@woo2024moirai], attention is bidirectional across historical context tokens and restricted over forecast target patches; enforcing @eq-ch10-any-variate-mask adapts the operator cleanly to strictly causal next-patch pre-training and online streaming.)
+
+Because @eq-ch10-any-variate depends on the variate identifiers $c(a)$ and $c(b)$ exclusively through the equality indicator $\mathbb{I}[c(a) = c(b)]$, relabeling channels by any permutation $\pi \in S_{C_s}$ leaves every logit $E_{ab}^{(h)}$ invariant and every output equivariant—requiring zero learned channel-ID embeddings. Furthermore, because every patch token carries its own continuous or discrete timestamp independently of a rigid rectangular grid, Any-Variate Attention handles **asynchronous reporting and mixed patch frequencies natively** inside a single unified kernel (accelerated via variable-length block-diagonal FlashAttention [@dao2024flashattention2]).
+
+The new computational cost of Any-Variate Attention is severe: flattening multiplies sequence length to $M_s = C_s N_{p,s}$, making per-panel attention complexity $O(C_s^2 N_{p,s}^2 d)$ and KV-cache memory $O(C_s N_{p,s} n_h d_k)$. On a panel with $C_s = 128$ channels and $N_{p,s} = 128$ patches, a single sample consumes $16{,}384$ tokens before packing even begins. To stay within a fixed hardware token budget $L_{\mathrm{pack}}$, training pipelines must randomly subsample a subset of $C_{\mathrm{sub}} \ll C_s$ variates per step [@woo2024moirai]. That subsampling introduces two concrete failure regimes. First, by @prp-ch10-factor-bias, subsampling $C_{\mathrm{sub}}$ channels degrades cross-sectional factor precision from $O(1/C_s)$ to $O(1/C_{\mathrm{sub}})$ and creates a **cardinality distribution shift** whenever deployment evaluates all $C_s$ channels simultaneously. Second, the binary variate bias $u^{(h)} \mathbb{I}[c(a) = c(b)] + v^{(h)} \mathbb{I}[c(a) \ne c(b)]$ assigns an identical structural prior to every cross-channel pair $c(a) \ne c(b)$, providing no inductive bias for spatial locality, graph topology, or sparse pairwise coupling; under low SNR, content-based dot products $\mathbf{q}_a^\top \mathbf{k}_b$ struggle to separate genuinely coupled pairs from $C_s - 2$ noisy decoys, causing attention dilution identical to the long-context noise dilution of @sec-ch03.
+
+### Complexity and Equivariance Comparison {#sec-ch10-comparison}
+
+@tbl-ch10-panel-operators consolidates all five multivariate panel topologies in canonical notation, contrasting per-layer compute, online streaming state footprint at step $T$, cross-variate permutation equivariance, step-level causality, zero-shot transfer to new channel counts $C' \ne C$, and native asynchronous clock handling.
+
+| Topology (Examples) | Compute / Layer (FLOPs) | Streaming State / KV | $S_C$ Equiv. | Step Causal | Zero-Shot $C'$ | Async Clocks |
+|---|---|---|---|---|---|---|
+| Channel-Independent (PatchTST, TimesFM, Chronos) | $O(C N_p d^2)$ / $O(C N_p^2 d)$ | $O(C n_h d_v d_k)$ / $O(C N_p n_h d_k)$ | Yes | Yes | Yes | Yes (per $c$) |
+| Early Mixing ($\mathbf{W}_{\mathrm{in}} \in \mathbb{R}^{d \times C}$ + Attn / GDN) | $O(T C d + T^2 d)$ / $O(T C d + T d^2)$ | $O(T n_h d_k)$ / $O(n_h d_v d_k)$ | No | Yes | No | No |
+| Inverted Attention (iTransformer) | $O(C T d + C^2 d + C d^2)$ | Window $O(C T)$ | Yes | No (window) | Yes | No |
+| Factorized Space-Time (GDN + Dense / Bottleneck $\operatorname{MHA}_C$) | $O(N_p C d^2 + N_p C^2 d)$ / $O(N_p C(d^2 + K_{\mathrm{lat}} d))$ | $O(C n_h d_v d_k)$ | Yes | Yes | Yes | No (sync) |
+| Any-Variate Attention (Causal Moirai) | $O(C^2 N_p^2 d + C N_p d^2)$ | $O(C N_p n_h d_k)$ | Yes | Yes (masked) | Yes | Yes (wall-clock) |
+
+: Canonical structural comparison of multivariate panel topologies across compute, streaming memory, symmetry, causality, and panel-heterogeneity properties. For Bottleneck Factor Cross-Attention, $K_{\mathrm{lat}} \ll C$ denotes the latent factor count. {#tbl-ch10-panel-operators}
+
+No single row dominates every column of @tbl-ch10-panel-operators. Channel Independence minimizes overfitting under low SNR and low $T$ (@cor-ch10-crossover) while paying zero cross-sectional compute, yet hits an immovable floor whenever common factors or lead-lag links matter (@prp-ch10-factor-bias). Factorized Space-Time with a linear-time Part II temporal backbone (Gated DeltaNet or Mamba-2) and Bottleneck Factor Cross-Attention achieves linear complexity in **both** $N_p$ and $C$ with constant-in-$T$ streaming memory, making it the natural workhorse for large synchronous streaming panels. Any-Variate Attention sacrifices asymptotic efficiency on wide panels ($O(C^2 N_p^2 d)$) in exchange for exact handling of variable-cardinality, mixed-frequency, and asynchronous patches inside one packed attention kernel.
+
+## Entity and Covariate Conditioning {#sec-ch10-conditioning}
+
+Pooling $N$ heterogeneous streams into a shared backbone reduces estimation variance only if the heterogeneity bias $\bar{\nu}_\delta^2$ in @thm-ch10-ci-cm-risk remains controlled. In multi-domain foundation corpora, different entities differ systematically in physical modality, sampling period $\Delta \tau_c$, measurement scale, spatial location, and known external forcing. Let $\mathbf{e}_c \in \mathbb{R}^{d_e}$ denote a **static entity descriptor** summarizing time-invariant metadata of channel $c$ (for example, $\log \Delta \tau_c$, Fourier-encoded spatial coordinates [@tancik2020fourier], sensor-type attributes, or hierarchical group embeddings), and let $\mathbf{z}_{t,c}^{\mathrm{ex}} \in \mathbb{R}^{d_{\mathrm{ex}}}$ denote **known exogenous covariates** available at time $t$ (deterministic calendar harmonics, scheduled maintenance or control setpoints, or external forcing sequences known up to horizon $t + H$).
+
+Injecting $(\mathbf{e}_c, \mathbf{z}_{t,c}^{\mathrm{ex}})$ solely by concatenating them to the raw input $[\mathbf{x}_{t,c}; \mathbf{e}_c; \mathbf{z}_{t,c}^{\mathrm{ex}}]$ at layer $0$ suffers two algebraic pathologies. First, causal instance normalization (@sec-ch02; RevIN [@kim2022revin]) removes static level and scale from $\mathbf{x}_{1:t, c}$, while deep pre-normalization layers attenuate static additive biases added once at the input. Second, additive input concatenation cannot multiplicatively rescale internal feature gains or adapt the effective decay timescales of a shared temporal recurrence across sampling frequencies. Three structured conditioning mechanisms overcome these defects with distinct mathematical behaviors.
+
+### Affine Feature Modulation {#sec-ch10-film-adaln}
+
+Feature-wise Linear Modulation (FiLM [@perez2018film]) and Adaptive Layer Normalization with zero-initialized gating (AdaLN-Zero [@peebles2023dit]) inject conditioning continuously into every layer $\ell = 1, \dots, L$ via learned affine transformations of the residual stream. Let $\mathbf{c}_{t,c} = \psi_{\mathrm{cond}}(\mathbf{e}_c, \mathbf{z}_{t,c}^{\mathrm{ex}}) \in \mathbb{R}^{d_{\mathrm{cond}}}$ denote a shared conditioning representation produced by a lightweight MLP. Under **FiLM**, layer $\ell$ maps $\mathbf{c}_{t,c} \mapsto (\boldsymbol{\gamma}^{(\ell)}, \boldsymbol{\beta}^{(\ell)}) \in \mathbb{R}^d \times \mathbb{R}^d$ and modulates hidden activations elementwise:
+$$
+\operatorname{FiLM}\left(\mathbf{u}_{t,c}^{(\ell)}; \mathbf{c}_{t,c}\right) = \left(\mathbf{1}_d + \boldsymbol{\gamma}^{(\ell)}(\mathbf{c}_{t,c})\right) \odot \mathbf{u}_{t,c}^{(\ell)} + \boldsymbol{\beta}^{(\ell)}(\mathbf{c}_{t,c}).
+$$ {#eq-ch10-film}
+**AdaLN-Zero** [@peebles2023dit] fuses this affine modulation directly with pre-normalization and adds a conditioning-dependent residual branch gate $\boldsymbol{\zeta}^{(\ell)}(\mathbf{c}_{t,c}) \in \mathbb{R}^d$ (denoted $\alpha$ in @peebles2023dit, renamed $\boldsymbol{\zeta}$ here to prevent collision with recurrent decay $\alpha_t$):
+$$
+\begin{aligned}
+\tilde{\mathbf{u}}_{t,c}^{(\ell)} &= \left(\mathbf{1}_d + \boldsymbol{\gamma}^{(\ell)}(\mathbf{c}_{t,c})\right) \odot \operatorname{RMSNorm}\left(\mathbf{u}_{t,c}^{(\ell-1)}\right) + \boldsymbol{\beta}^{(\ell)}(\mathbf{c}_{t,c}), \\
+\mathbf{u}_{t,c}^{(\ell)} &= \mathbf{u}_{t,c}^{(\ell-1)} + \boldsymbol{\zeta}^{(\ell)}(\mathbf{c}_{t,c}) \odot \mathcal{F}^{(\ell)}\left(\tilde{\mathbf{u}}_{t,c}^{(\ell)}\right),
+\end{aligned}
+$$ {#eq-ch10-adaln-zero}
+where $\mathcal{F}^{(\ell)}$ is a temporal, cross-sectional, or FFN sublayer, and the final projection weights generating $(\boldsymbol{\gamma}^{(\ell)}, \boldsymbol{\beta}^{(\ell)}, \boldsymbol{\zeta}^{(\ell)})$ are initialized strictly to zero. At initialization, $\tilde{\mathbf{u}}_{t,c}^{(\ell)} = \operatorname{RMSNorm}(\mathbf{u}_{t,c}^{(\ell-1)})$ and $\mathbf{u}_{t,c}^{(\ell)} = \mathbf{u}_{t,c}^{(\ell-1)}$, guaranteeing unit-gain residual signal propagation at arbitrary depth even when combining heterogeneous conditioning domains.
+
+The mechanistic advantage of AdaLN-Zero inside a Part II recurrent temporal operator is concrete. In Gated DeltaNet (@sec-ch06) or Mamba-2 SSD (@sec-ch05), the decay gate $\alpha_{t,c} = \sigma(\mathbf{w}_\alpha^\top \tilde{\mathbf{u}}_{t,c} + b_\alpha)$ and discretization step $\Delta_{t,c} = \operatorname{softplus}(\mathbf{w}_\Delta^\top \tilde{\mathbf{u}}_{t,c} + b_\Delta)$ are computed directly from the modulated pre-normalized activation $\tilde{\mathbf{u}}_{t,c}$. A single static descriptor encoding $\log \Delta \tau_c$ inside $\mathbf{c}_{t,c}$ therefore shifts $\mathbf{w}_\Delta^\top \boldsymbol{\beta}^{(\ell)}(\mathbf{c}_{t,c})$ and rescales $\mathbf{w}_\Delta^\top (\boldsymbol{\gamma}^{(\ell)} \odot \operatorname{RMSNorm}(\mathbf{u}))$ across every layer simultaneously, allowing one shared temporal backbone to synthesize slow exponential memory kernels for high-frequency streams ($\Delta \tau_c = 1\,\mathrm{s}$) and fast-forgetting kernels for coarse macroeconomic or daily telemetry ($\Delta \tau_c = 86{,}400\,\mathrm{s}$) without maintaining separate frequency-specific towers.
+
+AdaLN-Zero carries two specific costs and a clear structural limitation. First, projecting $\mathbf{c}_{t,c} \in \mathbb{R}^{d_{\mathrm{cond}}}$ independently into $6d$ parameters per transformer/hybrid block (scale, shift, and residual gate for both the mixer and FFN sublayers) adds $6 L d_{\mathrm{cond}} d$ parameters; when $d_{\mathrm{cond}} = d$, the conditioning MLPs can consume over $30\%$ of total model parameters. Factorizing the per-layer projection through a low-rank bottleneck $d_b \ll d$ or adding a shared global projection plus tiny per-layer bias offsets eliminates most of this parameter overhead. Second, because FiLM and AdaLN apply strictly **diagonal** elementwise transformations in $\mathbb{R}^d$, they cannot inject structured multi-token context—such as variable-length textual descriptions, arbitrary numbers of auxiliary reference series, or past regime exemplars—directly into the associative memory state.
+
+### Prefix Conditioning Tokens {#sec-ch10-prefix}
+
+Prefix conditioning resolves the fixed-vector limitation of affine modulation by mapping entity metadata or auxiliary context into $M_{\mathrm{pre}}$ conditioning tokens $\mathbf{P}_c = [\mathbf{p}_{1,c}, \dots, \mathbf{p}_{M_{\mathrm{pre}}, c}]^\top \in \mathbb{R}^{M_{\mathrm{pre}} \times d}$ prepended at virtual indices $t \in \{-M_{\mathrm{pre}} + 1, \dots, 0\}$ prior to the observation sequence $\mathbf{u}_{1:T, c}$.
+
+Inside a **Causal Attention** layer (@sec-ch03), prefix tokens enter the permanent KV cache at indices $t \le 0$. Every subsequent observation query $\mathbf{q}_{t,c}$ can attend directly to $\mathbf{P}_c$ with zero distance-dependent decay (provided RoPE is decoupled or disabled on prefix keys), turning prefix tokens into content-addressable static descriptors—and naturally absorbing surplus softmax probability mass in the manner of @sec-ch03's attention sinks [@xiao2024streamingllm] at constant $O(M_{\mathrm{pre}} n_h d_k)$ memory overhead.
+
+Inside a **fixed-state gated recurrence** (Mamba-2 SSD, GLA, or Gated DeltaNet), prefix conditioning behaves qualitatively differently and suffers a critical long-horizon failure mode. Passing $\mathbf{P}_c$ through the recurrence prior to $t = 1$ constructs a data-dependent initial state matrix $\mathbf{S}_{0, c} \in \mathbb{R}^{d_v \times d_k}$. However, every subsequent transition contracts the initial state multiplicatively.
+
+::: {#prp-ch10-prefix-decay}
+### Exponential Washout of Prefix Conditioning in Gated Recurrences
+Consider a Gated DeltaNet layer (@eq-ch10-factorized-gdn) initialized at $\mathbf{S}_{0,c} = \mathcal{R}_{\mathrm{pre}}(\mathbf{P}_c)$ from $M_{\mathrm{pre}}$ prefix tokens, with unit keys $\|\mathbf{k}_{t,c}\|_2 = 1$, step sizes $\beta_{t,c} \in [0, 2]$, and scalar decay gates bounded above by $\alpha_{t,c} \le \bar{\alpha} < 1$ for all $t \ge 1$. Decompose the state at time $t$ as $\mathbf{S}_{t,c} = \mathbf{S}_{t,c}^{\mathrm{pre}} + \mathbf{S}_{t,c}^{\mathrm{obs}}$, where $\mathbf{S}_{t,c}^{\mathrm{obs}}$ depends solely on $\mathbf{u}_{1:t, c}$ (zero initial state) and $\mathbf{S}_{t,c}^{\mathrm{pre}}$ carries the prefix contribution:
+$$
+\mathbf{S}_{t,c}^{\mathrm{pre}} = \mathbf{S}_{0,c} \prod_{s=1}^t \alpha_{s,c}\left(\mathbf{I}_{d_k} - \beta_{s,c} \mathbf{k}_{s,c} \mathbf{k}_{s,c}^\top\right).
+$$ {#eq-ch10-prefix-propagator}
+Then the operator norm of the prefix contribution decays at least exponentially with horizon $t$:
+$$
+\|\mathbf{S}_{t,c}^{\mathrm{pre}}\|_2 \le \bar{\alpha}^t \|\mathbf{S}_{0,c}\|_2, \qquad \left\|\frac{\partial \mathbf{o}_{t,c}}{\partial \mathbf{S}_{0,c}}\right\|_2 \le \bar{\alpha}^t \|\mathbf{q}_{t,c}\|_2.
+$$ {#eq-ch10-prefix-bound}
+:::
+
+::: {.proof}
+Because $\mathbf{S}_{t,c} = \mathbf{S}_{t-1,c} \mathbf{A}_{t,c} + \beta_{t,c} \mathbf{v}_{t,c}\mathbf{k}_{t,c}^\top$ is affine in $\mathbf{S}_{t-1,c}$ with transition matrix $\mathbf{A}_{t,c} = \alpha_{t,c}(\mathbf{I}_{d_k} - \beta_{t,c} \mathbf{k}_{t,c}\mathbf{k}_{t,c}^\top)$, unrolling from $t = 0$ separates the homogeneous initial-condition term $\mathbf{S}_{t,c}^{\mathrm{pre}} = \mathbf{S}_{0,c} \prod_{s=1}^t \mathbf{A}_{s,c}$ from the input-driven term $\mathbf{S}_{t,c}^{\mathrm{obs}}$. For unit vector $\mathbf{k}_{s,c}$ and $\beta_{s,c} \in [0, 2]$, the symmetric matrix $\mathbf{I}_{d_k} - \beta_{s,c}\mathbf{k}_{s,c}\mathbf{k}_{s,c}^\top$ has $(d_k - 1)$ eigenvalues equal to $1$ and one eigenvalue equal to $1 - \beta_{s,c} \in [-1, 1]$, so its spectral norm equals $1$. Hence $\|\mathbf{A}_{s,c}\|_2 = \alpha_{s,c} \le \bar{\alpha}$. Submultiplicativity of the spectral norm yields $\|\mathbf{S}_{t,c}^{\mathrm{pre}}\|_2 \le \|\mathbf{S}_{0,c}\|_2 \prod_{s=1}^t \|\mathbf{A}_{s,c}\|_2 \le \bar{\alpha}^t \|\mathbf{S}_{0,c}\|_2$. Since $\mathbf{o}_{t,c} = \mathbf{S}_{t,c}\mathbf{q}_{t,c}$, taking the derivative with respect to $\mathbf{S}_{0,c}$ yields the second inequality of @eq-ch10-prefix-bound.
+:::
+
+@prp-ch10-prefix-decay establishes a concrete architectural prescription for streaming recurrent and hybrid foundation models: **pure prefix conditioning cannot carry static entity metadata on long streams in pure recurrent backbones**. Once $t \gg (1 - \bar{\alpha})^{-1}$, the prefix-initialized state $\mathbf{S}_{t,c}^{\mathrm{pre}}$ vanishes exponentially (and is overwritten even faster along subspaces repeatedly hit by $\beta_{s,c} \approx 1$). Persistent static conditioning in recurrent stacks therefore requires **AdaLN-Zero / FiLM** applied at every step $t$, or **hybrid attention layers** (@sec-ch08) whose pinned prefix KV entries bypass multiplicative decay entirely.
+
+A distinct causality boundary governs **known future exogenous covariates** $\mathbf{z}_{t+1:t+H, c}^{\mathrm{ex}}$ (such as deterministic day-of-week harmonics or known future control schedules). Formally, conditioning a forecast at origin $t$ on $\mathbf{z}_{t+1:t+H, c}^{\mathrm{ex}}$ preserves strict causality if and only if every coordinate of $\mathbf{z}_{t+1:t+H, c}^{\mathrm{ex}}$ is $\mathcal{F}_t$-measurable—meaning it is known with certainty at time $t$ without observing future realizations $\mathbf{x}_{t+1:t+H}$. Even for genuinely deterministic covariates, injecting $\mathbf{z}_{t+1:t+H, c}^{\mathrm{ex}}$ into the causal encoder backbone at time $t$ contaminates the recurrent state $\mathbf{S}_{t,c}$ with horizon-indexed information and breaks invariance of the state representation across forecast horizons. The clean architectural separation feeds only historical covariates $\mathbf{z}_{1:t, c}^{\mathrm{ex}}$ into the causal temporal encoder, while injecting future covariates $\mathbf{z}_{t+1:t+H, c}^{\mathrm{ex}}$ exclusively into the multi-horizon readout head (via horizon-wise FiLM or decoder cross-attention over the causal state $\mathbf{u}_{t,c}^{(L)}$).
+
+@tbl-ch10-conditioning contrasts the four conditioning interfaces across persistence, expressivity, parameter overhead, and compatibility with recurrent state carryover.
+
+| Mechanism | Injection Point | Persistence over $T$ | Transformation | Extra Parameters | Recurrent Streaming |
+|---|---|---|---|---|---|
+| Input Concatenation | Layer $0$ input | Attenuated by norm | Additive offset | $O(d_{\mathrm{cond}} d)$ | Weak on static meta |
+| FiLM / AdaLN-Zero | Every layer $\ell$, step $t$ | Exact (zero decay) | Diagonal affine + gate | $O(L d_{\mathrm{cond}} d)$ (or $O(L d_b d)$) | Modulates $\alpha_t, \beta_t, \Delta_t$ |
+| Prefix Tokens (Attn) | Virtual $t \le 0$ KV | Exact (decoupled RoPE) | Multi-token retrieval | $O(M_{\mathrm{pre}} d_{\mathrm{cond}} d)$ | Const. $O(M_{\mathrm{pre}} d_k)$ KV |
+| Prefix Tokens (Recurrent) | Initial state $\mathbf{S}_{0,c}$ | Decay $O(\bar{\alpha}^t)$ | Initial state init | $O(M_{\mathrm{pre}} d_{\mathrm{cond}} d)$ | Washes out at large $T$ |
+
+: Comparison of entity and exogenous covariate conditioning mechanisms in pooled sequence foundation models. {#tbl-ch10-conditioning}
+
+### Zero Shot Entity Generalization {#sec-ch10-zeroshot}
+
+A central objective of continuous foundation modeling is **zero-shot entity generalization**: deploying a pre-trained model on a newly introduced sensor, node, or series $i^\star \notin \{1, \dots, N_{\mathrm{train}}\}$ whose discrete identity never appeared during pre-training. Early global forecasting models such as DeepAR [@salinas2020deepar] assigned every training series $i \in \{1, \dots, N_{\mathrm{train}}\}$ a learned lookup embedding $\mathbf{e}_i^{\mathrm{ID}} \in \mathbb{R}^{d_e}$ from a table $\mathbf{E} \in \mathbb{R}^{N_{\mathrm{train}} \times d_e}$. Combining discrete entity-ID tables with continuous metadata $\mathbf{m}_i \in \mathbb{R}^{d_m}$ (or with in-context temporal adaptation) introduces a sharp identifiability pathology: the lookup table acts as a zero-noise training shortcut that crowds out generalizable features.
+
+::: {#prp-ch10-id-memorization}
+### Entity-ID Shortcut Memorization and Zero-Shot Collapse
+Consider a pooled panel of $N_{\mathrm{train}}$ entities whose true per-entity linear dynamics decompose as
+$$
+\mathbf{w}_i^\star = \mathbf{w}_0 + \mathbf{B}^\star \mathbf{m}_i + \mathbf{r}_i, \qquad i = 1, \dots, N_{\mathrm{train}},
+$$ {#eq-ch10-entity-decomp}
+where $\mathbf{m}_i \in \mathbb{R}^{d_m}$ is an observable continuous entity descriptor with $\mathbf{M} = [\mathbf{m}_1, \dots, \mathbf{m}_{N_{\mathrm{train}}}] \in \mathbb{R}^{d_m \times N_{\mathrm{train}}}$ of rank $d_m < N_{\mathrm{train}}$, and $\mathbf{r}_i \in \mathbb{R}^r$ is residual unmodeled heterogeneity orthogonal to the metadata span ($\sum_i \mathbf{r}_i \mathbf{m}_i^\top = \mathbf{0}$). Suppose a model parameterizes the entity-specific offset jointly via both continuous metadata and an unconstrained discrete ID table, $\widehat{\boldsymbol{\delta}}_i = \mathbf{B} \mathbf{m}_i + \mathbf{e}_i^{\mathrm{ID}}$, trained by minimizing empirical squared risk with isotropic $L_2$ regularization $\lambda_B \|\mathbf{B}\|_F^2 + \lambda_E \sum_{i=1}^{N_{\mathrm{train}}} \|\mathbf{e}_i^{\mathrm{ID}}\|_2^2$ in the infinite-horizon limit $T \to \infty$ (where empirical optimal offsets match $\mathbf{w}_i^\star - \mathbf{w}_0$ cleanly). Then:
+
+1. The unique minimizer splits the metadata-explainable signal $\mathbf{B}^\star \mathbf{m}_i$ between $\widehat{\mathbf{B}}\mathbf{m}_i$ and $\widehat{\mathbf{e}}_i^{\mathrm{ID}}$ according to
+   $$
+   \widehat{\mathbf{B}} = \mathbf{B}^\star \mathbf{S}_M \left(\mathbf{S}_M + \frac{\lambda_B}{\lambda_E} \mathbf{I}_{d_m}\right)^{-1}, \qquad \mathbf{S}_M := \mathbf{M}\mathbf{M}^\top.
+   $$ {#eq-ch10-id-shrinkage}
+2. On an unseen test entity $i^\star \notin \{1, \dots, N_{\mathrm{train}}\}$ where the ID lookup defaults to $\mathbf{e}_{i^\star}^{\mathrm{ID}} = \mathbf{0}$ (fallback `<UNK>`), the metadata excess squared error is
+   $$
+   \|\mathbf{B}^\star \mathbf{m}_{i^\star} - \widehat{\mathbf{B}}\mathbf{m}_{i^\star}\|_2^2 = \left\|\mathbf{B}^\star \left(\mathbf{I}_{d_m} + \frac{\lambda_E}{\lambda_B} \mathbf{S}_M\right)^{-1} \mathbf{m}_{i^\star}\right\|_2^2.
+   $$ {#eq-ch10-id-collapse}
+   In particular, when $\lambda_E \ll \lambda_B \|\mathbf{S}_M\|_2^{-1}$ (weak regularization on large ID tables, or unregularized over-parameterized ID embeddings), $\widehat{\mathbf{B}} \to \mathbf{0}$ and the model absorbs the entire metadata signal into $\mathbf{E}$, collapsing completely to the population mean $\mathbf{w}_0$ on unseen entities.
+:::
+
+::: {.proof}
+In the $T \to \infty$ limit with standardized isotropic features, matching the target offset $\boldsymbol{\delta}_i^\star = \mathbf{B}^\star \mathbf{m}_i + \mathbf{r}_i$ for each training entity imposes $\mathbf{B}\mathbf{m}_i + \mathbf{e}_i^{\mathrm{ID}} = \boldsymbol{\delta}_i^\star$, hence $\mathbf{e}_i^{\mathrm{ID}} = \boldsymbol{\delta}_i^\star - \mathbf{B}\mathbf{m}_i$ (in the small-penalty limit, or equivalently solving the exact coupled ridge problem row by row). Minimizing the penalty $\lambda_B \|\mathbf{B}\|_F^2 + \lambda_E \sum_{i=1}^{N_{\mathrm{train}}} \|\boldsymbol{\delta}_i^\star - \mathbf{B}\mathbf{m}_i\|_2^2$ with respect to $\mathbf{B}$ gives the first-order optimality condition
+$$
+\lambda_B \widehat{\mathbf{B}} - \lambda_E \sum_{i=1}^{N_{\mathrm{train}}} (\mathbf{B}^\star \mathbf{m}_i + \mathbf{r}_i - \widehat{\mathbf{B}}\mathbf{m}_i) \mathbf{m}_i^\top = \mathbf{0}.
+$$
+Using the orthogonality $\sum_i \mathbf{r}_i \mathbf{m}_i^\top = \mathbf{0}$ and $\mathbf{S}_M = \sum_i \mathbf{m}_i \mathbf{m}_i^\top$, we obtain $\widehat{\mathbf{B}}(\lambda_E \mathbf{S}_M + \lambda_B \mathbf{I}_{d_m}) = \lambda_E \mathbf{B}^\star \mathbf{S}_M$, which rearranges immediately to @eq-ch10-id-shrinkage. Subtracting $\widehat{\mathbf{B}}$ from $\mathbf{B}^\star$ gives
+$$
+\begin{aligned}
+\mathbf{B}^\star - \widehat{\mathbf{B}}
+&= \mathbf{B}^\star \left[\mathbf{I}_{d_m} - \mathbf{S}_M \left(\mathbf{S}_M + \frac{\lambda_B}{\lambda_E}\mathbf{I}_{d_m}\right)^{-1}\right] \\
+&= \mathbf{B}^\star \left(\mathbf{I}_{d_m} + \frac{\lambda_E}{\lambda_B}\mathbf{S}_M\right)^{-1},
+\end{aligned}
+$$
+yielding @eq-ch10-id-collapse.
+:::
+
+@prp-ch10-id-memorization has an even sharper dynamical consequence for sequence backbones capable of **in-context adaptation** (@sec-ch06 and @sec-ch07). Suppose a foundation model omits discrete ID tables entirely, conditioning only on transferable continuous descriptors $\mathbf{m}_{i^\star}$ via AdaLN-Zero while passing the unseen entity's historical stream $\mathbf{x}_{1:t, i^\star}$ through a test-time-adapting operator (Causal Attention, Gated DeltaNet, TTT [@sun2024ttt], or Online RLS / MesaNet [@vonoswald2026mesanet]). The backbone's outer parameters encode the pooled population prior $\mathbf{w}_0 + \mathbf{B}^\star \mathbf{m}_{i^\star}$, while the inner recurrent memory state $\mathbf{S}_{t, i^\star}$ estimates the unmodeled entity residual $\mathbf{r}_{i^\star}$ online from the context prefix $1:t$. Under Online RLS (@sec-ch07), this performs exact empirical-Bayes shrinkage from the population prior at $t = 0$ toward the entity's idiosyncratic dynamics $\mathbf{w}_{i^\star}^\star$ at rate $O(r / t)$ as the warm-up context grows. Including an unconstrained discrete entity-ID table during pre-training short-circuits this outer-loop meta-learning objective: because $\mathbf{e}_i^{\mathrm{ID}}$ hands the model $\mathbf{r}_i$ for free at $t = 0$ on every training trajectory, gradient descent receives no pressure to wire inner-loop state-adaptation circuits into $\mathbf{S}_{t,i}$.
+
+Three principled designs prevent shortcut collapse in pooled foundation models. First, **strict ID omission** removes discrete entity lookup tables altogether, relying exclusively on transferable physical/continuous descriptors $\mathbf{m}_i$ plus in-context state adaptation—the standard recipe in universal zero-shot forecasters [@das2024timesfm; @ansari2024chronos; @woo2024moirai]. Second, where fixed-panel deployment genuinely benefits from entity-specific calibration alongside unseen-entity fallback, **stochastic ID dropout** zeroes $\mathbf{e}_i^{\mathrm{ID}}$ independently with probability $p_{\mathrm{drop}} \in [0.3, 0.5]$ per training sequence, forcing both the metadata pathway $\mathbf{B}\mathbf{m}_i$ and the in-context adaptation circuit to remain accurate when $\mathbf{e}_i^{\mathrm{ID}} = \mathbf{0}$. Third, **strong hierarchical shrinkage** ($\lambda_E \gg \lambda_B \|\mathbf{S}_M\|_2$, corresponding to a tight prior $\mathbf{e}_i^{\mathrm{ID}} \sim \mathcal{N}(\mathbf{0}, \sigma_{\mathrm{ID}}^2 \mathbf{I})$) forces the optimizer to explain every systematic effect through $\mathbf{B}\mathbf{m}_i$ first, allocating residual ID norm strictly to orthogonal idiosyncrasies $\mathbf{r}_i$.
+
+## Asynchronous and Missing Channels {#sec-ch10-asynchronous}
+
+Real multi-instrument and multi-sensor panels violate the clean rectangular-grid abstraction in three simultaneous ways: different panels in a pre-training corpus have variable channel counts $C_s$, individual channels experience temporary observation halts or dynamic entry/exit, and sensors report on asynchronous physical clocks rather than a single synchronized ticker. Mishandling any of these three irregularities either wastes accelerator throughput, triggers numerical instabilities in cross-sectional normalization, or introduces silent lookahead leakage that invalidates offline evaluation.
+
+### Variable Channel Cardinality {#sec-ch10-variable-c}
+
+Suppose a pooled corpus samples panels whose channel counts $C_s$ span orders of magnitude, from $C_s = 1$ to $C_{\max} = 512$. Naive padded batching into a rectangular tensor $[B, N_p, C_{\max}, d]$ with a binary existence mask wastes a fraction $1 - \bar{C} / C_{\max}$ of both memory bandwidth and Tensor Core FLOPs (exceeding $85\%$ waste on typical heterogeneous time-series collections where median $C_s \le 10$ while tail panels exceed $C_s = 256$). Two systems strategies recover hardware utilization: **bucketed cardinality batching** (grouping panels of similar $C_s$ into homogeneous mini-batches for Factorized Space-Time blocks) and **ragged sequence packing** (@fig-ch10-packing; @woo2024moirai), which concatenates variable-$C_s$ panels end-to-end inside a single flat buffer of length $L_{\mathrm{pack}}$ executed via variable-length block-diagonal attention kernels [@dao2024flashattention2].
+
+Variable channel cardinality also introduces a subtle **statistical variance shift** inside cross-sectional attention layers that is absent in Channel-Independent models. Consider cross-sectional attention at step $p$ over $C_s$ valid channels whose key-query dot products have variance $\sigma_s^2$. As $C_s$ varies from $1$ to $500$ across panels in the same mini-batch:
+
+1. **Entropy and attention-concentration drift**: For weakly correlated keys, the maximum of $C_s$ Gaussian logits scales as $\sqrt{2 \log C_s}$, while the denominator sum $\sum_{c'=1}^{C_s} \exp(E_{c,c'})$ grows proportionally to $C_s$. Without temperature compensation, a single attention head that behaves sharply at $C_s = 5$ becomes diluted at $C_s = 500$, whereas a head calibrated for $C_s = 500$ collapses onto a single token at $C_s = 5$. Replacing standard scaling $1/\sqrt{d_k}$ with **cardinality-aware log-scaling**
+   $$
+   \widetilde{E}_{p, c, c'} = \frac{\kappa \log(\max(C_p^{\mathrm{act}}, 2))}{\sqrt{d_k}} \, \tilde{\mathbf{q}}_{p,c}^\top \tilde{\mathbf{k}}_{p,c'},
+   $$ {#eq-ch10-log-scaling}
+   where $C_p^{\mathrm{act}} = \sum_{c'=1}^{C_s} \omega_{p,c'}$ is the number of active channels at step $p$, $\tilde{\mathbf{q}}, \tilde{\mathbf{k}}$ are QK-normalized [@dehghani2023qknorm], and $\kappa > 0$ is a learnable per-head scalar, keeps the effective attention entropy approximately invariant across orders of magnitude in $C_p^{\mathrm{act}}$.
+2. **Factor-variance scaling**: By @prp-ch10-factor-bias, a cross-sectional average over $C_p^{\mathrm{act}}$ channels reduces idiosyncratic noise variance by $1 / C_p^{\mathrm{act}}$, so the variance of the attention output $\operatorname{MHA}_C(\mathbf{U}_{p,:})$ shrinks as $C_p^{\mathrm{act}}$ grows—shifting the signal-to-residual ratio entering subsequent layers unless post-attention $\operatorname{RMSNorm}$ or a learned cardinality feature $\log(1 + C_p^{\mathrm{act}})$ is injected via AdaLN-Zero.
+
+### Ragged Grids and Observation Halts {#sec-ch10-ragged}
+
+Let each channel $c \in \{1, \dots, C\}$ generate an asynchronous stream of timestamped measurements $\{(\tau_{c,k}, x_{c,k})\}_{k \ge 1}$ with non-uniform inter-arrival intervals $\Delta \tau_{c,k} = \tau_{c,k} - \tau_{c,k-1} > 0$, extending the single-stream irregular sampling of @sec-ch02. Three distinct physical phenomena must be represented explicitly rather than conflated:
+
+- **Native cadence asynchrony**: channel $c_1$ samples every $1\,\mathrm{s}$ while channel $c_2$ samples every $60\,\mathrm{s}$, or sensors report on staggered phase offsets.
+- **Temporary observation halts**: channel $c$ drops offline across an interval $[\tau_{\mathrm{off}}, \tau_{\mathrm{on}}]$ while peer channels continue reporting.
+- **Dynamic panel entry and exit**: channels join the active set $\mathcal{C}(\tau) \subseteq \{1, \dots, C\}$ mid-stream or terminate permanently.
+
+Naively imputing missing observations onto a uniform reference grid $\{r_1 < r_2 < \dots < r_M\}$ via **forward-fill** without explicit missingness and staleness metadata corrupts every Part II temporal operator. Suppose channel $c$ halts at $r_{m_0}$ and its last value $x_c(r_{m_0})$ is copied verbatim across $r_{m_0 + 1}, \dots, r_{m_0 + \Delta}$. First, rolling causal RevIN (@sec-ch02) computes an artificially collapsed rolling standard deviation $\hat{\sigma}_{t,c} \to 0$, causing explosive normalized spikes the instant channel $c$ resumes. Second, a Gated DeltaNet state update (@eq-ch10-factorized-gdn) receives $\Delta$ repeated copies of identical key-value pairs $(\mathbf{k}, \mathbf{v})$, repeatedly projecting out orthogonal memories and overwriting the state matrix with stale observations. Third, cross-sectional attention treats the frozen value as a live peer reading, injecting stale lag-$\Delta$ noise into active channels.
+
+Two mathematically sound mechanisms handle ragged asynchronous observations while preserving strict causality:
+
+1. **Causal Continuous-Time Reference Attention**: Adapting Multi-Time Attention Networks (mTAN [@shukla2021mtan]) to strictly causal streaming maps each irregular channel stream $\{(\tau_{c,k}, x_{c,k})\}$ onto a shared causal reference clock $\{r_1, \dots, r_M\}$ using a learned continuous time embedding $\psi_{\mathrm{time}}(\tau) \in \mathbb{R}^{d_\tau}$ (combining linear trend and periodic Fourier harmonics [@tancik2020fourier]) while **strictly restricting keys to $\tau_{c,k} \le r_m$**:
+   $$
+   \begin{aligned}
+   a_{m,c,k} &= \frac{\psi_{\mathrm{time}}(r_m)^\top \mathbf{W}_Q^\top \mathbf{W}_K \psi_{\mathrm{time}}(\tau_{c,k})}{\sqrt{d_k}}, \\
+   \widetilde{\mathbf{u}}_{m, c} &= \sum_{k : \tau_{c,k} \le r_m} \frac{\exp(a_{m,c,k})}{\sum_{j : \tau_{c,j} \le r_m} \exp(a_{m,c,j})} \mathbf{v}_{c,k},
+   \end{aligned}
+   $$ {#eq-ch10-causal-mtan}
+   augmented with the elapsed **staleness age** $\delta_{m,c} := r_m - \max\{\tau_{c,k} : \tau_{c,k} \le r_m\}$ and a binary observation indicator $\omega_{m,c} := \mathbb{I}[\exists k : r_{m-1} < \tau_{c,k} \le r_m]$. (Standard mTAN in @shukla2021mtan attends bidirectionally across all $\tau_{c,k}$ for offline interpolation and classification; omitting the restriction $\tau_{c,k} \le r_m$ immediately leaks future observations into $r_m$.)
+2. **State-Space Missing-Observation Evolution**: Inside a continuous-time selective SSM or Gated DeltaNet temporal sublayer (@sec-ch05 and @sec-ch06), an observation halt ($\omega_{m,c} = 0$) maps directly to classical Kalman filtering with missing measurements [@durbin2012time]: the innovation write step is suppressed ($\beta_{m,c} = 0$) while the state undergoes pure continuous-time exponential decay proportional to elapsed physical time $\Delta r_m = r_m - r_{m-1}$:
+   $$
+   \mathbf{S}_{m,c} =
+   \begin{cases}
+   \alpha_{m,c} \mathbf{S}_{m-1,c}(\mathbf{I}_{d_k} - \beta_{m,c} \mathbf{k}_{m,c}\mathbf{k}_{m,c}^\top) + \beta_{m,c} \mathbf{v}_{m,c}\mathbf{k}_{m,c}^\top, & \omega_{m,c} = 1, \\[4pt]
+   \exp(-a_c \Delta r_m)\, \mathbf{S}_{m-1,c}, & \omega_{m,c} = 0.
+   \end{cases}
+   $$ {#eq-ch10-missing-state}
+   Simultaneously, inside the synchronous cross-sectional attention sublayer at reference clock $r_m$, inactive channels are **masked out as keys** ($E_{m, c, c'} = -\infty$ whenever $\omega_{m, c'} = 0$ or staleness $\delta_{m, c'} > \delta_{\max}$), yet may remain **active as queries** if latent state imputation from live peers is desired. Adding a self-loop fallback (as implemented in the pseudocode of @sec-ch10-factorized) guarantees well-defined softmax normalization even during panel-wide blackouts when $\sum_{c'} \omega_{m,c'} = 0$.
+
+The trade-off between Causal mTAN grid synchronization and native asynchronous Any-Variate Attention mirrors the factorized-versus-flattened choice of @sec-ch10-mixing. Projecting onto a reference grid $\{r_m\}$ via @eq-ch10-causal-mtan restores the linear-time $O(M C d^2)$ Factorized Space-Time pipeline, but introduces a grid-resolution trade-off: choosing coarse $\Delta r$ blurs sub-interval ordering across fast channels, whereas choosing fine $\Delta r$ creates mostly empty slices ($\omega_{m,c} = 0$) on slow channels. Native asynchronous Any-Variate Attention avoids discretizing clocks onto a common grid, at the cost of quadratic attention complexity in the total event count $\sum_c K_c$.
+
+### Cross Entity Lookahead Leakage {#sec-ch10-lookahead}
+
+The single most dangerous structural failure in multivariate panel modeling is **cross-entity lookahead leakage**: allowing channel $c$'s prediction at wall-clock time $\tau_q$ to access an observation from peer channel $c'$ whose physical availability timestamp exceeds $\tau_q$. Unlike univariate lookahead (where index $s > t$ is immediately obvious), cross-entity leakage routinely slips past standard causal triangular masks whenever channels operate on asynchronous clocks, heterogeneous patch sizes, or differing reporting latencies.
+
+::: {#def-ch10-panel-causality}
+### Strict Wall-Clock Panel Causality
+Associate every raw observation or patch token $b$ in a multivariate panel with its **physical availability timestamp** $\tau^{\mathrm{avail}}(b) \in \mathbb{R}$, defined as the earliest wall-clock time at which every sample contained in token $b$ has been observed and reported:
+$$
+\tau^{\mathrm{avail}}(b) := \tau_{\mathrm{end}}(b) + \ell_{\mathrm{pub}}(b),
+$$ {#eq-ch10-tau-avail}
+where $\tau_{\mathrm{end}}(b)$ is the rightmost physical timestamp inside patch $b$ and $\ell_{\mathrm{pub}}(b) \ge 0$ is its measurement or reporting latency. A multivariate panel predictor $\widehat{\mathbf{y}}_c(\tau_q)$ issued at query origin $\tau_q$ is **strictly panel-causal** if and only if
+$$
+\frac{\partial \widehat{\mathbf{y}}_c(\tau_q)}{\partial x_{c'}(b)} = \mathbf{0} \qquad \forall c' \in \{1, \dots, C\},\; \forall b \text{ with } \tau^{\mathrm{avail}}(b) > \tau_q.
+$$ {#eq-ch10-strict-panel-causality}
+:::
+
+Three concrete engineering patterns violate @def-ch10-panel-causality while appearing causally masked in discrete index space:
+
+1. **Integer-index alignment of staggered clocks**: Two sensors emit readings at $\tau_{c, k} = 10{:}00{:}00$ and $\tau_{c', k} = 10{:}00{:}45$. Indexing both observations by $t = k$ and running synchronous cross-sectional attention at index $k$ leaks $45\,\mathrm{s}$ of future realization from $c'$ into $c$'s forecast at $10{:}00{:}00$.
+2. **Mixed-frequency patch overhang in Any-Variate Attention**: A coarse-frequency channel emits a daily patch $b_1$ covering $[00{:}00, 24{:}00]$ ($\tau^{\mathrm{avail}}(b_1) = 24{:}00$), while a high-frequency channel emits hourly patches $b_2$ ending at $06{:}00$ ($\tau^{\mathrm{query}}(b_2) = 06{:}00$). If both patches receive the same coarse calendar-day index $t(b_1) = t(b_2) = d$, an integer causal mask $t(b) \le t(a)$ permits the $06{:}00$ hourly token to read $18$ hours of future aggregated daily trajectory from $b_1$. Enforcing the wall-clock mask $M_{ab}^{\mathrm{panel}} = \mathbb{I}[s(a) = s(b)] \cdot \mathbb{I}[\tau^{\mathrm{avail}}(b) \le \tau^{\mathrm{query}}(a)]$ from @eq-ch10-any-variate-mask eliminates this defect completely: $b_1$ remains masked until $\tau^{\mathrm{query}} \ge 24{:}00$.
+3. **Contemporaneous cross-sectional normalization and non-causal imputation**: Computing cross-sectional standardization (mean and variance across $c = 1, \dots, C$) at index $t$ before verifying $\tau^{\mathrm{avail}}(t, c') \le \tau_q$, applying bidirectional mTAN or linear spline interpolation across missing intervals prior to causal encoding, or omitting the panel-isolation mask $\mathbb{I}[s(a) = s(b)]$ during sequence packing all violate @eq-ch10-strict-panel-causality.
+
+To appreciate the magnitude of even a modest synchronization overhang $\Delta_{\mathrm{leak}} > 0$ on a coupled low-SNR continuous stream, we compute its exact artificial inflation of predictive accuracy under a continuous-time common-factor diffusion.
+
+::: {#prp-ch10-sync-leakage}
+### Offline Distortion from Cross-Entity Synchronization Overhang
+Let a $C$-channel process follow the continuous-time common-factor increment model over forecast horizon $H > 0$:
+$$
+\Delta \mathbf{x}(\tau, \tau + H) = \boldsymbol{\Lambda} \Delta \mathbf{f}(\tau, \tau + H) + \Delta \mathbf{u}(\tau, \tau + H),
+$$ {#eq-ch10-cont-factor}
+where $\mathbf{f}(\tau) \in \mathbb{R}^K$ and $\mathbf{u}(\tau) \in \mathbb{R}^C$ are independent standard Brownian motions scaled by volatilities $\sigma_f$ and $\sigma_u$ (so increments over disjoint intervals are independent with $\operatorname{Cov}(\Delta \mathbf{f}(\tau, \tau + s)) = s \sigma_f^2 \mathbf{I}_K$, $\operatorname{Cov}(\Delta \mathbf{u}(\tau, \tau + s)) = s \sigma_u^2 \mathbf{I}_C$, and true causal predictability of $\Delta \mathbf{x}(\tau, \tau + H)$ given $\mathcal{F}_\tau$ is $R^2_{\mathrm{causal}} = 0$). Suppose $C > K$ and peer channels $c' \ne c$ carry a reporting overhang $\Delta_{\mathrm{leak}} \in (0, H]$, leaking $\Delta \mathbf{x}_{-c}(\tau, \tau + \Delta_{\mathrm{leak}})$ into channel $c$'s prediction at time $\tau$. Under pervasive orthogonal loadings $\frac{1}{C} \boldsymbol{\Lambda}^\top \boldsymbol{\Lambda} = \mathbf{I}_K$ with uniform row norm $\|\boldsymbol{\lambda}_c\|_2^2 = K$, the spurious out-of-sample $R^2$ attained on offline evaluation is identically
+$$
+\begin{aligned}
+R^2_{\mathrm{leak}}(C)
+&= \frac{\Delta_{\mathrm{leak}}}{H} \cdot \frac{K \sigma_f^2}{K \sigma_f^2 + \sigma_u^2} \cdot \frac{(C - K)\sigma_f^2}{(C - K)\sigma_f^2 + \sigma_u^2} \\
+&\xrightarrow{C \to \infty} \frac{\Delta_{\mathrm{leak}}}{H} \cdot \frac{K \sigma_f^2}{K \sigma_f^2 + \sigma_u^2}.
+\end{aligned}
+$$ {#eq-ch10-r2-leak}
+:::
+
+::: {.proof}
+Because Brownian increments over $(\tau, \tau + \Delta_{\mathrm{leak}}]$ and $(\tau + \Delta_{\mathrm{leak}}, \tau + H]$ are independent and zero-mean, and $u_c$ is independent of $\mathbf{u}_{-c}$, the optimal predictor of $\Delta x_c(\tau, \tau + H)$ given $\Delta \mathbf{x}_{-c}(\tau, \tau + \Delta_{\mathrm{leak}})$ is $\boldsymbol{\lambda}_c^\top \mathbb{E}[\Delta \mathbf{f}(\tau, \tau + \Delta_{\mathrm{leak}}) \mid \Delta \mathbf{x}_{-c}(\tau, \tau + \Delta_{\mathrm{leak}})]$. Let $\boldsymbol{\Lambda}_{-c} \in \mathbb{R}^{(C-1) \times K}$ denote $\boldsymbol{\Lambda}$ with row $c$ removed, so that $\boldsymbol{\Lambda}_{-c}^\top \boldsymbol{\Lambda}_{-c} = C \mathbf{I}_K - \boldsymbol{\lambda}_c \boldsymbol{\lambda}_c^\top$. The Gaussian posterior precision of $\Delta \mathbf{f}(\tau, \tau + \Delta_{\mathrm{leak}})$ given the $C - 1$ peer channels is
+$$
+\boldsymbol{\Omega}_{-c} = \frac{1}{\Delta_{\mathrm{leak}}}\left[\sigma_f^{-2} \mathbf{I}_K + \sigma_u^{-2}\left(C \mathbf{I}_K - \boldsymbol{\lambda}_c \boldsymbol{\lambda}_c^\top\right)\right].
+$$
+Since $\|\boldsymbol{\lambda}_c\|_2^2 = K$, the vector $\boldsymbol{\lambda}_c$ is an exact eigenvector of $\boldsymbol{\Omega}_{-c}$ with eigenvalue $\Delta_{\mathrm{leak}}^{-1}(\sigma_f^{-2} + (C - K)\sigma_u^{-2})$. Consequently, the posterior variance of $\boldsymbol{\lambda}_c^\top \Delta \mathbf{f}(\tau, \tau + \Delta_{\mathrm{leak}})$ equals
+$$
+\boldsymbol{\lambda}_c^\top \boldsymbol{\Omega}_{-c}^{-1} \boldsymbol{\lambda}_c = \Delta_{\mathrm{leak}} \frac{K \sigma_f^2 \sigma_u^2}{(C - K)\sigma_f^2 + \sigma_u^2}.
+$$
+Subtracting this posterior variance from the prior variance $\Delta_{\mathrm{leak}} K \sigma_f^2$ yields the explained variance $\Delta_{\mathrm{leak}} K \sigma_f^2 \frac{(C - K)\sigma_f^2}{(C - K)\sigma_f^2 + \sigma_u^2}$, and dividing by total target variance $\operatorname{Var}(\Delta x_c(\tau, \tau + H)) = H(K\sigma_f^2 + \sigma_u^2)$ establishes @eq-ch10-r2-leak.
+:::
+
+@prp-ch10-sync-leakage exposes a stark asymmetry between univariate and multivariate leakage: on a pure random walk ($R^2_{\mathrm{causal}} = 0$) where common factors account for $50\%$ of total variance ($K\sigma_f^2 / (K\sigma_f^2 + \sigma_u^2) = 0.5$), a seemingly innocuous $10\%$ timestamp misalignment ($\Delta_{\mathrm{leak}} / H = 0.1$) on a wide panel creates a phantom offline $R^2_{\mathrm{leak}} \approx 5\%$—larger than the entire true predictive signal of many low-SNR continuous processes—that collapses to zero the moment the model runs in live streaming deployment. Enforcing @def-ch10-panel-causality through explicit physical availability timestamps $\tau^{\mathrm{avail}}(b)$ is therefore not an implementation detail but a mathematical prerequisite for valid multivariate panel training and evaluation, foreshadowing the walk-forward embargo protocols of @sec-ch12.
+
+## Bibliographic Notes {.unnumbered}
+
+The empirical dominance of Channel Independence over early channel-mixing Transformers was brought to the center of time-series research by DLinear [@zeng2023dlinear] and PatchTST [@nie2023patchtst], which demonstrated that applying a shared linear or patched Transformer backbone independently across channels consistently outperformed multivariate cross-channel encoders on standard forecasting benchmarks. @han2024channel formalized this phenomenon as a capacity-versus-robustness trade-off under distribution shift, showing empirically and theoretically how cross-channel parameter sharing suppresses variance while sacrificing capacity under strong cross-variate dependence. Univariate pooling at foundation-model scale subsequently became the architectural backbone of TimesFM [@das2024timesfm] and Chronos [@ansari2024chronos], building on the earlier global pooled RNN formulation of DeepAR [@salinas2020deepar]. The classical statistical foundations for vector autoregressions, pervasive dynamic factor models, and missing-observation Kalman filtering underlying @thm-ch10-ci-cm-risk, @prp-ch10-factor-bias, and @eq-ch10-missing-state are developed systematically in @hamilton1994time and @durbin2012time.
+
+Scalable permutation-equivariant cross-variate mixing architectures diverged along three main tracks. @liu2024itransformer introduced Inverted Attention (iTransformer), demonstrating that transposing the attention axis onto variates restores $S_C$ equivariance and scales cleanly with lookback width on fixed-window benchmarks while leaving step-level streaming unaddressed. @woo2024moirai proposed Any-Variate Attention and multi-patch-size sequence packing in Moirai, establishing a unified mechanism for variable channel cardinalities $C_s$ and mixed-frequency corpora via binary variate-identity biases and block-diagonal FlashAttention [@dao2024flashattention2]. Factorized space-time architectures pair the linear-time causal temporal operators of Part II—notably Mamba-2 SSD [@dao2024mamba2] and chunkwise Gated DeltaNet [@yang2024deltanet; @yang2025gateddeltanet]—with synchronous cross-sectional attention and QK-Norm stability [@dehghani2023qknorm]; multivariate probabilistic extensions such as autoregressive denoising diffusion [@rasul2021autoregressive] complement deterministic cross-sectional mixing by modeling full joint predictive distributions over $\mathbb{R}^C$ (expanded in @sec-ch11).
+
+Feature-wise affine conditioning originates in FiLM [@perez2018film] and was refined for deep residual Transformers via AdaLN-Zero in Diffusion Transformers [@peebles2023dit]. Continuous-time attention interpolation for irregularly sampled multivariate streams was introduced by mTAN [@shukla2021mtan], paralleling Latent ODE formulations [@rubanova2019latent] and Fourier coordinate encodings [@tancik2020fourier]; adapting these offline encoders to strictly causal streaming requires enforcing the physical availability bound of @def-ch10-panel-causality.
+
+Several genuine open problems remain unresolved at the intersection of multivariate panels and continuous foundation models. First, designing a strictly causal, asynchronous cross-variate operator that achieves $O((N_p + C) d^2)$ compute—avoiding both the synchronous clock barrier of Factorized Space-Time and the $O(C^2 N_p^2 d)$ scaling of flattened Any-Variate Attention—remains open; event-driven continuous-time state spaces coupled through dynamic low-rank factor states offer a promising direction. Second, principled adaptive gating between Channel Independence and cross-sectional mixing as a function of online-estimated cross-sectional SNR (matching @cor-ch10-crossover dynamically across regimes) has not yet been established theoretically for deep nonlinear backbones. Third, characterizing the exact sample-complexity interplay between in-context test-time adaptation (@sec-ch07) and static continuous entity descriptors under severe non-stationarity remains an active frontier connecting multivariate panel design to the multi-head pre-training objectives of @sec-ch11 and scaling laws of @sec-ch12.

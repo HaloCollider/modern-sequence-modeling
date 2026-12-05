@@ -1,0 +1,120 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+% Helper macro to draw a 4x4 transition matrix with specified diagonal colors & labels
+\newcommand{\drawtransmatrix}[9]{%
+  % #1=center x, #2=center y, #3=border color, #4=diag fill 1, #5=diag fill 2, #6..#9=diag labels
+  \begin{scope}[shift={(#1,#2)}]
+    \def\cs{0.62}
+    \foreach \r in {0,1,2,3} {
+      \foreach \c in {0,1,2,3} {
+        \pgfmathsetmacro{\xx}{(\c - 1.5)*\cs}
+        \pgfmathsetmacro{\yy}{(1.5 - \r)*\cs}
+        \ifnum\r=\c
+          \ifcase\r
+            \fill[#4] (\xx-0.5*\cs, \yy-0.5*\cs) rectangle (\xx+0.5*\cs, \yy+0.5*\cs);
+            \draw[#3, line width=0.65pt] (\xx-0.5*\cs, \yy-0.5*\cs) rectangle (\xx+0.5*\cs, \yy+0.5*\cs);
+            \node[font=\scriptsize, text=dlSlate] at (\xx,\yy) {#6};
+          \or
+            \fill[#5] (\xx-0.5*\cs, \yy-0.5*\cs) rectangle (\xx+0.5*\cs, \yy+0.5*\cs);
+            \draw[#3, line width=0.65pt] (\xx-0.5*\cs, \yy-0.5*\cs) rectangle (\xx+0.5*\cs, \yy+0.5*\cs);
+            \node[font=\scriptsize, text=dlSlate] at (\xx,\yy) {#7};
+          \or
+            \fill[#4] (\xx-0.5*\cs, \yy-0.5*\cs) rectangle (\xx+0.5*\cs, \yy+0.5*\cs);
+            \draw[#3, line width=0.65pt] (\xx-0.5*\cs, \yy-0.5*\cs) rectangle (\xx+0.5*\cs, \yy+0.5*\cs);
+            \node[font=\scriptsize, text=dlSlate] at (\xx,\yy) {#8};
+          \or
+            \fill[#5] (\xx-0.5*\cs, \yy-0.5*\cs) rectangle (\xx+0.5*\cs, \yy+0.5*\cs);
+            \draw[#3, line width=0.65pt] (\xx-0.5*\cs, \yy-0.5*\cs) rectangle (\xx+0.5*\cs, \yy+0.5*\cs);
+            \node[font=\scriptsize, text=dlSlate] at (\xx,\yy) {#9};
+          \fi
+        \else
+          \fill[white] (\xx-0.5*\cs, \yy-0.5*\cs) rectangle (\xx+0.5*\cs, \yy+0.5*\cs);
+          \draw[dlLightGray!75, line width=0.4pt] (\xx-0.5*\cs, \yy-0.5*\cs) rectangle (\xx+0.5*\cs, \yy+0.5*\cs);
+          \node[font=\tiny, text=dlLightGray!85!dlSlate] at (\xx,\yy) {$0$};
+        \fi
+      }
+    }
+    % Outer square brackets
+    \draw[dlSlate, line width=0.95pt]
+      (-2*\cs-0.06, 2*\cs+0.08) -- (-2*\cs-0.18, 2*\cs+0.08) -- (-2*\cs-0.18, -2*\cs-0.08) -- (-2*\cs-0.06, -2*\cs-0.08);
+    \draw[dlSlate, line width=0.95pt]
+      (2*\cs+0.06, 2*\cs+0.08) -- (2*\cs+0.18, 2*\cs+0.08) -- (2*\cs+0.18, -2*\cs-0.08) -- (2*\cs+0.06, -2*\cs-0.08);
+  \end{scope}
+}
+
+\begin{document}
+\begin{tikzpicture}
+
+  % Card frames with cleanly clipped rounded headers
+  \foreach \idx/\cx/\clr/\cfill in {%
+    1/0.0/dlSlate/dlSlateFill,%
+    2/4.4/dlBlue/dlBlueFill,%
+    3/8.8/dlTeal/dlTealFill,%
+    4/13.2/dlAmber/dlAmberFill%
+  }{%
+    \begin{scope}
+      \clip[rounded corners=4pt] (\cx-1.925, -3.225) rectangle (\cx+1.925, 3.225);
+      \fill[white] (\cx-1.925, -3.225) rectangle (\cx+1.925, 3.225);
+      \fill[\cfill] (\cx-1.925, 2.15) rectangle (\cx+1.925, 3.225);
+      \draw[\clr!55, line width=0.6pt] (\cx-1.925, 2.15) -- (\cx+1.925, 2.15);
+    \end{scope}
+    \draw[rounded corners=4pt, \clr!75, line width=0.9pt] (\cx-1.925, -3.225) rectangle (\cx+1.925, 3.225);
+  }
+
+  % --- Card 1: Identity ---
+  \node[align=center, text=dlSlate] at (0.0, 2.68)
+    {{\footnotesize\bfseries (a) Identity}\\[-1pt]{\scriptsize Linear Attn / FWP}};
+  \node[font=\small, text=dlSlate] at (0.0, 1.72) {$\mathbf{A}_t = \mathbf{I}$};
+  \drawtransmatrix{0.0}{-0.05}{dlSlate}{dlSlateFill}{dlSlateFill}{$1$}{$1$}{$1$}{$1$}
+  \node[align=center, font=\scriptsize, text=dlSlate] at (0.0, -1.85)
+    {Gate DOF: $0$\\[1pt]Spectrum: $\{1\}$};
+  \node[align=center, font=\scriptsize\bfseries, text=dlCoral] at (0.0, -2.72)
+    {No forgetting;\\[-1pt]unbounded saturation};
+
+  % --- Card 2: Fixed Scalar ---
+  \node[align=center, text=dlBlue] at (4.4, 2.68)
+    {{\footnotesize\bfseries (b) Fixed Scalar}\\[-1pt]{\scriptsize RetNet}};
+  \node[font=\small, text=dlBlue] at (4.4, 1.72) {$\mathbf{A}_t = \gamma \mathbf{I}$};
+  \drawtransmatrix{4.4}{-0.05}{dlBlue}{dlBlueFill}{dlBlueFill}{$\gamma$}{$\gamma$}{$\gamma$}{$\gamma$}
+  \node[align=center, font=\scriptsize, text=dlSlate] at (4.4, -1.85)
+    {Gate DOF: $1$ (static)\\[1pt]Spectrum: $\{\gamma\}$};
+  \node[align=center, font=\scriptsize\bfseries, text=dlCoral] at (4.4, -2.72)
+    {Rigid half-life;\\[-1pt]blind to regime shifts};
+
+  % --- Card 3: Data-Dependent Scalar ---
+  \node[align=center, text=dlTeal] at (8.8, 2.68)
+    {{\footnotesize\bfseries (c) Dynamic Scalar}\\[-1pt]{\scriptsize Gated RFA / Mamba-2}};
+  \node[font=\small, text=dlTeal] at (8.8, 1.72) {$\mathbf{A}_t = \alpha_t \mathbf{I}$};
+  \drawtransmatrix{8.8}{-0.05}{dlTeal}{dlTealFill}{dlTealFill}{$\alpha_t$}{$\alpha_t$}{$\alpha_t$}{$\alpha_t$}
+  \node[align=center, font=\scriptsize, text=dlSlate] at (8.8, -1.85)
+    {Gate DOF: $1$ (dynamic)\\[1pt]Spectrum: $\{\alpha_t\}$};
+  \node[align=center, font=\scriptsize\bfseries, text=dlCoral] at (8.8, -2.72)
+    {Isotropic reset;\\[-1pt]wipes all slots equally};
+
+  % --- Card 4: Data-Dependent Diagonal ---
+  \node[align=center, text=dlAmber] at (13.2, 2.68)
+    {{\footnotesize\bfseries (d) Dynamic Diagonal}\\[-1pt]{\scriptsize GLA / RWKV-6 / HGRN2}};
+  \node[font=\small, text=dlAmber] at (13.2, 1.72) {$\mathbf{A}_t = \operatorname{diag}(\boldsymbol{\alpha}_t)$};
+  \drawtransmatrix{13.2}{-0.05}{dlAmber}{dlAmberFill}{dlPurpleFill}{$\alpha_{t,1}$}{$\alpha_{t,2}$}{$\alpha_{t,3}$}{$\alpha_{t,4}$}
+  \node[align=center, font=\scriptsize, text=dlSlate] at (13.2, -1.85)
+    {Gate DOF: $d_k$ (dynamic)\\[1pt]Spectrum: $\{\alpha_{t,j}\}_{j=1}^{d_k}$};
+  \node[align=center, font=\scriptsize\bfseries, text=dlCoral] at (13.2, -2.72)
+    {Coordinate-axis decay;\\[-1pt]no directional erasure};
+
+  % --- Progression arrows between cards ---
+  \draw[dlarrow, line width=1.1pt, draw=dlGray] (2.02, 0.0) -- (2.38, 0.0);
+  \draw[dlarrow, line width=1.1pt, draw=dlGray] (6.42, 0.0) -- (6.78, 0.0);
+  \draw[dlarrow, line width=1.1pt, draw=dlGray] (10.82, 0.0) -- (11.18, 0.0);
+
+  % --- Bottom synthesis arrow & caption ---
+  \draw[dlarrow, line width=1.25pt, draw=dlSlate] (-1.90, -3.68) -- (15.10, -3.68);
+  \node[font=\footnotesize\bfseries, text=dlSlate] at (6.6, -4.04)
+    {Increasing forgetting selectivity \quad$\cdot$\quad All transitions diagonal with $\lambda(\mathbf{A}_t) \subset [0,1]$ and zero off-diagonal key coupling};
+
+  \node[dlframe, draw=dlCoral!60, fill=dlCoralFill!50, minimum width=17.0cm, inner sep=6pt, align=center, font=\scriptsize, text=dlSlate]
+    at (6.6, -4.82)
+    {{\bfseries Structural barrier:} Diagonal $\mathbf{A}_t$ cannot selectively project out an arbitrary non-axis-aligned key direction $\mathbf{k}_t$ without attenuating co-stored memories (resolved by rank-1 Householder transitions in Chapter~6).};
+
+\end{tikzpicture}
+\end{document}

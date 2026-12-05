@@ -1,0 +1,149 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}
+
+  % --- Panel (a): Well-Conditioned Keys (kappa = 1) ---
+  \begin{axis}[
+    name=ax1,
+    dlplot,
+    width=6.9cm,
+    height=5.3cm,
+    ymode=log,
+    xmin=0, xmax=255,
+    ymin=2.5e-4, ymax=1.5,
+    xtick={0,50,100,150,200,250},
+    ytick={1e-3,1e-2,1e-1,1e0},
+    xlabel={Time step $t$},
+    ylabel={Relative error $\|\mathbf{S}_t - \mathbf{S}^\star\|_F^2 / \|\mathbf{S}^\star\|_F^2$},
+    title={\textbf{(a) Isotropic Keys ($\kappa = 1, d_k = 16$)}},
+    title style={font=\small\sffamily, text=dlSlate, yshift=3pt},
+    legend to name=ch07fig2legend,
+    legend columns=4,
+    legend style={
+      font=\footnotesize\sffamily,
+      draw=dlLightGray,
+      fill=white,
+      rounded corners=2pt,
+      /tikz/every even column/.append style={column sep=10pt}
+    }
+  ]
+
+    % Vertical reference line at t = d_k = 16
+    \addplot[dlGray, dashed, line width=0.8pt, forget plot] coordinates {(16,2.5e-4) (16,1.5)};
+    \node[font=\scriptsize\sffamily, text=dlGray, anchor=north west, rotate=90]
+      at (axis cs:20, 4.0e-4) {$t = d_k$};
+
+    % DeltaNet (LMS)
+    \addplot[dlCoral, mark=*, mark size=1.35pt, mark options={fill=dlCoral}] coordinates {
+      (1,0.94321) (4,0.80464) (8,0.63964) (12,0.51179) (16,0.40960)
+      (20,0.33464) (25,0.25381) (32,0.17282) (40,0.10958) (50,0.06315)
+      (65,0.02997) (80,0.01572) (100,0.00835) (125,0.00606) (150,0.00545)
+      (180,0.00538) (215,0.00500) (250,0.00526)
+    };
+    \addlegendentry{DeltaNet / LMS}
+
+    % MesaNet (CG-4)
+    \addplot[dlAmber, densely dashed, mark=triangle*, mark size=1.5pt, mark options={fill=dlAmber}] coordinates {
+      (1,0.93454) (4,0.76499) (8,0.52594) (12,0.33850) (16,0.20769)
+      (20,0.13698) (25,0.07884) (32,0.03898) (40,0.01849) (50,0.00900)
+      (65,0.00430) (80,0.00258) (100,0.00168) (125,0.00114) (150,0.00086)
+      (180,0.00066) (215,0.00052) (250,0.00044)
+    };
+    \addlegendentry{MesaNet (CG-4)}
+
+    % MesaNet (CG-8)
+    \addplot[dlBlue, dashdotted, mark=square*, mark size=1.25pt, mark options={fill=dlBlue}] coordinates {
+      (1,0.93454) (4,0.76499) (8,0.51446) (12,0.27981) (16,0.11822)
+      (20,0.04985) (25,0.01886) (32,0.00807) (40,0.00472) (50,0.00295)
+      (65,0.00209) (80,0.00159) (100,0.00123) (125,0.00098) (150,0.00078)
+      (180,0.00062) (215,0.00050) (250,0.00043)
+    };
+    \addlegendentry{MesaNet (CG-8)}
+
+    % Exact RLS
+    \addplot[dlTeal, line width=1.6pt] coordinates {
+      (1,0.93454) (4,0.76499) (8,0.51446) (12,0.27433) (16,0.12494)
+      (20,0.03095) (25,0.01300) (32,0.00698) (40,0.00446) (50,0.00294)
+      (65,0.00209) (80,0.00159) (100,0.00123) (125,0.00098) (150,0.00078)
+      (180,0.00062) (215,0.00050) (250,0.00043)
+    };
+    \addlegendentry{Exact RLS}
+
+    % Callout for constant-step LMS noise floor
+    \node[font=\scriptsize\sffamily, text=dlCoral, anchor=south east]
+      at (axis cs:248, 0.0075) {LMS misadjustment floor};
+
+  \end{axis}
+
+  % --- Panel (b): Correlated Keys (kappa = 100) ---
+  \begin{axis}[
+    name=ax2,
+    at={($(ax1.east)+(1.35cm,0)$)},
+    anchor=west,
+    dlplot,
+    width=6.9cm,
+    height=5.3cm,
+    ymode=log,
+    xmin=0, xmax=255,
+    ymin=2.5e-4, ymax=1.5,
+    xtick={0,50,100,150,200,250},
+    ytick={1e-3,1e-2,1e-1,1e0},
+    yticklabels={},
+    xlabel={Time step $t$},
+    title={\textbf{(b) Correlated Keys ($\kappa = 100, d_k = 16$)}},
+    title style={font=\small\sffamily, text=dlSlate, yshift=3pt}
+  ]
+
+    % Vertical reference line at t = d_k = 16
+    \addplot[dlGray, dashed, line width=0.8pt] coordinates {(16,2.5e-4) (16,1.5)};
+    \node[font=\scriptsize\sffamily, text=dlGray, anchor=north west, rotate=90]
+      at (axis cs:20, 4.0e-4) {$t = d_k$};
+
+    % DeltaNet (LMS)
+    \addplot[dlCoral, mark=*, mark size=1.35pt, mark options={fill=dlCoral}] coordinates {
+      (1,0.94690) (4,0.83259) (8,0.70876) (12,0.62950) (16,0.56618)
+      (20,0.51712) (25,0.46694) (32,0.40905) (40,0.35337) (50,0.30510)
+      (65,0.24900) (80,0.20937) (100,0.17123) (125,0.13700) (150,0.11311)
+      (180,0.09097) (215,0.07194) (250,0.05805)
+    };
+
+    % MesaNet (CG-4)
+    \addplot[dlAmber, densely dashed, mark=triangle*, mark size=1.5pt, mark options={fill=dlAmber}] coordinates {
+      (1,0.92885) (4,0.75058) (8,0.55175) (12,0.43741) (16,0.37673)
+      (20,0.34446) (25,0.31257) (32,0.28523) (40,0.26403) (50,0.24809)
+      (65,0.23076) (80,0.22131) (100,0.21254) (125,0.20895) (150,0.20809)
+      (180,0.20501) (215,0.20161) (250,0.19854)
+    };
+
+    % MesaNet (CG-8)
+    \addplot[dlBlue, dashdotted, mark=square*, mark size=1.25pt, mark options={fill=dlBlue}] coordinates {
+      (1,0.92885) (4,0.75058) (8,0.51658) (12,0.32512) (16,0.21247)
+      (20,0.15628) (25,0.11552) (32,0.08524) (40,0.06426) (50,0.05359)
+      (65,0.04363) (80,0.03812) (100,0.03287) (125,0.03045) (150,0.02954)
+      (180,0.02740) (215,0.02608) (250,0.02626)
+    };
+
+    % Exact RLS
+    \addplot[dlTeal, line width=1.6pt] coordinates {
+      (1,0.92885) (4,0.75058) (8,0.51658) (12,0.32776) (16,0.24007)
+      (20,0.12137) (25,0.06425) (32,0.03785) (40,0.02546) (50,0.01674)
+      (65,0.01158) (80,0.00891) (100,0.00675) (125,0.00544) (150,0.00423)
+      (180,0.00331) (215,0.00269) (250,0.00237)
+    };
+
+    % Informative annotations on panel (b)
+    \node[font=\scriptsize\sffamily, text=dlAmber, anchor=south east]
+      at (axis cs:248, 0.255) {Krylov truncation (CG-4)};
+    \node[font=\scriptsize\sffamily, text=dlTeal, anchor=north east]
+      at (axis cs:248, 0.0019) {$\approx 24\times$ lower than LMS};
+
+  \end{axis}
+
+  % Shared centered legend below both panels
+  \node[anchor=north] at ($(ax1.south)!0.5!(ax2.south)+(0,-1.05cm)$)
+    {\pgfplotslegendfromname{ch07fig2legend}};
+
+\end{tikzpicture}
+\end{document}

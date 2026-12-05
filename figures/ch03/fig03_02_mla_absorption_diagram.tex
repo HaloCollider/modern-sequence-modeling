@@ -1,0 +1,135 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[
+  box/.style={dlblock, minimum width=2.0cm, minimum height=0.72cm, font=\scriptsize\sffamily, inner sep=4pt},
+  boxTeal/.style={dlblockTeal, minimum width=2.0cm, minimum height=0.72cm, font=\scriptsize\sffamily, inner sep=4pt},
+  boxAmber/.style={dlblockAmber, minimum width=2.0cm, minimum height=0.72cm, font=\scriptsize\sffamily, inner sep=4pt},
+  boxPurple/.style={dlblockPurple, minimum width=2.3cm, minimum height=0.78cm, font=\scriptsize\sffamily, inner sep=4pt},
+  boxNeut/.style={dlblockNeutral, minimum width=1.18cm, minimum height=0.68cm, font=\scriptsize\sffamily, inner sep=4pt},
+  tlab/.style={font=\tiny\ttfamily, text=dlGray, fill=white, inner sep=1.2pt},
+  plab/.style={font=\footnotesize\sffamily\bfseries, text=dlSlate}
+]
+
+% ============================================================
+% PANEL (a): Training / Prefill View (Materialized K, V)
+% ============================================================
+\draw[dlgroup] (-0.45, 0.55) rectangle (18.45, 5.45);
+\node[plab, anchor=west] at (-0.25, 5.16)
+  {(a) Training and Prefill: Materialized Per-Head Keys and Values (Standard FlashAttention)};
+
+% Input U
+\node[boxNeut] (u_tr) at (0.38, 2.95) {$\mathbf{U}$\\{\tiny\ttfamily [B,T,d]}};
+
+% Upper branch: Q^C and Q^R
+\node[box, minimum width=2.55cm] (wq_tr) at (4.15, 4.35)
+  {$\mathbf{W}_Q,\;\mathbf{W}_{QR}\!+\!\mathrm{RoPE}$\\[-1pt]{\tiny Queries $\mathbf{Q}^C, \mathbf{Q}^R$}};
+
+% Middle branch: Shared KV Latent -> W_UK, W_UV
+\node[boxTeal, minimum width=1.55cm] (wdkv_tr) at (2.85, 2.95) {$\mathbf{W}_{DKV}$};
+\node[boxTeal, minimum width=1.60cm, line width=1.05pt] (c_tr) at (5.65, 2.95)
+  {Latent $\mathbf{C}$\\[-1pt]{\tiny\ttfamily [B,T,d\_c]}};
+\node[box, minimum width=1.65cm] (wuk_tr) at (8.55, 3.60) {$\mathbf{W}_{UK}$\\[-1pt]{\tiny Key $\mathbf{K}^C$}};
+\node[box, minimum width=1.65cm] (wuv_tr) at (8.55, 2.30) {$\mathbf{W}_{UV}$\\[-1pt]{\tiny Val $\mathbf{V}^C$}};
+
+% Bottom branch: Shared Decoupled RoPE Key
+\node[boxAmber, minimum width=2.55cm] (wkr_tr) at (5.65, 1.25)
+  {$\mathbf{W}_{KR}\!+\!\mathrm{RoPE}$\\[-1pt]{\tiny Shared $\mathbf{K}^R$ (1 head)}};
+
+% Attention and Output
+\node[box, minimum width=2.35cm, minimum height=1.60cm, line width=1.0pt] (attn_tr) at (12.15, 2.95)
+  {\textbf{Causal Softmax}\\\textbf{Attention}\\[2pt]{\tiny head dim $d_k\!+\!d_r$}\\{\tiny val dim $d_v$}};
+\node[box, minimum width=1.35cm] (wo_tr) at (15.55, 2.95) {$\mathbf{W}_O$};
+\node[boxNeut] (y_tr) at (17.65, 2.95) {$\mathbf{Y}$\\{\tiny\ttfamily [B,T,d]}};
+
+% Edges for Panel (a)
+\draw[dlarrow] (u_tr.north) |- (wq_tr.west);
+\draw[dlarrow] (u_tr.east) -- (wdkv_tr.west);
+\draw[dlarrow] (u_tr.south) |- (wkr_tr.west);
+
+\draw[dlarrow] (wdkv_tr.east) -- (c_tr.west);
+\draw[dlarrow] (c_tr.east) -- ++(0.35, 0) |- (wuk_tr.west);
+\draw[dlarrow] (c_tr.east) -- ++(0.35, 0) |- (wuv_tr.west);
+
+% Q to Attn
+\draw[dlarrow] (wq_tr.east) -| node[pos=0.35, above=2pt, tlab] {[B,n\_h,T,d\_k+d\_r]} (attn_tr.north);
+% K^C, V^C to Attn
+\draw[dlarrow] (wuk_tr.east) -- node[above=2pt, tlab] {[B,n\_h,T,d\_k]} (attn_tr.west |- wuk_tr.east);
+\draw[dlarrow] (wuv_tr.east) -- node[below=2pt, tlab] {[B,n\_h,T,d\_v]} (attn_tr.west |- wuv_tr.east);
+% K^R to Attn
+\draw[dlarrow] (wkr_tr.east) -| node[pos=0.35, below=2pt, tlab] {[B,1,T,d\_r] (broadcast)} (attn_tr.south);
+
+% Attn to W_O to Y
+\draw[dlarrow] (attn_tr.east) -- node[above=2pt, tlab] {[B,n\_h,T,d\_v]} (wo_tr.west);
+\draw[dlarrow] (wo_tr.east) -- (y_tr.west);
+
+
+% ============================================================
+% PANEL (b): Autoregressive Decode View (Absorbed Weights)
+% ============================================================
+\draw[dlgroup] (-0.45, -5.30) rectangle (18.45, -0.05);
+\node[plab, anchor=west] at (-0.25, -0.34)
+  {(b) Autoregressive Decode: Absorbed Projections and Shared Latent KV Cache};
+
+% Input u_t aligned with middle track (y = -2.35)
+\node[boxNeut] (u_dec) at (0.38, -2.35) {$\mathbf{u}_t$\\{\tiny\ttfamily [B,1,d]}};
+
+% Absorbed Query (Content) + RoPE Query
+\node[boxPurple, minimum width=2.85cm] (wq_abs) at (3.75, -1.20)
+  {\textbf{Absorbed} $\mathbf{W}_{Q,h}\mathbf{W}_{UK,h}^\top$\\[-1pt]{\tiny $\widetilde{\mathbf{q}}_{t,h}^C \in \mathbb{R}^{d_c}$}};
+\node[boxAmber, minimum width=2.85cm] (wqr_dec) at (3.75, -2.35)
+  {$\mathbf{W}_{QR,h}\!+\!\mathrm{RoPE}$\\[-1pt]{\tiny $\mathbf{q}_{t,h}^R \in \mathbb{R}^{d_r}$}};
+
+% Cache write projection
+\node[boxTeal, minimum width=2.35cm] (write_dec) at (2.85, -4.18)
+  {$\mathbf{W}_{DKV},\;\mathbf{W}_{KR}\!+\!\mathrm{RoPE}$\\[-1pt]{\tiny Append $(\mathbf{c}_t, \mathbf{k}_t^R)$}};
+
+% Persistent Compressed KV Cache Box
+\node[rectangle, rounded corners=4pt, draw=dlTeal, fill=dlTealFill, line width=1.15pt,
+      minimum width=3.65cm, minimum height=1.22cm, align=center, inner sep=4pt,
+      font=\scriptsize\sffamily, text=dlSlate] (kvcache) at (7.05, -4.18)
+  {\textbf{Persistent KV Cache}\\[1pt]
+   $\mathbf{C}_{1:t}$ {\tiny\ttfamily [B,T,d\_c]} \;+\; $\mathbf{K}_{1:t}^R$ {\tiny\ttfamily [B,1,T,d\_r]}\\[-1pt]
+   {\tiny\color{dlTeal}\textbf{Only $d_c + d_r$ scalars / token}}};
+
+% Latent-space attention operator (compact equations, generous margins!)
+\node[box, minimum width=3.55cm, minimum height=1.65cm, line width=1.0pt, inner sep=5pt] (attn_dec) at (9.75, -1.78)
+  {\textbf{Latent Attention}\\[3pt]
+   {\tiny $s_{tj}^{(h)} = (\widetilde{\mathbf{q}}_{t,h}^C)^\top \mathbf{c}_j + (\mathbf{q}_{t,h}^R)^\top \mathbf{k}_j^R$}\\[2pt]
+   {\tiny $\widetilde{\mathbf{o}}_{t,h} = \sum_{j \le t} a_{tj}^{(h)}\,\mathbf{c}_j$}};
+
+% Absorbed Output projection (generous gap from attn_dec AND y_dec!)
+\node[boxPurple, minimum width=2.75cm] (wo_abs) at (14.80, -1.78)
+  {\textbf{Absorbed} $\mathbf{W}_{UV,h}\mathbf{W}_{O,h}$\\[-1pt]{\tiny Latent-to-model readout}};
+
+% Output y_t
+\node[boxNeut] (y_dec) at (17.65, -1.78) {$\mathbf{y}_t$\\{\tiny\ttfamily [B,1,d]}};
+
+% Edges for Panel (b)
+\draw[dlarrow] (u_dec.north) |- (wq_abs.west);
+\draw[dlarrow] (u_dec.east) -- (wqr_dec.west);
+\draw[dlarrow] (u_dec.south) |- (write_dec.west);
+
+\draw[dlarrow] (wq_abs.east) -- node[above=2pt, tlab] {[B,n\_h,1,d\_c]} (attn_dec.west |- wq_abs.east);
+\draw[dlarrow] (wqr_dec.east) -- node[below=2pt, tlab] {[B,n\_h,1,d\_r]} (attn_dec.west |- wqr_dec.east);
+
+\draw[dlarrow] (write_dec.east) -- node[above=2pt, tlab] {append} (kvcache.west);
+\draw[dlarrow, draw=dlTeal, line width=1.05pt] (kvcache.east) -| node[pos=0.72, right=3pt, tlab] {read once / step} (attn_dec.south);
+
+\draw[dlarrow] (attn_dec.east) -- node[above=2pt, tlab] {[B,n\_h,1,d\_c]} (wo_abs.west);
+\draw[dlarrow] (wo_abs.east) -- (y_dec.west);
+
+% ============================================================
+% BOTTOM MEMORY COMPRESSION SUMMARY BANNER
+% ============================================================
+\node[rectangle, rounded corners=3pt, draw=dlBlue, fill=dlBlueFill, line width=0.8pt,
+      minimum width=18.90cm, minimum height=0.64cm, align=center,
+      font=\scriptsize\sffamily, text=dlSlate] at (9.00, -5.92)
+  {\textbf{KV Cache per Token per Layer:}\quad
+   Standard MHA: $n_h(d_k + d_v) = 2 n_h d_k$ \;\;$\longrightarrow$\;\;
+   MLA: $d_c + d_r$ \quad
+   {\color{dlBlue}(e.g., $n_h\!=\!128,\; d_k\!=\!d_v\!=\!128,\; d_c\!=\!512,\; d_r\!=\!64 \implies 32{,}768 \to 576$, a \textbf{56.9$\times$} reduction)}};
+
+\end{tikzpicture}
+\end{document}

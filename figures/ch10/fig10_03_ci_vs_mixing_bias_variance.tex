@@ -1,0 +1,147 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}
+
+% =========================================================================
+% PANEL (a): EXCESS MSE VS. PANEL DIMENSION C (FIXED T = 1600, r = 32)
+% Parameters: sigma_eps^2 = 1.0, nu_delta^2 = 0.005, nu_psi^2 = 0.015
+%             CI bias floor = 0.020, T/r = 50
+% =========================================================================
+\begin{axis}[
+  dlplot,
+  name=panelA,
+  width=7.3cm,
+  height=5.6cm,
+  ymode=log,
+  xmin=1, xmax=44,
+  ymin=0.012, ymax=7.0,
+  xlabel={Panel channel dimension $C$},
+  ylabel={Per-channel excess MSE $\mathcal{R}$},
+  title={\sffamily\small\bfseries (a) Risk vs.\ Panel Width ($T = 1600$, $r = 32$)},
+  title style={yshift=3pt, text=dlSlate},
+  xtick={1,10,20,30,40},
+  ytick={0.02,0.04,0.1,0.5,2,5},
+  yticklabels={0.02,0.04,0.1,0.5,2.0,5.0},
+  legend to name=sharedRiskLegend,
+  legend columns=3,
+  legend cell align=left,
+  legend style={
+    font=\scriptsize\sffamily,
+    draw=dlLightGray,
+    fill=white,
+    rounded corners=3pt,
+    inner sep=4pt,
+    column sep=8pt,
+    /tikz/every even column/.append style={column sep=12pt}
+  }
+]
+
+% Full Channel-Mixing (CM): r*C / (T - r*C - 1), T=1600, r=32
+\addplot[dlCoral, line width=1.45pt, domain=1:43, samples=160]
+  {32*x / (1600 - 32*x - 1)};
+\addlegendentry{Full Channel-Mixing (CM)}
+
+% Pooled Channel-Independent (CI): 0.020 + r / (C*T - r - 1)
+\addplot[dlBlue, line width=1.45pt, domain=1:44, samples=160]
+  {0.020 + 32 / (1600*x - 33)};
+\addlegendentry{Channel-Independent (CI)}
+
+% Unpooled Channel-Specific (CS): 0.015 + 1.015*r/(T-r-1) = 0.0357
+\addplot[dlAmber, dashed, line width=1.35pt, domain=1:44, samples=40]
+  {0.015 + 1.015 * 32 / (1600 - 33)};
+\addlegendentry{Unpooled Univariate (CS)}
+
+% Irreducible CI bias floor = 0.020
+\addplot[dlGray, dotted, line width=1.15pt, domain=1:44, samples=2] {0.020};
+\addlegendentry{CI bias floor ($\bar{\nu}_\delta^2 + \bar{\nu}_\psi^2$)}
+
+% Dummy legend entry for Low-Rank Factor Mixing (plotted in panel b)
+\addlegendimage{dlTeal, dashdotted, line width=1.45pt}
+\addlegendentry{Low-Rank Factor Mixing ($K=2$)}
+
+% Crossover marker between CM and CI at C* ~ 1.67
+\fill[dlSlate] (axis cs:1.67, 0.0345) circle (2.0pt);
+\node[font=\scriptsize\sffamily, text=dlSlate, anchor=west] at (axis cs:2.8, 0.072) {$C^\star \approx 2$};
+\draw[->, dlSlate, line width=0.65pt] (axis cs:2.8, 0.064) -- (axis cs:1.85, 0.039);
+
+% Clean annotation in empty upper-left/mid-right whitespace
+\node[font=\scriptsize\sffamily, text=dlCoral, align=left, anchor=west] at (axis cs:19, 0.22)
+  {CM diverges as\\$C \to T/r = 50$};
+\draw[->, dlCoral, line width=0.65pt] (axis cs:25, 0.34) -- (axis cs:24.5, 0.90);
+
+\node[font=\scriptsize\sffamily, text=dlAmber, anchor=east] at (axis cs:43, 0.052)
+  {No cross-series pooling};
+
+\end{axis}
+
+% =========================================================================
+% PANEL (b): EXCESS MSE VS. SAMPLE LENGTH T (FIXED C = 64, r = 32)
+% r*C = 2048, CI bias floor = 0.020, T_crit ~ 104449
+% =========================================================================
+\begin{axis}[
+  dlplot,
+  name=panelB,
+  at={($(panelA.east)+(1.75cm,0)$)},
+  anchor=west,
+  width=7.3cm,
+  height=5.6cm,
+  xmode=log,
+  ymode=log,
+  xmin=2800, xmax=900000,
+  ymin=0.0005, ymax=6.0,
+  xlabel={Sample length $T$ (log scale)},
+  ylabel={Per-channel excess MSE $\mathcal{R}$},
+  title={\sffamily\small\bfseries (b) Risk vs.\ History Length ($C = 64$, $r = 32$)},
+  title style={yshift=3pt, text=dlSlate},
+  xtick={3000,10000,100000,500000},
+  xticklabels={$3\times 10^3$,$10^4$,$10^5$,$5\times 10^5$},
+  ytick={0.001,0.005,0.02,0.1,1.0},
+  yticklabels={0.001,0.005,0.02,0.1,1.0}
+]
+
+% Shaded regimes separated at T_crit = 104449
+\fill[dlBlueFill, opacity=0.45] (axis cs:2800, 0.0005) rectangle (axis cs:104449, 6.0);
+\fill[dlTealFill, opacity=0.35] (axis cs:104449, 0.0005) rectangle (axis cs:900000, 6.0);
+
+% Full Channel-Mixing (CM): 2048 / (T - 2049)
+\addplot[dlCoral, line width=1.45pt, domain=2800:900000, samples=200]
+  {2048 / (x - 2049)};
+
+% Pooled Channel-Independent (CI): 0.020 + 32/(64*T - 33)
+\addplot[dlBlue, line width=1.45pt, domain=2800:900000, samples=120]
+  {0.020 + 32 / (64*x - 33)};
+
+% Structured Rank-K Mixing (K = 2): per-channel DOF r*(1 + 2K) = 160
+\addplot[dlTeal, dashdotted, line width=1.45pt, domain=2800:900000, samples=160]
+  {160 / (x - 161)};
+
+% Vertical crossover line at T_crit = 104449
+\draw[dlSlate, dashed, line width=0.9pt] (axis cs:104449, 0.0005) -- (axis cs:104449, 6.0);
+\fill[dlSlate] (axis cs:104449, 0.020) circle (2.2pt);
+
+% Regime annotations
+\node[font=\scriptsize\sffamily\bfseries, text=dlBlue, align=center] at (axis cs:17500, 2.75)
+  {CI-Dominant\\(Low SNR / Finite $T$)};
+\node[font=\scriptsize\sffamily\bfseries, text=dlTeal, align=center] at (axis cs:320000, 2.75)
+  {Mixing-Dominant\\($T > T_{\mathrm{crit}}$)};
+
+% Crossover label anchored safely inside right edge
+\node[font=\scriptsize\sffamily, text=dlSlate, fill=white, fill opacity=0.90, text opacity=1, inner sep=2.5pt, anchor=east]
+  at (axis cs:780000, 0.16) {$T_{\mathrm{crit}} \approx \dfrac{rC}{\mathrm{SNR}_{\mathrm{cross}}}$};
+\draw[->, dlSlate, line width=0.65pt] (axis cs:210000, 0.082) -- (axis cs:112000, 0.024);
+
+% Low-rank crossover note placed cleanly inside lower-left whitespace
+\fill[dlTeal] (axis cs:8161, 0.020) circle (2.0pt);
+\node[font=\scriptsize\sffamily, text=dlTeal, align=left, anchor=west] at (axis cs:3900, 0.0020)
+  {Low-rank beats CI\\$12\times$ earlier};
+\draw[->, dlTeal, line width=0.65pt] (axis cs:9200, 0.0046) -- (axis cs:8350, 0.017);
+
+\end{axis}
+
+% Shared clean legend centered below both panels
+\node[anchor=north] at ($(panelA.south east)!0.5!(panelB.south west) - (0, 1.05cm)$) {\pgfplotslegendfromname{sharedRiskLegend}};
+
+\end{tikzpicture}
+\end{document}

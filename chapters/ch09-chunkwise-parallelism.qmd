@@ -1,0 +1,773 @@
+# Chunkwise Parallelism {#sec-ch09}
+
+Asymptotic operation counts do not predict training throughput on modern matrix accelerators. A linear-time matrix-state recurrence executes $\Theta(T d_k d_v)$ floating-point operations across a sequence of length $T$, strictly below the $\Theta(T^2 d_k)$ operation count of causal softmax attention once $T$ exceeds the head dimension $d_v$. Yet a direct sequential or prefix-scan implementation of that recurrence routinely runs slower than FlashAttention-2 [@dao2024flashattention2] up to sequence lengths of $T = 16{,}384$ or more. The inversion arises from a structural mismatch between vector-level recurrence algorithms and the hardware hierarchy of contemporary GPUs: modern accelerators devote more than $90\%$ of their peak arithmetic throughput to low-precision matrix-matrix multiplication (MMA) pipelines fed from tiny on-chip static memory (SRAM), whereas high-bandwidth memory (HBM) transfers remain two orders of magnitude slower per byte than matrix arithmetic per operation. Any temporal operator that fails to pack its work into dense matrix-matrix contractions with high data reuse stalls against the HBM bandwidth ceiling regardless of how few asymptotic operations it performs.
+
+Reconciling linear-time state evolution with Tensor Core utilization requires a second layer of algorithmic design beyond the operator definitions of @sec-ch04 through @sec-ch08. Rather than executing token-by-token recurrences or tree-structured associative scans directly over length $T$, hardware-efficient sequence models partition the sequence into $N_c = T / B_c$ contiguous chunks of length $B_c$, compute intra-chunk token interactions via parallel masked matrix multiplications, and propagate recurrent states only across the $N_c$ chunk boundaries. For scalar-gated and diagonal-gated recurrences such as Mamba-2 [@dao2024mamba2] and Gated Linear Attention [@yang2024gla], this block-matrix factorization follows directly from the associativity of elementwise decay. For error-correcting recurrences built from non-commutative rank-1 Householder transitions—DeltaNet [@yang2024deltanet] and Gated DeltaNet [@yang2025gateddeltanet]—parallelizing across chunks demands compact WY and UT factorizations [@bischof1987wy; @joffrain2006accumulating] that collapse $B_c$ sequential rank-1 projections into a single $B_c \times B_c$ unit lower-triangular linear solve followed by dense matrix multiplications. The same hardware analysis also exposes why single-step online decoding remains memory-bandwidth-bound for every recurrent architecture, clarifies the exact crossover horizon where fixed-state streaming beats KV-cache attention, and determines the numerical precision boundary separating stable long-horizon continuous filtering from catastrophic floating-point drift.
+
+## Why Prefix Scans Stall on Accelerators {#sec-ch09-scan-bottleneck}
+
+Linear recurrences of the canonical form
+$$
+\mathbf{S}_t = \mathbf{G}_t \odot \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top, \qquad \mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t,
+$$ {#eq-ch09-canonical-diag}
+where $\mathbf{q}_t, \mathbf{k}_t \in \mathbb{R}^{d_k}$, $\mathbf{v}_t, \mathbf{o}_t \in \mathbb{R}^{d_v}$, $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$, and $\mathbf{G}_t \in (0, 1]^{d_v \times d_k}$, admit parallel evaluation in $O(\log T)$ span via Blelloch's work-efficient parallel prefix scan [@blelloch1990prefix]. Under the classical PRAM cost model, a parallel scan appears to solve the sequential bottleneck of recurrent networks: total work remains $\Theta(T d_k d_v)$ while parallel depth collapses from $T$ to $2 \log_2 T$. On GPU hardware, however, the PRAM model omits the two physical constraints that dominate wall-clock latency: the ratio between arithmetic throughput and off-chip memory bandwidth, and the bifurcation between general-purpose vector ALUs and specialized matrix-multiply units.
+
+### Roofline Mechanics on Matrix Units {#sec-ch09-roofline}
+
+The roofline performance model [@williams2009roofline] bounds the attainable compute rate of any kernel as a function of its arithmetic intensity—the ratio of floating-point operations executed to bytes transferred across the slowest traversed memory boundary.
+
+::: {#def-ch09-roofline}
+## Roofline Ceiling and Hardware Ridge Point
+Consider an accelerator executing a kernel that performs $W$ floating-point operations and transfers $Q_{\mathrm{mem}}$ bytes between off-chip HBM and on-chip compute units. The kernel's *arithmetic intensity* is
+$$
+I := \frac{W}{Q_{\mathrm{mem}}} \qquad [\operatorname{FLOPs}/\text{byte}].
+$$ {#eq-ch09-ai-def}
+If the targeted execution pipeline sustains peak compute rate $P_{\mathrm{peak}}$ ($\operatorname{FLOPs}/\text{s}$) and off-chip memory sustains peak bandwidth $B_{\mathrm{HBM}}$ ($\text{bytes}/\text{s}$), then the attainable performance $P_{\mathrm{att}}(I)$ satisfies
+$$
+P_{\mathrm{att}}(I) \le \min\left(P_{\mathrm{peak}},\; B_{\mathrm{HBM}} \cdot I\right).
+$$ {#eq-ch09-roofline-bound}
+The transition between the memory-bandwidth-bound regime ($I < I^*$) and the compute-bound regime ($I \ge I^*$) occurs at the *hardware ridge point*
+$$
+I^* := \frac{P_{\mathrm{peak}}}{B_{\mathrm{HBM}}}.
+$$ {#eq-ch09-ridge-point}
+:::
+
+A decisive feature of contemporary accelerators is that they possess not one compute ceiling $P_{\mathrm{peak}}$, but two widely separated ceilings corresponding to distinct execution pipelines. Taking an NVIDIA H100 SXM5 GPU as a concrete reference point, HBM3 delivers $B_{\mathrm{HBM}} \approx 3.35\,\text{TB/s}$, standard FP32 SIMT vector units deliver $P_{\mathrm{SIMT}} \approx 67\,\text{TFLOP/s}$, and dense BF16 Tensor Core matrix units deliver $P_{\mathrm{TC}} \approx 989\,\text{TFLOP/s}$—a $14.8\times$ gap in peak arithmetic rate on the exact same die. Their ridge points therefore differ by the same factor:
+$$
+I_{\mathrm{SIMT}}^* = \frac{67 \times 10^{12}}{3.35 \times 10^{12}} \approx 20\,\operatorname{FLOPs}/\text{byte}, \qquad
+I_{\mathrm{TC}}^* = \frac{989 \times 10^{12}}{3.35 \times 10^{12}} \approx 295\,\operatorname{FLOPs}/\text{byte}.
+$$ {#eq-ch09-h100-ridges}
+To approach full utilization of modern silicon, a sequence kernel must satisfy two simultaneous conditions: its dominant computations must map onto dense matrix-matrix instructions ($\mathbf{C} = \mathbf{A}\mathbf{B} + \mathbf{C}$ with contraction dimension $\ge 16$) so that it targets $P_{\mathrm{TC}}$ rather than $P_{\mathrm{SIMT}}$, and its HBM arithmetic intensity $I$ must scale well above $I_{\mathrm{SIMT}}^*$ toward $I_{\mathrm{TC}}^*$.
+
+Causal softmax attention satisfies both conditions once tiled into on-chip SRAM by FlashAttention [@dao2022flashattention; @dao2024flashattention2]. Partitioning queries into blocks of $B_r$ rows and keys and values into blocks of $B_c$ rows keeps the $B_r \times B_c$ attention score matrix strictly inside SRAM, never writing the $O(T^2)$ intermediate matrix to HBM. For causal self-attention with head dimension $d_k = d_v = d_h$ in BF16 ($b_{\mathrm{io}} = 2$ bytes per element), each outer query block of size $B_r$ streams on average $T / 2$ key-value pairs ($2 b_{\mathrm{io}} (T/2) d_h$ bytes) while executing two dense matrix multiplications ($\mathbf{Q}_i \mathbf{K}_j^\top$ and $\mathbf{P}_{ij} \mathbf{V}_j$) totaling $4 B_r (T/2) d_h$ Tensor Core FLOPs. For $T \gg B_r$, the HBM arithmetic intensity of causal FlashAttention-2 forward propagation is therefore
+$$
+I_{\mathrm{FA2}} \approx \frac{2 B_r T d_h}{b_{\mathrm{io}} T d_h} = \frac{2 B_r}{b_{\mathrm{io}}} = B_r \qquad (\text{at } b_{\mathrm{io}} = 2).
+$$ {#eq-ch09-fa2-ai}
+At $B_r = 128$, FlashAttention-2 achieves $I_{\mathrm{FA2}} \approx 128\,\operatorname{FLOPs}/\text{byte}$ in the forward pass and over $200\,\operatorname{FLOPs}/\text{byte}$ in the backward pass, driving BF16 Tensor Cores directly rather than stalling on SIMT ALUs. Any linear-time competitor must be evaluated against this hardware baseline.
+
+### Arithmetic Intensity of Associative Scans {#sec-ch09-scan-intensity}
+
+To evaluate @eq-ch09-canonical-diag with a Blelloch parallel prefix scan, we associate each time step $t \in \{1, \dots, T\}$ with the affine map tuple $(\mathbf{G}_t, \mathbf{U}_t)$, where $\mathbf{U}_t := \mathbf{v}_t \mathbf{k}_t^\top \in \mathbb{R}^{d_v \times d_k}$, and define the left-to-right composition operator $\bullet$ on pairs in $\mathbb{R}^{d_v \times d_k} \times \mathbb{R}^{d_v \times d_k}$ by
+$$
+(\mathbf{G}_a, \mathbf{U}_a) \bullet (\mathbf{G}_b, \mathbf{U}_b)
+:= \left(\mathbf{G}_b \odot \mathbf{G}_a,\; \mathbf{G}_b \odot \mathbf{U}_a + \mathbf{U}_b\right).
+$$ {#eq-ch09-assoc-op}
+Direct expansion confirms associativity:
+$$
+\begin{aligned}
+\left((\mathbf{G}_1, \mathbf{U}_1) \bullet (\mathbf{G}_2, \mathbf{U}_2)\right) \bullet (\mathbf{G}_3, \mathbf{U}_3)
+&= \left(\mathbf{G}_3 \odot \mathbf{G}_2 \odot \mathbf{G}_1,\; \mathbf{G}_3 \odot \mathbf{G}_2 \odot \mathbf{U}_1 + \mathbf{G}_3 \odot \mathbf{U}_2 + \mathbf{U}_3\right) \\
+&= (\mathbf{G}_1, \mathbf{U}_1) \bullet \left((\mathbf{G}_2, \mathbf{U}_2) \bullet (\mathbf{G}_3, \mathbf{U}_3)\right).
+\end{aligned}
+$$ {#eq-ch09-assoc-verify}
+With identity element $(\mathbf{1}_{d_v \times d_k}, \mathbf{0}_{d_v \times d_k})$, the inclusive prefix scan $(\mathbf{G}_1, \mathbf{U}_1) \bullet \cdots \bullet (\mathbf{G}_t, \mathbf{U}_t)$ recovers the exact state $\mathbf{S}_t$ in its second component at every step $t$.
+
+::: {#thm-ch09-scan-bottleneck}
+## Roofline Stall of Matrix-State Prefix Scans
+Let a single head of @eq-ch09-canonical-diag evolve matrix states $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ stored at $b_s$ bytes per scalar across sequence length $T$, with input/output vectors $\mathbf{q}_t, \mathbf{k}_t \in \mathbb{R}^{d_k}$ and $\mathbf{v}_t, \mathbf{o}_t \in \mathbb{R}^{d_v}$ stored at $b_{\mathrm{io}}$ bytes per scalar.
+1. **Materialized Blelloch Scan**: If intermediate state tuples or prefix states $\mathbf{S}_t$ are materialized in HBM, the scan performs $W_{\mathrm{scan}} = \Theta(T d_k d_v)$ FLOPs while transferring $Q_{\mathrm{scan}} = \Omega(b_s T d_k d_v)$ bytes, yielding constant arithmetic intensity
+   $$
+   I_{\mathrm{scan, HBM}} = \frac{W_{\mathrm{scan}}}{Q_{\mathrm{scan}}} = \Theta\left(\frac{1}{b_s}\right) = O(1) \qquad [\operatorname{FLOPs}/\text{byte}],
+   $$ {#eq-ch09-scan-ai-hbm}
+   independent of $T$, $d_k$, and $d_v$.
+2. **SRAM-Fused Scan**: Even if all intermediate states remain inside on-chip SRAM so that only $\mathbf{q}_t, \mathbf{k}_t, \mathbf{v}_t, \mathbf{o}_t$ and gate parameters traverse HBM, every operation in @eq-ch09-assoc-op is an elementwise multiply-add rather than a matrix-matrix product. Attainable performance is therefore capped by the vector SIMT ceiling $P_{\mathrm{SIMT}}$:
+   $$
+   P_{\mathrm{scan, SRAM}} \le \min\left(P_{\mathrm{SIMT}},\; B_{\mathrm{HBM}} \cdot \Theta\left(\frac{d_k d_v}{b_{\mathrm{io}}(d_k + d_v)}\right)\right) \ll P_{\mathrm{TC}}.
+   $$ {#eq-ch09-scan-sram-cap}
+:::
+
+::: {.proof}
+For Part 1, Blelloch's work-efficient algorithm executes an up-sweep reduction tree of $T - 1$ applications of $\bullet$ and a down-sweep distribution tree of $T - 1$ applications of $\bullet$, totaling $2(T - 1)$ binary compositions [@blelloch1990prefix]. Each composition performs $2 d_k d_v$ multiplications and $d_k d_v$ additions ($3 d_k d_v$ FLOPs for general elementwise $\mathbf{G}_t$, or $2 d_k d_v$ FLOPs when scalar $\alpha_t$ is broadcast). Including outer-product formation $\mathbf{v}_t \mathbf{k}_t^\top$ ($d_k d_v$ FLOPs per step) and matrix-vector readout $\mathbf{S}_t \mathbf{q}_t$ ($2 d_k d_v$ FLOPs per step), total arithmetic work is $W_{\mathrm{scan}} = c_w T d_k d_v$ with $c_w \in [7, 9]$. Meanwhile, materializing the input rank-1 terms $\mathbf{U}_t$ and prefix outputs $\mathbf{S}_t$ in HBM requires at minimum writing and reading $T$ matrices of size $d_v \times d_k$ across the scan and readout passes—and in practice reading and writing $O(T)$ internal tree nodes across multi-CTA synchronization barriers—moving $Q_{\mathrm{scan}} = c_m b_s T d_k d_v$ bytes with $c_m \ge 4$ (and typically $c_m \in [8, 12]$ when storing both $\mathbf{G}$ and $\mathbf{U}$). Dividing yields $I_{\mathrm{scan, HBM}} = c_w / (c_m b_s) \le 9 / (4 b_s)$, which is $O(1)$ regardless of matrix dimensions. For FP32 states ($b_s = 4$) and realistic $c_m = 4$–$8$, $I_{\mathrm{scan, HBM}} \approx 0.3$–$0.6\,\operatorname{FLOPs}/\text{byte}$.
+
+For Part 2, assume an ideal fused kernel keeps all intermediate scan states inside registers and shared memory, transferring only $\mathbf{q}_t, \mathbf{k}_t \in \mathbb{R}^{d_k}$ and $\mathbf{v}_t, \mathbf{o}_t \in \mathbb{R}^{d_v}$ (plus a scalar or key-dimensional gate) across HBM. Memory traffic drops to $Q_{\mathrm{fused}} = 2 b_{\mathrm{io}} T (d_k + d_v) + O(b_{\mathrm{io}} T d_k)$, raising HBM arithmetic intensity to $\Theta(d_k d_v / (b_{\mathrm{io}}(d_k + d_v)))$. However, the outer product $\mathbf{v}_t \mathbf{k}_t^\top$, the elementwise operator $\bullet$, and the single-vector readout $\mathbf{S}_t \mathbf{q}_t$ all have inner contraction dimension $1$ along time. None of these primitives can be lowered to matrix-matrix Tensor Core instructions, so every floating-point operation executes on scalar/vector SIMT pipelines whose maximum rate is $P_{\mathrm{SIMT}}$. On H100, $P_{\mathrm{SIMT}} / P_{\mathrm{TC}} \approx 0.068$, leaving more than $93\%$ of silicon compute idle even at infinite memory bandwidth.
+:::
+
+### Register Pressure and Non-Diagonal Blowup {#sec-ch09-scan-limits}
+
+The SRAM-fused selective scan introduced by Mamba-1 [@gu2024mamba] partially circumvents Part 1 of @thm-ch09-scan-bottleneck by holding the entire hidden state in GPU registers across a tile of time steps, never writing $\mathbf{S}_t$ to HBM. This design eliminates the $O(1)$ HBM catastrophe at small state dimensions ($N_s = 16$ per channel), lifting arithmetic intensity to roughly $10$–$15\,\operatorname{FLOPs}/\text{byte}$, but it immediately runs into two hard architectural walls that block scaling to the expressive matrix-state regimes of @sec-ch04 through @sec-ch06.
+
+First, **SRAM and register capacity caps state size**. An NVIDIA H100 streaming multiprocessor (SM) provides $256\,\text{KB}$ of register file and up to $228\,\text{KB}$ of shared memory, shared across all resident thread blocks and warps. Holding a single FP32 matrix state $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ with $d_k = d_v = 128$ consumes $4 \times 128^2 = 64\,\text{KB}$; holding the $B_t$ pairs $(\mathbf{G}, \mathbf{U})$ required by an in-SRAM Blelloch tree over even a modest tile of $B_t = 16$ steps demands $2 \times 16 \times 64\,\text{KB} = 2\,\text{MB}$—exceeding the entire SM's on-chip storage by nearly an order of magnitude. Consequently, SRAM-fused selective scans force either small state dimensions ($N_s = 16$, starving associative recall capacity per @sec-ch04) or spilling states back to HBM (collapsing arithmetic intensity back to $I_{\mathrm{scan, HBM}} \approx 0.5\,\operatorname{FLOPs}/\text{byte}$).
+
+Second, **associative scans fail completely on non-diagonal transitions**. In DeltaNet [@yang2024deltanet] and Gated DeltaNet [@yang2025gateddeltanet], the transition matrix $\mathbf{A}_t = \alpha_t (\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top) \in \mathbb{R}^{d_k \times d_k}$ is dense rather than diagonal. Applying Blelloch's scan to the general affine recurrence $\mathbf{S}_t = \mathbf{S}_{t-1} \mathbf{A}_t + \beta_t \mathbf{v}_t \mathbf{k}_t^\top$ requires the composition operator
+$$
+(\mathbf{A}_a, \mathbf{U}_a) \bullet (\mathbf{A}_b, \mathbf{U}_b)
+= \left(\mathbf{A}_a \mathbf{A}_b,\; \mathbf{U}_a \mathbf{A}_b + \mathbf{U}_b\right).
+$$ {#eq-ch09-nondiag-scan}
+Even though each leaf matrix $\mathbf{A}_t$ is identity-plus-rank-1, the product $\mathbf{A}_a \mathbf{A}_b$ at height $h$ of the scan tree has rank up to $\min(2^h, d_k)$ in its non-identity part, rapidly filling a dense $d_k \times d_k$ matrix. Computing $\mathbf{A}_a \mathbf{A}_b$ and $\mathbf{U}_a \mathbf{A}_b$ across $O(T)$ tree nodes inflates total work from $O(T d_k d_v)$ to $\Theta(T d_k^2 (d_k + d_v)) = \Theta(T d_k^3)$—destroying the asymptotic advantage of recurrent models for large $d_k$ while simultaneously blowing up intermediate state storage to $O(T d_k^2)$.
+
+![Roofline performance comparison on an NVIDIA H100 SXM5 (BF16 Tensor Core peak $989\,\text{TFLOP/s}$, FP32 SIMT vector peak $67\,\text{TFLOP/s}$, HBM3 bandwidth $3.35\,\text{TB/s}$). A materialized Blelloch prefix scan stalls at $I \approx 0.5\,\operatorname{FLOPs}/\text{byte}$ ($1.7\,\text{TFLOP/s}$). An SRAM-fused selective scan improves HBM reuse but remains trapped beneath the $67\,\text{TFLOP/s}$ SIMT vector roof. Chunkwise dual forms shift execution onto BF16 Tensor Cores and scale arithmetic intensity linearly in chunk size $B_c$, climbing from $14.4$ to $85.3\,\operatorname{FLOPs}/\text{byte}$ in forward pass ($d_k = d_v = 128$, checkpointed chunk states) and reaching $192\,\operatorname{FLOPs}/\text{byte}$ ($643\,\text{TFLOP/s}$) in fused forward-backward execution.](../figures/ch09/fig09_03_arithmetic_intensity_roofline){#fig-ch09-roofline width="92%"}
+
+@fig-ch09-roofline summarizes the hardware gap quantitatively. Escaping the $O(1)$ bandwidth stall and the $67\,\text{TFLOP/s}$ SIMT ceiling requires abandoning token-level scans in favor of block-structured matrix multiplications whose contraction dimension scales with a tunable chunk size $B_c$.
+
+## Chunkwise Dual Forms {#sec-ch09-chunk-dual}
+
+Every linear sequence operator admits two extreme representations: a *recurrent form* that updates $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ sequentially in $O(T d_k d_v)$ FLOPs with $O(1)$ Tensor Core reuse, and a *parallel quadratic form* that computes $\mathbf{O} = (\mathbf{M} \odot (\mathbf{Q} \mathbf{K}^\top)) \mathbf{V}$ in $O(T^2 d_k)$ FLOPs via large matrix multiplications. **Chunkwise parallelism** [@sun2023retnet; @yang2024gla; @dao2024mamba2] interpolates strictly between these two extremes. It fixes the structural defect of parallel scans—low arithmetic intensity and inability to use Tensor Cores—by blocking the sequence into chunks of length $B_c$ and applying the parallel matrix form locally inside every chunk while running the recurrent form only across chunk boundaries. The new cost it introduces is a controlled quadratic intra-chunk FLOP overhead proportional to $T B_c (d_k + d_v)$ plus $O(B_c^2)$ on-chip SRAM for intra-chunk score masks; as we prove below, choosing $B_c \approx d_h$ keeps total FLOPs within a factor of two of the minimal recurrence while unlocking Tensor Core throughput.
+
+### Block Matrix State Decomposition {#sec-ch09-block-decomp}
+
+Partition a sequence of length $T$ into $N_c = T / B_c$ contiguous chunks of length $B_c$ (padding $T$ to a multiple of $B_c$ if necessary). Index chunks by $m \in \{0, 1, \dots, N_c - 1\}$ and local positions within chunk $m$ by $r \in \{1, \dots, B_c\}$, so that global time step $t = m B_c + r$. Stack the per-chunk queries, keys, values, and outputs row-wise as
+$$
+\mathbf{Q}_{[m]},\, \mathbf{K}_{[m]} \in \mathbb{R}^{B_c \times d_k}, \qquad
+\mathbf{V}_{[m]},\, \mathbf{O}_{[m]} \in \mathbb{R}^{B_c \times d_v},
+$$ {#eq-ch09-chunk-tensors}
+where row $r$ of $\mathbf{Q}_{[m]}$ is $\mathbf{q}_{[m], r}^\top := \mathbf{q}_{m B_c + r}^\top$, and similarly for $\mathbf{K}_{[m]}, \mathbf{V}_{[m]}, \mathbf{O}_{[m]}$. Let $\mathbf{S}_{[m]} := \mathbf{S}_{m B_c} \in \mathbb{R}^{d_v \times d_k}$ denote the recurrent state *entering* chunk $m$, with $\mathbf{S}_{[0]} = \mathbf{S}_0$ (zero at sequence start, or a carried streaming state in @sec-ch09-streaming), and let $\mathbf{S}_{[m], r} := \mathbf{S}_{m B_c + r}$ denote the state after local step $r$ inside chunk $m$, so that $\mathbf{S}_{[m+1]} = \mathbf{S}_{[m], B_c}$.
+
+Consider first the unweighted linear attention recurrence $\mathbf{S}_t = \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$ with readout $\mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t$. Unrolling from the chunk boundary $r = 0$ gives
+$$
+\mathbf{S}_{[m], r} = \mathbf{S}_{[m]} + \sum_{j=1}^{r} \mathbf{v}_{[m], j} \mathbf{k}_{[m], j}^\top,
+$$ {#eq-ch09-unweighted-unroll}
+and right-multiplying by $\mathbf{q}_{[m], r}$ yields row $r$ of $\mathbf{O}_{[m]}$:
+$$
+\mathbf{o}_{[m], r}^\top
+= \mathbf{q}_{[m], r}^\top \mathbf{S}_{[m]}^\top + \sum_{j=1}^{r} \left(\mathbf{q}_{[m], r}^\top \mathbf{k}_{[m], j}\right) \mathbf{v}_{[m], j}^\top.
+$$ {#eq-ch09-unweighted-row}
+Stacking $r = 1, \dots, B_c$ produces the two-term chunkwise dual identity:
+$$
+\begin{aligned}
+\mathbf{S}_{[m+1]} &= \mathbf{S}_{[m]} + \mathbf{V}_{[m]}^\top \mathbf{K}_{[m]}, \\
+\mathbf{O}_{[m]} &= \underbrace{\mathbf{Q}_{[m]} \mathbf{S}_{[m]}^\top}_{\text{inter-chunk}} + \underbrace{\left(\mathbf{M}_{\mathrm{causal}} \odot \left(\mathbf{Q}_{[m]} \mathbf{K}_{[m]}^\top\right)\right) \mathbf{V}_{[m]}}_{\text{intra-chunk}},
+\end{aligned}
+$$ {#eq-ch09-unweighted-dual}
+where $(\mathbf{M}_{\mathrm{causal}})_{r, j} = \mathbb{I}[r \ge j]$ is the $B_c \times B_c$ lower-triangular causal mask.
+
+Geometrically, @eq-ch09-unweighted-dual partitions the $T \times T$ causal attention operator matrix into $N_c \times N_c$ square blocks of size $B_c \times B_c$, as illustrated in @fig-ch09-chunkwise. Every diagonal block $(m, m)$ is evaluated explicitly in parallel across all $N_c$ chunks via two dense $B_c \times B_c$ Tensor Core GEMMs. Every strictly lower off-diagonal block $(m, j)$ with $j < m$ has rank at most $d_k$ because it factors through the fixed-size state $\mathbf{S}_{[m]} \in \mathbb{R}^{d_v \times d_k}$; summing all off-diagonal blocks in row $m$ therefore collapses into a single inter-chunk GEMM $\mathbf{Q}_{[m]} \mathbf{S}_{[m]}^\top$ once the short length-$N_c$ chain $\mathbf{S}_{[0]} \to \mathbf{S}_{[1]} \to \cdots \to \mathbf{S}_{[N_c - 1]}$ has been propagated.
+
+![Chunkwise dual decomposition of a causal linear-state operator. (a) Partitioning the $T \times T$ sequence interaction matrix into $N_c$ chunks of width $B_c$ isolates $N_c$ independent lower-triangular diagonal blocks (computed in parallel via Tensor Core GEMMs) while compressing all strictly lower off-diagonal history into low-rank chunk-boundary states in $\mathbb{R}^{d_v \times d_k}$. (b) Corresponding execution graph separating the $B_c\times$-shortened inter-chunk state chain from parallel intra-chunk and inter-chunk matrix multiplications.](../figures/ch09/fig09_01_chunkwise_decomposition){#fig-ch09-chunkwise width="96%"}
+
+### Chunkwise Scalar and Vector Decay {#sec-ch09-gla-ssd}
+
+Extending @eq-ch09-unweighted-dual to data-dependent forgetting reveals an important structural divergence between **scalar per-head decay** (Mamba-2 SSD, @sec-ch05) and **key-wise vector decay** (GLA, @sec-ch04). Recall that Mamba-2 SSD [@dao2024mamba2] (originally written with state scalar $a_t$, input projections $\mathbf{B}_t, \mathbf{C}_t$, and channel values $\mathbf{x}_t$) maps into canonical notation as
+$$
+\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top, \qquad \alpha_t \in (0, 1],
+$$ {#eq-ch09-ssd-rec}
+whereas key-gated GLA [@yang2024gla] replaces $\alpha_t \mathbf{I}$ with a diagonal key-decay matrix:
+$$
+\mathbf{S}_t = \mathbf{S}_{t-1} \operatorname{diag}(\boldsymbol{\alpha}_t) + \mathbf{v}_t \mathbf{k}_t^\top, \qquad \boldsymbol{\alpha}_t \in (0, 1]^{d_k}.
+$$ {#eq-ch09-gla-rec}
+Both recurrences admit exact chunkwise dual forms, but with distinct numerical properties inside the intra-chunk block.
+
+::: {#thm-ch09-chunk-dual}
+## Chunkwise Dual Forms of Mamba-2 SSD and GLA
+Partition $t = m B_c + r$ ($m \in \{0, \dots, N_c - 1\}$, $r \in \{1, \dots, B_c\}$).
+
+1. **Chunkwise Mamba-2 SSD**: Define the chunk cumulative log-decay vector $\mathbf{g}_{[m]} \in (-\infty, 0]^{B_c}$ by $g_{[m], r} := \sum_{s=1}^{r} \log \alpha_{[m], s}$, prefix decay $p_{[m], r} := \exp(g_{[m], r})$, suffix decay $d_{[m], j} := \exp(g_{[m], B_c} - g_{[m], j})$, total chunk decay $\bar{\alpha}_{[m]} := \exp(g_{[m], B_c})$, and the $1$-semiseparable lower-triangular mask $\mathbf{L}_{[m]} \in \mathbb{R}^{B_c \times B_c}$ by
+   $$
+   (\mathbf{L}_{[m]})_{r, j} := \begin{cases}
+   \exp\left(g_{[m], r} - g_{[m], j}\right), & 1 \le j \le r \le B_c, \\
+   0, & j > r.
+   \end{cases}
+   $$ {#eq-ch09-ssd-mask}
+   Then @eq-ch09-ssd-rec is algebraically identical to the chunkwise system
+   $$
+   \begin{aligned}
+   \mathbf{S}_{[m+1]} &= \bar{\alpha}_{[m]} \mathbf{S}_{[m]} + \mathbf{V}_{[m]}^\top \operatorname{diag}(\mathbf{d}_{[m]}) \mathbf{K}_{[m]}, \\
+   \mathbf{O}_{[m]} &= \left(\operatorname{diag}(\mathbf{p}_{[m]}) \mathbf{Q}_{[m]}\right) \mathbf{S}_{[m]}^\top + \left(\mathbf{L}_{[m]} \odot \left(\mathbf{Q}_{[m]} \mathbf{K}_{[m]}^\top\right)\right) \mathbf{V}_{[m]}.
+   \end{aligned}
+   $$ {#eq-ch09-ssd-dual}
+
+2. **Chunkwise GLA**: Define the chunk cumulative log-decay matrix $\boldsymbol{\Gamma}_{[m]} \in (-\infty, 0]^{B_c \times d_k}$ with row $r$ equal to $\boldsymbol{\gamma}_{[m], r} := \sum_{s=1}^{r} \log \boldsymbol{\alpha}_{[m], s}$, along with entrywise decay matrices $\mathbf{P}_{[m]} := \exp(\boldsymbol{\Gamma}_{[m]})$ and $\mathbf{D}_{[m]} := \exp(\mathbf{1}_{B_c} \boldsymbol{\gamma}_{[m], B_c}^\top - \boldsymbol{\Gamma}_{[m]})$. Define scaled queries $\widetilde{\mathbf{Q}}_{[m]} := \mathbf{Q}_{[m]} \odot \mathbf{P}_{[m]}$ and inverse-scaled keys $\widetilde{\mathbf{K}}_{[m]} := \mathbf{K}_{[m]} \odot \exp(-\boldsymbol{\Gamma}_{[m]})$. Then @eq-ch09-gla-rec is algebraically identical to
+   $$
+   \begin{aligned}
+   \mathbf{S}_{[m+1]} &= \mathbf{S}_{[m]} \operatorname{diag}\left(\exp(\boldsymbol{\gamma}_{[m], B_c})\right) + \mathbf{V}_{[m]}^\top \left(\mathbf{D}_{[m]} \odot \mathbf{K}_{[m]}\right), \\
+   \mathbf{O}_{[m]} &= \widetilde{\mathbf{Q}}_{[m]} \mathbf{S}_{[m]}^\top + \left(\mathbf{M}_{\mathrm{causal}} \odot \left(\widetilde{\mathbf{Q}}_{[m]} \widetilde{\mathbf{K}}_{[m]}^\top\right)\right) \mathbf{V}_{[m]}.
+   \end{aligned}
+   $$ {#eq-ch09-gla-dual}
+:::
+
+::: {.proof}
+For Part 1, unrolling @eq-ch09-ssd-rec from $\mathbf{S}_{[m], 0} = \mathbf{S}_{[m]}$ to local step $r$ gives
+$$
+\begin{aligned}
+\mathbf{S}_{[m], r}
+&= \left(\prod_{s=1}^{r} \alpha_{[m], s}\right) \mathbf{S}_{[m]} \\
+&\quad {} + \sum_{j=1}^{r} \left(\prod_{s=j+1}^{r} \alpha_{[m], s}\right) \mathbf{v}_{[m], j} \mathbf{k}_{[m], j}^\top.
+\end{aligned}
+$$
+By definition of $g_{[m], r}$, we have $\prod_{s=1}^{r} \alpha_{[m], s} = \exp(g_{[m], r}) = p_{[m], r}$ and $\prod_{s=j+1}^{r} \alpha_{[m], s} = \exp(g_{[m], r} - g_{[m], j}) = (\mathbf{L}_{[m]})_{r, j}$ for $r \ge j$. Setting $r = B_c$ immediately yields $\mathbf{S}_{[m+1]} = \bar{\alpha}_{[m]} \mathbf{S}_{[m]} + \sum_{j=1}^{B_c} d_{[m], j} \mathbf{v}_{[m], j} \mathbf{k}_{[m], j}^\top = \bar{\alpha}_{[m]} \mathbf{S}_{[m]} + \mathbf{V}_{[m]}^\top \operatorname{diag}(\mathbf{d}_{[m]}) \mathbf{K}_{[m]}$. Right-multiplying $\mathbf{S}_{[m], r}$ by $\mathbf{q}_{[m], r}$ and transposing to form row $r$ of $\mathbf{O}_{[m]}$ yields
+$$
+\mathbf{o}_{[m], r}^\top
+= p_{[m], r} \mathbf{q}_{[m], r}^\top \mathbf{S}_{[m]}^\top + \sum_{j=1}^{r} (\mathbf{L}_{[m]})_{r, j} \left(\mathbf{q}_{[m], r}^\top \mathbf{k}_{[m], j}\right) \mathbf{v}_{[m], j}^\top,
+$$
+which stacks over $r = 1, \dots, B_c$ into @eq-ch09-ssd-dual.
+
+For Part 2, unrolling @eq-ch09-gla-rec yields
+$$
+\begin{aligned}
+\mathbf{S}_{[m], r}
+&= \mathbf{S}_{[m]} \operatorname{diag}\left(\exp(\boldsymbol{\gamma}_{[m], r})\right) \\
+&\quad {} + \sum_{j=1}^{r} \mathbf{v}_{[m], j} \left(\mathbf{k}_{[m], j} \odot \exp\left(\boldsymbol{\gamma}_{[m], r} - \boldsymbol{\gamma}_{[m], j}\right)\right)^\top.
+\end{aligned}
+$$
+Setting $r = B_c$ yields the first line of @eq-ch09-gla-dual because the $j$-th row of $\mathbf{D}_{[m]} \odot \mathbf{K}_{[m]}$ is $\exp(\boldsymbol{\gamma}_{[m], B_c} - \boldsymbol{\gamma}_{[m], j}) \odot \mathbf{k}_{[m], j}$. For the readout $\mathbf{o}_{[m], r} = \mathbf{S}_{[m], r} \mathbf{q}_{[m], r}$, the intra-chunk coefficient multiplying $\mathbf{v}_{[m], j}$ for $r \ge j$ is the coordinate sum
+$$
+\begin{aligned}
+(\mathbf{A}_{[m]})_{r, j}
+&= \sum_{c=1}^{d_k} q_{[m], r, c}\, k_{[m], j, c}\, \exp\left(\gamma_{[m], r, c} - \gamma_{[m], j, c}\right) \\
+&= \sum_{c=1}^{d_k} \left(q_{[m], r, c} e^{\gamma_{[m], r, c}}\right) \left(k_{[m], j, c} e^{-\gamma_{[m], j, c}}\right),
+\end{aligned}
+$$
+which equals $(\widetilde{\mathbf{Q}}_{[m]} \widetilde{\mathbf{K}}_{[m]}^\top)_{r, j}$ for $r \ge j$. Masking $j > r$ via $\mathbf{M}_{\mathrm{causal}}$ yields the second line of @eq-ch09-gla-dual.
+:::
+
+Notice the decisive numerical difference exposed by @thm-ch09-chunk-dual. In Mamba-2 SSD, every exponent in @eq-ch09-ssd-mask satisfies $g_{[m], r} - g_{[m], j} \le 0$ for $r \ge j$, and every suffix exponent $g_{[m], B_c} - g_{[m], j} \le 0$. Every exponential factor therefore lies strictly inside $(0, 1]$ and can never overflow, even if $\alpha_t \approx 10^{-6}$ during an abrupt regime reset. In naive Chunkwise GLA (@eq-ch09-gla-dual), by contrast, factoring $\exp(\gamma_{[m], r, c} - \gamma_{[m], j, c})$ into $\exp(\gamma_{[m], r, c}) \cdot \exp(-\gamma_{[m], j, c})$ requires evaluating $\exp(-\gamma_{[m], j, c})$ with $-\gamma_{[m], j, c} \ge 0$. Whenever a fast-forgetting channel sets $\alpha_{[m], s, c} \approx 0.1$ ($\log \alpha \approx -2.30$) across a chunk of length $B_c = 64$, $-\gamma_{[m], 64, c} \approx 147$, so $\exp(-\gamma_{[m], 64, c}) \approx 10^{64}$—overflowing FP16 immediately ($> 6.55 \times 10^4$) and overflowing FP32 ($> 3.4 \times 10^{38}$), producing `NaN` when multiplied by $\exp(\gamma_{[m], r, c}) \approx 0$.
+
+Chunkwise GLA resolves this overflow through **secondary sub-chunk anchoring** [@yang2024gla].
+
+::: {#prp-ch09-subchunk-stability}
+## Overflow-Free Sub-Chunk Factorization of GLA
+Partition each chunk of length $B_c$ into $K = B_c / B_{\mathrm{sub}}$ sub-chunks of length $B_{\mathrm{sub}}$ (typically $B_{\mathrm{sub}} = 16$). For any strictly off-diagonal sub-block $(a, b)$ with $0 \le b < a < K$, let $r_0 := a B_{\mathrm{sub}} + 1$ be the first index of sub-chunk $a$ and define the anchor vector $\boldsymbol{\gamma}_{\mathrm{anc}} := \boldsymbol{\gamma}_{[m], r_0}$. Then for every row $r$ in sub-chunk $a$ and every column $j$ in sub-chunk $b$,
+$$
+\gamma_{[m], r, c} - \gamma_{[m], j, c}
+= \underbrace{\left(\gamma_{[m], r, c} - \gamma_{\mathrm{anc}, c}\right)}_{\le 0}
+  {} + \underbrace{\left(\gamma_{\mathrm{anc}, c} - \gamma_{[m], j, c}\right)}_{\le 0},
+$$ {#eq-ch09-gla-anchor}
+so the off-diagonal sub-block $\mathbf{A}_{[m]}^{(a, b)}$ evaluates as a standard Tensor Core GEMM between bounded factors in $(0, 1]$ without overflow:
+$$
+\begin{aligned}
+\mathbf{A}_{[m]}^{(a, b)}
+&= \left(\mathbf{Q}_{[m]}^{(a)} \odot \exp\left(\boldsymbol{\Gamma}_{[m]}^{(a)} - \mathbf{1} \boldsymbol{\gamma}_{\mathrm{anc}}^\top\right)\right) \\
+&\quad \times \left(\mathbf{K}_{[m]}^{(b)} \odot \exp\left(\mathbf{1} \boldsymbol{\gamma}_{\mathrm{anc}}^\top - \boldsymbol{\Gamma}_{[m]}^{(b)}\right)\right)^\top.
+\end{aligned}
+$$ {#eq-ch09-gla-subblock}
+Only the $K$ diagonal $B_{\mathrm{sub}} \times B_{\mathrm{sub}}$ sub-blocks evaluate $\sum_c q_{r,c} k_{j,c} \exp(\gamma_{r,c} - \gamma_{j,c})$ directly in FP32 without splitting.
+:::
+
+::: {.proof}
+Because $\alpha_{[m], s, c} \in (0, 1]$, we have $\log \alpha_{[m], s, c} \le 0$, so each coordinate $\gamma_{[m], t, c}$ is monotonically non-increasing in $t$. Since $j \le a B_{\mathrm{sub}} < r_0 \le r$, monotonicity implies $\gamma_{[m], r, c} \le \gamma_{[m], r_0, c} \le \gamma_{[m], j, c}$, making both parenthesized differences in @eq-ch09-gla-anchor non-positive. Hence every exponential entry in @eq-ch09-gla-subblock lies in $(0, 1]$, eliminating overflow while preserving exact algebraic equality with $(\mathbf{A}_{[m]})_{r, j}$.
+:::
+
+@prp-ch09-subchunk-stability pinpoints the exact hardware-expressivity trade-off between Mamba-2 SSD and GLA: Mamba-2 restricts forgetting to a single scalar $\alpha_t$ per head so that the entire $B_c \times B_c$ intra-chunk block executes as a single unmodified Tensor Core GEMM followed by elementwise masking by $\mathbf{L}_{[m]}$, whereas GLA gains $d_k$-dimensional per-channel selectivity at the price of secondary sub-chunk rescaling and $K$ non-GEMM diagonal $B_{\mathrm{sub}} \times B_{\mathrm{sub}}$ reductions. Moreover, when $N_c$ is moderate, Mamba-2's inter-chunk state pass $\mathbf{S}_{[m+1]} = \bar{\alpha}_{[m]} \mathbf{S}_{[m]} + \Delta \mathbf{S}_{[m]}$ is itself a $1$-semiseparable scalar recurrence across the $N_c$ chunk summaries $\Delta \mathbf{S}_{[m]} \in \mathbb{R}^{d_v \times d_k}$, which can be evaluated either sequentially in $N_c$ steps or via a single chunk-level semiseparable matmul across $N_c$ [@dao2024mamba2].
+
+### Optimal Chunk Size Bounds {#sec-ch09-chunk-intensity}
+
+Chunkwise execution introduces a single free systems hyperparameter: the chunk length $B_c$. Choosing $B_c$ too small leaves the kernel memory-bandwidth-bound on inter-chunk state transfers; choosing $B_c$ too large wastes compute on quadratic intra-chunk interactions and overflows SM shared memory. The following proposition derives the exact arithmetic intensity and wall-clock scaling as a function of $B_c$.
+
+::: {#prp-ch09-chunk-intensity}
+## Arithmetic Intensity and Time-per-Token Scaling of Chunkwise Dual Forms
+Consider one head of @eq-ch09-ssd-dual or @eq-ch09-gla-dual with $d_k = d_v = d_h$, input/output precision $b_{\mathrm{io}}$ bytes, and chunk-boundary state checkpoint precision $b_s$ bytes, where intra-chunk $B_c \times B_c$ score matrices remain in SRAM. Per chunk of $B_c$ tokens:
+1. Dense Tensor Core GEMMs execute
+   $$
+   W_{\mathrm{chunk}}(B_c) = 4 B_c d_h^2 + 4 B_c^2 d_h \qquad [\operatorname{FLOPs}]
+   $$ {#eq-ch09-chunk-flops}
+   (totaling $4 T d_h^2 + 4 T B_c d_h$ across $T = N_c B_c$ tokens, or $4 T d_h^2 + 2 T B_c d_h$ with block-triangular skipping).
+2. Off-chip HBM traffic transferring $\mathbf{Q}_{[m]}, \mathbf{K}_{[m]}, \mathbf{V}_{[m]}, \mathbf{O}_{[m]}$ plus boundary state $\mathbf{S}_{[m]}$ is
+   $$
+   Q_{\mathrm{chunk}}(B_c) = 4 b_{\mathrm{io}} B_c d_h + 2 b_s d_h^2 \qquad [\text{bytes}].
+   $$ {#eq-ch09-chunk-bytes}
+3. The resulting arithmetic intensity is
+   $$
+   I_{\mathrm{chunk}}(B_c) = \frac{2 B_c (d_h + B_c)}{2 b_{\mathrm{io}} B_c + b_s d_h},
+   $$ {#eq-ch09-chunk-ai}
+   which scales as $\Theta(B_c)$ throughout the operating regime $1 \ll B_c \lesssim d_h$.
+4. The roofline wall-clock time per token $\tau(B_c) = \max\left(\tau_{\mathrm{mem}}(B_c),\, \tau_{\mathrm{comp}}(B_c)\right)$, where
+   $$
+   \tau_{\mathrm{mem}}(B_c) = \frac{4 b_{\mathrm{io}} d_h}{B_{\mathrm{HBM}}} \left(1 + \frac{b_s d_h}{2 b_{\mathrm{io}} B_c}\right), \qquad
+   \tau_{\mathrm{comp}}(B_c) = \frac{4 d_h^2}{P_{\mathrm{TC}}} \left(1 + \frac{B_c}{d_h}\right),
+   $$ {#eq-ch09-chunk-time}
+   exhibits sharply diminishing bandwidth gains once $B_c \ge \frac{b_s}{2 b_{\mathrm{io}}} d_h$ while incurring linearly growing FLOP overhead $1 + B_c / d_h$.
+:::
+
+::: {.proof}
+In @eq-ch09-ssd-dual, each chunk executes four matrix multiplications: two inter-chunk GEMMs ($\mathbf{V}_{[m]}^\top \operatorname{diag}(\mathbf{d}_{[m]}) \mathbf{K}_{[m]}$ of shape $[d_v, B_c] \times [B_c, d_k]$ and $\operatorname{diag}(\mathbf{p}_{[m]}) \mathbf{Q}_{[m]} \mathbf{S}_{[m]}^\top$ of shape $[B_c, d_k] \times [d_k, d_v]$), each costing $2 B_c d_k d_v$ FLOPs, and two intra-chunk GEMMs ($\mathbf{Q}_{[m]} \mathbf{K}_{[m]}^\top$ and $\mathbf{A}_{[m]} \mathbf{V}_{[m]}$), costing $2 B_c^2 d_k$ and $2 B_c^2 d_v$ FLOPs respectively. Setting $d_k = d_v = d_h$ gives @eq-ch09-chunk-flops. Reading $\mathbf{Q}_{[m]}, \mathbf{K}_{[m]}, \mathbf{V}_{[m]}$ and writing $\mathbf{O}_{[m]}$ moves $4 b_{\mathrm{io}} B_c d_h$ bytes; reading $\mathbf{S}_{[m]}$ and writing $\mathbf{S}_{[m+1]}$ moves $2 b_s d_h^2$ bytes, yielding @eq-ch09-chunk-bytes. Taking $W_{\mathrm{chunk}} / Q_{\mathrm{chunk}}$ gives @eq-ch09-chunk-ai, and dividing both $Q_{\mathrm{chunk}} / B_{\mathrm{HBM}}$ and $W_{\mathrm{chunk}} / P_{\mathrm{TC}}$ by $B_c$ yields @eq-ch09-chunk-time.
+:::
+
+Plugging concrete H100 numbers ($d_h = 128$, $b_{\mathrm{io}} = b_s = 2$) into @eq-ch09-chunk-ai explains the trajectory plotted in @fig-ch09-roofline. At $B_c = 1$ (token-level recurrence), $I_{\mathrm{chunk}}(1) = 0.99\,\operatorname{FLOPs}/\text{byte}$, recovering the $O(1)$ roofline stall. Raising $B_c$ through $16 \to 64 \to 128$ increases arithmetic intensity across $14.4 \to 48.0 \to 85.3\,\operatorname{FLOPs}/\text{byte}$, lifting attainable forward throughput from $48.2$ to $285.9\,\text{TFLOP/s}$—breaking cleanly past the $67\,\text{TFLOP/s}$ SIMT ceiling by more than $4\times$. Keeping states on-chip across chunks in fused forward-backward execution eliminates the $2 b_s d_h^2$ checkpoint penalty per pass and triples GEMM work relative to roughly doubled activation I/O, raising $I$ to $192\,\operatorname{FLOPs}/\text{byte}$ ($643\,\text{TFLOP/s}$) at $B_c = 128$.
+
+Equally important is what @eq-ch09-chunk-time says about *why* $B_c$ should not be pushed to $512$ or $1024$ merely to reach the $295\,\operatorname{FLOPs}/\text{byte}$ hardware ridge point. Once $B_c$ reaches $\frac{b_s}{2 b_{\mathrm{io}}} d_h$ ($64$ for BF16 state checkpoints, $128$ for FP32 checkpoints), the state-transfer overhead term $\frac{b_s d_h}{2 b_{\mathrm{io}} B_c}$ has already fallen to $1$, meaning $\tau_{\mathrm{mem}}(B_c)$ is within $2\times$ of the irreducible streaming floor $4 b_{\mathrm{io}} d_h / B_{\mathrm{HBM}}$. Increasing $B_c$ from $128$ to $512$ cuts $\tau_{\mathrm{mem}}$ by only $20\%$ while quadrupling the intra-chunk FLOP overhead from $2\times$ to $5\times$ and expanding the SRAM mask footprint by $16\times$ (spilling out of shared memory). In practice, $B_c \in \{64, 128\}$ sits squarely at the hardware Pareto knee across GLA, Mamba-2, and Gated DeltaNet. Note also that Mamba-2 further improves $I_{\mathrm{chunk}}$ by sharing $\mathbf{Q}$ and $\mathbf{K}$ across head groups (analogous to grouped-query attention), effectively multiplying $d_v$ in @eq-ch09-chunk-flops by the group size without increasing $\mathbf{Q}, \mathbf{K}$ bandwidth.
+
+### Tensor Contraction Implementation {#sec-ch09-chunk-code}
+
+The exact tensor-contraction structure of Chunkwise Mamba-2 SSD (@eq-ch09-ssd-dual) illustrates how the sequential state chain shrinks by a factor of $B_c$ while all remaining work maps directly onto batched matrix multiplications.
+
+```python
+def chunkwise_ssd(q, k, v, log_alpha, chunk_size=64, initial_state=None):
+    """Chunkwise Mamba-2 SSD dual form (exact scalar-decay factorization).
+    q, k:      [B, n_h, T, d_k]  (BF16)
+    v:         [B, n_h, T, d_v]  (BF16)
+    log_alpha: [B, n_h, T]       (FP32, <= 0)
+    """
+    B, n_h, T, d_k = q.shape
+    d_v, B_c = v.shape[-1], chunk_size
+    N_c = T // B_c
+
+    Q = q.view(B, n_h, N_c, B_c, d_k)             # [B, n_h, N_c, B_c, d_k]
+    K = k.view(B, n_h, N_c, B_c, d_k)             # [B, n_h, N_c, B_c, d_k]
+    V = v.view(B, n_h, N_c, B_c, d_v)             # [B, n_h, N_c, B_c, d_v]
+    g = log_alpha.float().view(B, n_h, N_c, B_c).cumsum(dim=-1)  # [B, n_h, N_c, B_c]
+
+    # 1. Parallel intra-chunk 1-semiseparable mask and chunk updates (all N_c chunks)
+    causal = torch.tril(torch.ones(B_c, B_c, device=q.device, dtype=torch.bool))
+    diff = (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0)    # [B, n_h, N_c, B_c, B_c]
+    L = torch.where(causal, diff.exp(), 0.0).to(q.dtype)         # [B, n_h, N_c, B_c, B_c]
+    p = g.exp().to(q.dtype)                                      # [B, n_h, N_c, B_c]
+    d_suf = (g[..., -1:] - g).exp().to(q.dtype)                  # [B, n_h, N_c, B_c]
+
+    # Intra-chunk masked GEMM (parallel over B, n_h, N_c)
+    scores = torch.einsum("bhnrk,bhnjk->bhnrj", Q, K) * L        # [B, n_h, N_c, B_c, B_c]
+    O_intra = torch.einsum("bhnrj,bhnjv->bhnrv", scores, V)      # [B, n_h, N_c, B_c, d_v]
+    dS = torch.einsum("bhnjv,bhnjk->bhnvk", V, K * d_suf[..., None])  # [B, n_h, N_c, d_v, d_k]
+
+    # 2. Short inter-chunk recurrence in FP32 (length N_c = T / B_c)
+    S = torch.zeros(B, n_h, d_v, d_k, device=q.device, dtype=torch.float32) if initial_state is None else initial_state.float()
+    S_hist = []
+    alpha_bar = g[..., -1].exp()                                 # [B, n_h, N_c]
+    for m in range(N_c):
+        S_hist.append(S.to(q.dtype))
+        S = alpha_bar[:, :, m, None, None] * S + dS[:, :, m].float()
+    S_all = torch.stack(S_hist, dim=2)                           # [B, n_h, N_c, d_v, d_k]
+
+    # 3. Parallel inter-chunk readout GEMM (all N_c chunks)
+    O_inter = torch.einsum("bhnrk,bhnvk->bhnrv", Q * p[..., None], S_all)  # [B, n_h, N_c, B_c, d_v]
+    return (O_inter + O_intra).reshape(B, n_h, T, d_v), S        # [B, n_h, T, d_v], [B, n_h, d_v, d_k]
+```
+
+Every `einsum` in `chunkwise_ssd` lowers directly to a single batched Tensor Core GEMM (`bmm`) across the flattened grid $B \cdot n_h \cdot N_c$. In production kernels (such as FlashLinearAttention and Mamba-2's Triton/CUTLASS backends), the `scores` tensor of shape `[B, n_h, N_c, B_c, B_c]` is never materialized in HBM; it lives entirely inside SM shared memory and registers, realizing the HBM traffic bound of @prp-ch09-chunk-intensity.
+
+## Parallelizing Householder Products {#sec-ch09-wy-transform}
+
+The chunkwise decomposition of @sec-ch09-chunk-dual relies on commutativity of scalar or diagonal transitions: multiplying $\alpha_1 \cdots \alpha_r$ collapses into an additive prefix sum in log space. Error-correcting matrix-state models break this assumption immediately. In DeltaNet [@yang2024deltanet] and Gated DeltaNet [@yang2025gateddeltanet] (@sec-ch06), the state evolves under generalized Householder transitions:
+$$
+\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1} \left(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top\right) + \beta_t \mathbf{v}_t \mathbf{k}_t^\top,
+$$ {#eq-ch09-gdn-rec}
+where $\alpha_t \in (0, 1]$ ($\alpha_t \equiv 1$ for pure DeltaNet), $\beta_t \in [0, 2]$, and keys are unit-normalized ($\|\mathbf{k}_t\|_2 = 1$). Because distinct key vectors $\mathbf{k}_i$ and $\mathbf{k}_j$ do not commute ($\mathbf{k}_i \mathbf{k}_i^\top \mathbf{k}_j \mathbf{k}_j^\top \neq \mathbf{k}_j \mathbf{k}_j^\top \mathbf{k}_i \mathbf{k}_i^\top$ whenever $\mathbf{k}_i^\top \mathbf{k}_j \neq 0$), the transition product $\prod_{s=1}^{r} (\mathbf{I} - \beta_s \mathbf{k}_s \mathbf{k}_s^\top)$ cannot be compressed into a cumulative scalar or vector log-sum. Naive sequential unrolling fails to use Tensor Cores, while naive dense matrix multiplication inside a prefix scan blows up to $\Theta(T d_k^3)$ FLOPs (@eq-ch09-nondiag-scan).
+
+The algorithmic breakthrough that enables DeltaNet and Gated DeltaNet to train at Mamba-2 speeds borrows a classical factorization from blocked QR numerical linear algebra: the **WY representation** of Bischof and Van Loan [@bischof1987wy] and its memory-optimal **UT transform** refinement by Joffrain et al. [@joffrain2006accumulating]. Instead of forming a dense $d_k \times d_k$ transition product, we represent the product of $B_c$ rank-1 Householder updates as a low-rank correction $\mathbf{I} - \mathbf{W}_{[m]}^\top \mathbf{K}_{[m]}$ driven by a small $B_c \times B_c$ unit lower-triangular inverse. The defect it fixes is the $O(T d_k^3)$ non-commutative barrier; the new cost it introduces is a $B_c \times B_c$ triangular linear solve in FP32 ($\frac{1}{3} B_c^3$ FLOPs per chunk) plus two extra $B_c \times d$ matrix multiplications; and the regime where it breaks down is unnormalized keys or $\beta_t > 2$, where the triangular inverse grows exponentially in $B_c$.
+
+### Compact WY and UT Representations {#sec-ch09-wy-derivation}
+
+We first isolate the pure DeltaNet case ($\alpha_t \equiv 1$) inside a single chunk $m$, suppressing the chunk index $[m]$ on local vectors $\mathbf{k}_r, \mathbf{v}_r, \beta_r$ for $r \in \{1, \dots, B_c\}$ and writing $\mathbf{S}_0 := \mathbf{S}_{[m]}$ and $\mathbf{H}_r := \mathbf{I} - \beta_r \mathbf{k}_r \mathbf{k}_r^\top \in \mathbb{R}^{d_k \times d_k}$. Define the left-to-right ordered product
+$$
+\mathbf{P}_r := \prod_{s=1}^{r} \mathbf{H}_s = \mathbf{H}_1 \mathbf{H}_2 \cdots \mathbf{H}_r \in \mathbb{R}^{d_k \times d_k},
+$$ {#eq-ch09-ordered-prod}
+so that $\mathbf{P}_r = \mathbf{P}_{r-1} \mathbf{H}_r$. Because every generalized Householder matrix $\mathbf{H}_s$ is symmetric ($\mathbf{H}_s^\top = \mathbf{H}_s$), taking transposes reverses the multiplication order: $\mathbf{P}_r^\top = \mathbf{H}_r \mathbf{H}_{r-1} \cdots \mathbf{H}_1$. We need one elementary linear-algebra identity for the induction.
+
+::: {#lem-ch09-unit-lower-block}
+## Block Inverse of a Unit Lower-Triangular Matrix
+Let $\mathbf{E}_{1:r} \in \mathbb{R}^{r \times r}$ be a unit lower-triangular matrix partitioned as
+$$
+\mathbf{E}_{1:r} = \begin{bmatrix} \mathbf{E}_{1:r-1} & \mathbf{0} \\ \mathbf{c}_r^\top & 1 \end{bmatrix},
+$$ {#eq-ch09-block-E}
+where $\mathbf{E}_{1:r-1} \in \mathbb{R}^{(r-1) \times (r-1)}$ is unit lower-triangular and $\mathbf{c}_r \in \mathbb{R}^{r-1}$. Then $\mathbf{E}_{1:r}$ is always invertible with $\det(\mathbf{E}_{1:r}) = 1$, and its inverse $\mathbf{T}_{1:r} := \mathbf{E}_{1:r}^{-1}$ satisfies the nested block form
+$$
+\mathbf{T}_{1:r} = \begin{bmatrix} \mathbf{T}_{1:r-1} & \mathbf{0} \\ -\mathbf{c}_r^\top \mathbf{T}_{1:r-1} & 1 \end{bmatrix}.
+$$ {#eq-ch09-block-T}
+In particular, the leading $(r-1) \times (r-1)$ principal submatrix of $\mathbf{T}_{1:r}$ equals $\mathbf{T}_{1:r-1}$.
+:::
+
+::: {.proof}
+Multiplying @eq-ch09-block-E and @eq-ch09-block-T directly yields
+$$
+\begin{aligned}
+\begin{bmatrix} \mathbf{E}_{1:r-1} & \mathbf{0} \\ \mathbf{c}_r^\top & 1 \end{bmatrix}
+\begin{bmatrix} \mathbf{T}_{1:r-1} & \mathbf{0} \\ -\mathbf{c}_r^\top \mathbf{T}_{1:r-1} & 1 \end{bmatrix}
+&= \begin{bmatrix} \mathbf{E}_{1:r-1} \mathbf{T}_{1:r-1} & \mathbf{0} \\ \mathbf{c}_r^\top \mathbf{T}_{1:r-1} - \mathbf{c}_r^\top \mathbf{T}_{1:r-1} & 1 \end{bmatrix} \\
+&= \mathbf{I}_r.
+\end{aligned}
+$$
+Since $\mathbf{E}_{1:r}$ is triangular with ones on the diagonal, $\det(\mathbf{E}_{1:r}) = 1$.
+:::
+
+@lem-ch09-unit-lower-block establishes the critical *causal prefix property* of unit lower-triangular inversion: inverting a $B_c \times B_c$ system $\mathbf{E}_{[m]}$ once for the entire chunk simultaneously produces the exact inverse $\mathbf{T}_{1:r}$ for *every* intermediate prefix $r \in \{1, \dots, B_c\}$ in its leading $r \times r$ subblock. This enables the following exact factorization of DeltaNet.
+
+::: {#thm-ch09-wy-deltanet}
+## Exact UT Representation and Chunkwise Form of DeltaNet
+For chunk $m$ with stacked matrices $\mathbf{K}_{[m]} \in \mathbb{R}^{B_c \times d_k}$, $\mathbf{V}_{[m]} \in \mathbb{R}^{B_c \times d_v}$, and step vector $\boldsymbol{\beta}_{[m]} \in \mathbb{R}^{B_c}$, define the unit lower-triangular system and its inverse
+$$
+\begin{aligned}
+\mathbf{E}_{[m]} &:= \mathbf{I}_{B_c} + \operatorname{tril}\left(\operatorname{diag}(\boldsymbol{\beta}_{[m]}) \mathbf{K}_{[m]} \mathbf{K}_{[m]}^\top,\; -1\right), \\
+\mathbf{T}_{[m]} &:= \mathbf{E}_{[m]}^{-1} \in \mathbb{R}^{B_c \times B_c},
+\end{aligned}
+$$ {#eq-ch09-deltanet-T}
+where $\operatorname{tril}(\cdot, -1)$ extracts the strictly lower triangular part. Define the WY key and value factors
+$$
+\begin{aligned}
+\mathbf{W}_{[m]} &:= \mathbf{T}_{[m]} \operatorname{diag}(\boldsymbol{\beta}_{[m]}) \mathbf{K}_{[m]} \in \mathbb{R}^{B_c \times d_k}, \\
+\mathbf{U}_{[m]} &:= \mathbf{T}_{[m]} \operatorname{diag}(\boldsymbol{\beta}_{[m]}) \mathbf{V}_{[m]} \in \mathbb{R}^{B_c \times d_v},
+\end{aligned}
+$$ {#eq-ch09-deltanet-WU}
+and the chunk *pseudo-value* matrix
+$$
+\widetilde{\mathbf{V}}_{[m]} := \mathbf{U}_{[m]} - \mathbf{W}_{[m]} \mathbf{S}_{[m]}^\top \in \mathbb{R}^{B_c \times d_v}.
+$$ {#eq-ch09-deltanet-Vtilde}
+Then for every local step $r \in \{1, \dots, B_c\}$:
+1. **Product of Generalized Householder Matrices**:
+   $$
+   \prod_{s=1}^{r} \left(\mathbf{I} - \beta_s \mathbf{k}_s \mathbf{k}_s^\top\right)
+   = \mathbf{I} - \mathbf{W}_{1:r}^\top \mathbf{K}_{1:r},
+   $$ {#eq-ch09-wy-product}
+   where $\mathbf{W}_{1:r}$ and $\mathbf{K}_{1:r}$ denote the first $r$ rows of $\mathbf{W}_{[m]}$ and $\mathbf{K}_{[m]}$ (writing $\widehat{\mathbf{W}}_{[m]} := \mathbf{W}_{[m]}^\top \in \mathbb{R}^{d_k \times B_c}$ and $\widehat{\mathbf{K}}_{[m]} := \mathbf{K}_{[m]}^\top \in \mathbb{R}^{d_k \times B_c}$ in column-stacked notation gives the classical form $\mathbf{I} - \widehat{\mathbf{W}}_{[m]} \widehat{\mathbf{K}}_{[m]}^\top$).
+2. **Additive Pseudo-Value State Collapse**: The exact DeltaNet state $\mathbf{S}_{[m], r}$ satisfies
+   $$
+   \mathbf{S}_{[m], r} = \mathbf{S}_{[m]} + \sum_{j=1}^{r} \tilde{\mathbf{v}}_{[m], j} \mathbf{k}_{[m], j}^\top = \mathbf{S}_{[m]} + \widetilde{\mathbf{V}}_{1:r}^\top \mathbf{K}_{1:r}.
+   $$ {#eq-ch09-deltanet-state-collapse}
+3. **Chunkwise Recurrence and Readout**: Setting $r = B_c$ and forming $\mathbf{o}_{[m], r} = \mathbf{S}_{[m], r} \mathbf{q}_{[m], r}$ yields
+   $$
+   \begin{aligned}
+   \mathbf{S}_{[m+1]} &= \mathbf{S}_{[m]} + \widetilde{\mathbf{V}}_{[m]}^\top \mathbf{K}_{[m]}
+   = \mathbf{S}_{[m]}\left(\mathbf{I} - \mathbf{W}_{[m]}^\top \mathbf{K}_{[m]}\right) + \mathbf{U}_{[m]}^\top \mathbf{K}_{[m]}, \\
+   \mathbf{O}_{[m]} &= \mathbf{Q}_{[m]} \mathbf{S}_{[m]}^\top + \left(\mathbf{M}_{\mathrm{causal}} \odot \left(\mathbf{Q}_{[m]} \mathbf{K}_{[m]}^\top\right)\right) \widetilde{\mathbf{V}}_{[m]}.
+   \end{aligned}
+   $$ {#eq-ch09-deltanet-dual}
+:::
+
+::: {.proof}
+We prove Parts 1 and 2 by induction on $r \in \{1, \dots, B_c\}$. By @lem-ch09-unit-lower-block, $\mathbf{T}_{1:r}$ is the leading $r \times r$ block of $\mathbf{T}_{[m]}$, and because $\mathbf{T}_{[m]}$ is lower triangular, the first $r$ rows of $\mathbf{W}_{[m]}$ and $\mathbf{U}_{[m]}$ satisfy $\mathbf{W}_{1:r} = \mathbf{T}_{1:r} \operatorname{diag}(\boldsymbol{\beta}_{1:r}) \mathbf{K}_{1:r}$ and $\mathbf{U}_{1:r} = \mathbf{T}_{1:r} \operatorname{diag}(\boldsymbol{\beta}_{1:r}) \mathbf{V}_{1:r}$. Note from @eq-ch09-deltanet-T that row $r$ of $\mathbf{E}_{1:r}$ has off-diagonal prefix $\mathbf{c}_r^\top = \beta_r \mathbf{k}_r^\top \mathbf{K}_{1:r-1}^\top$. Hence by @eq-ch09-block-T, row $r$ of $\mathbf{T}_{1:r}$ is $[-\beta_r \mathbf{k}_r^\top \mathbf{K}_{1:r-1}^\top \mathbf{T}_{1:r-1},\; 1]$, which implies the exact row recurrences
+$$
+\begin{aligned}
+\mathbf{w}_r^\top &= \beta_r \mathbf{k}_r^\top - \beta_r \left(\mathbf{k}_r^\top \mathbf{K}_{1:r-1}^\top\right) \mathbf{W}_{1:r-1}, \\
+\mathbf{u}_r^\top &= \beta_r \mathbf{v}_r^\top - \beta_r \left(\mathbf{k}_r^\top \mathbf{K}_{1:r-1}^\top\right) \mathbf{U}_{1:r-1}.
+\end{aligned}
+$$ {#eq-ch09-wu-row-rec}
+
+*Base case ($r = 1$)*: $\mathbf{T}_{1:1} = [1]$, so $\mathbf{w}_1 = \beta_1 \mathbf{k}_1$ and $\mathbf{u}_1 = \beta_1 \mathbf{v}_1$. Then $\mathbf{I} - \mathbf{w}_1 \mathbf{k}_1^\top = \mathbf{I} - \beta_1 \mathbf{k}_1 \mathbf{k}_1^\top = \mathbf{H}_1$, establishing Part 1, and $\mathbf{S}_0 + (\mathbf{u}_1 - \mathbf{S}_0 \mathbf{w}_1)\mathbf{k}_1^\top = \mathbf{S}_0(\mathbf{I} - \beta_1 \mathbf{k}_1 \mathbf{k}_1^\top) + \beta_1 \mathbf{v}_1 \mathbf{k}_1^\top = \mathbf{S}_1$, establishing Part 2.
+
+*Inductive step ($r - 1 \implies r$)*: Assume Parts 1 and 2 hold for $r - 1$. For Part 1, take the transpose of the inductive hypothesis so that $\mathbf{P}_{r-1}^\top = \mathbf{H}_{r-1} \cdots \mathbf{H}_1 = \mathbf{I} - \mathbf{K}_{1:r-1}^\top \mathbf{W}_{1:r-1}$. Left-multiplying by $\mathbf{H}_r = \mathbf{I} - \beta_r \mathbf{k}_r \mathbf{k}_r^\top$ gives
+$$
+\begin{aligned}
+\mathbf{P}_r^\top
+&= (\mathbf{I} - \beta_r \mathbf{k}_r \mathbf{k}_r^\top)\left(\mathbf{I} - \mathbf{K}_{1:r-1}^\top \mathbf{W}_{1:r-1}\right) \\
+&= \mathbf{I} - \mathbf{K}_{1:r-1}^\top \mathbf{W}_{1:r-1}
+   {} - \mathbf{k}_r \left(\beta_r \mathbf{k}_r^\top - \beta_r \mathbf{k}_r^\top \mathbf{K}_{1:r-1}^\top \mathbf{W}_{1:r-1}\right) \\
+&= \mathbf{I} - \mathbf{K}_{1:r-1}^\top \mathbf{W}_{1:r-1} - \mathbf{k}_r \mathbf{w}_r^\top
+ = \mathbf{I} - \mathbf{K}_{1:r}^\top \mathbf{W}_{1:r},
+\end{aligned}
+$$
+where the third equality uses @eq-ch09-wu-row-rec. Transposing back yields $\mathbf{P}_r = \mathbf{I} - \mathbf{W}_{1:r}^\top \mathbf{K}_{1:r}$, completing Part 1.
+
+For Part 2, rewrite the DeltaNet step as $\mathbf{S}_r = \mathbf{S}_{r-1} + \beta_r (\mathbf{v}_r - \mathbf{S}_{r-1} \mathbf{k}_r) \mathbf{k}_r^\top$. Substituting the inductive hypothesis $\mathbf{S}_{r-1} = \mathbf{S}_0 + (\mathbf{U}_{1:r-1} - \mathbf{W}_{1:r-1} \mathbf{S}_0^\top)^\top \mathbf{K}_{1:r-1}$ into $\mathbf{S}_{r-1} \mathbf{k}_r$ gives
+$$
+\begin{aligned}
+\beta_r (\mathbf{v}_r - \mathbf{S}_{r-1} \mathbf{k}_r)
+&= \beta_r \mathbf{v}_r - \beta_r \mathbf{S}_0 \mathbf{k}_r
+   {} - \beta_r \left(\mathbf{U}_{1:r-1}^\top - \mathbf{S}_0 \mathbf{W}_{1:r-1}^\top\right) \mathbf{K}_{1:r-1} \mathbf{k}_r \\
+&= \left(\beta_r \mathbf{v}_r - \beta_r \mathbf{U}_{1:r-1}^\top \mathbf{K}_{1:r-1} \mathbf{k}_r\right)
+   {} - \mathbf{S}_0 \left(\beta_r \mathbf{k}_r - \beta_r \mathbf{W}_{1:r-1}^\top \mathbf{K}_{1:r-1} \mathbf{k}_r\right) \\
+&= \mathbf{u}_r - \mathbf{S}_0 \mathbf{w}_r = \tilde{\mathbf{v}}_r,
+\end{aligned}
+$$
+where the penultimate equality uses the transpose of @eq-ch09-wu-row-rec. Adding $\tilde{\mathbf{v}}_r \mathbf{k}_r^\top$ to $\mathbf{S}_{r-1}$ gives $\mathbf{S}_r = \mathbf{S}_0 + \sum_{j=1}^{r} \tilde{\mathbf{v}}_j \mathbf{k}_j^\top$, completing Part 2. Part 3 follows immediately by setting $r = B_c$ for $\mathbf{S}_{[m+1]}$ and applying @eq-ch09-unweighted-dual with $\widetilde{\mathbf{V}}_{[m]}$ in place of $\mathbf{V}_{[m]}$.
+:::
+
+@thm-ch09-wy-deltanet reveals the exact algebraic structure of the UT transform: once the chunk pseudo-values $\widetilde{\mathbf{V}}_{[m]} = \mathbf{U}_{[m]} - \mathbf{W}_{[m]} \mathbf{S}_{[m]}^\top$ are formed, the non-commutative rank-1 Householder error-correction recurrence *collapses inside chunk $m$ into ordinary additive linear attention* (@eq-ch09-deltanet-state-collapse). Every intra-chunk interaction and inter-chunk update then executes as a dense BF16 Tensor Core GEMM.
+
+### Exact Gated DeltaNet Chunkwise Form {#sec-ch09-gated-deltanet-ut}
+
+Pure DeltaNet cannot rapidly flush stale memory across an abrupt continuous-stream regime shift because its transition $\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top$ acts as the identity on the $(d_k - 1)$-dimensional subspace orthogonal to $\mathbf{k}_t$ (@sec-ch06). Gated DeltaNet [@yang2025gateddeltanet] resolves this defect by multiplying the Householder transition by a data-dependent scalar forgetting gate $\alpha_t \in (0, 1]$ as in @eq-ch09-gdn-rec. Combining the $1$-semiseparable decay mask $\mathbf{L}_{[m]}$ of @thm-ch09-chunk-dual with the UT factorization of @thm-ch09-wy-deltanet produces the exact chunkwise Gated DeltaNet algorithm without losing overflow safety or Tensor Core efficiency.
+
+::: {#thm-ch09-gated-deltanet-ut}
+## Chunkwise UT Dual Form of Gated DeltaNet
+For chunk $m$ of @eq-ch09-gdn-rec, retain the cumulative log-decay quantities $g_{[m], r} = \sum_{s=1}^{r} \log \alpha_{[m], s}$, $p_{[m], r} = \exp(g_{[m], r})$, $d_{[m], j} = \exp(g_{[m], B_c} - g_{[m], j})$, $\bar{\alpha}_{[m]} = \exp(g_{[m], B_c})$, and $(\mathbf{L}_{[m]})_{r, j} = \exp(g_{[m], r} - g_{[m], j}) \mathbb{I}[r \ge j]$ from @thm-ch09-chunk-dual. Define the gated unit lower-triangular system and its inverse
+$$
+\begin{aligned}
+\mathbf{E}_{[m]} &:= \mathbf{I}_{B_c} + \operatorname{tril}\left(\operatorname{diag}(\boldsymbol{\beta}_{[m]}) \left(\mathbf{L}_{[m]} \odot \left(\mathbf{K}_{[m]} \mathbf{K}_{[m]}^\top\right)\right),\; -1\right), \\
+\mathbf{T}_{[m]} &:= \mathbf{E}_{[m]}^{-1}.
+\end{aligned}
+$$ {#eq-ch09-gdn-T}
+Define the gated WY factors and chunk pseudo-values by
+$$
+\begin{aligned}
+\mathbf{W}_{[m]} &:= \mathbf{T}_{[m]} \operatorname{diag}\left(\boldsymbol{\beta}_{[m]} \odot \mathbf{p}_{[m]}\right) \mathbf{K}_{[m]} \in \mathbb{R}^{B_c \times d_k}, \\
+\mathbf{U}_{[m]} &:= \mathbf{T}_{[m]} \operatorname{diag}\left(\boldsymbol{\beta}_{[m]}\right) \mathbf{V}_{[m]} \in \mathbb{R}^{B_c \times d_v}, \\
+\widetilde{\mathbf{V}}_{[m]} &:= \mathbf{U}_{[m]} - \mathbf{W}_{[m]} \mathbf{S}_{[m]}^\top \in \mathbb{R}^{B_c \times d_v}.
+\end{aligned}
+$$ {#eq-ch09-gdn-WU}
+Then for every local step $r \in \{1, \dots, B_c\}$, the exact Gated DeltaNet state obeys
+$$
+\mathbf{S}_{[m], r} = p_{[m], r} \mathbf{S}_{[m]} + \sum_{j=1}^{r} (\mathbf{L}_{[m]})_{r, j} \tilde{\mathbf{v}}_{[m], j} \mathbf{k}_{[m], j}^\top,
+$$ {#eq-ch09-gdn-state-collapse}
+and the full chunk transition and output satisfy the exact dual identities
+$$
+\begin{aligned}
+\mathbf{S}_{[m+1]} &= \bar{\alpha}_{[m]} \mathbf{S}_{[m]} + \widetilde{\mathbf{V}}_{[m]}^\top \operatorname{diag}(\mathbf{d}_{[m]}) \mathbf{K}_{[m]}, \\
+\mathbf{O}_{[m]} &= \left(\operatorname{diag}(\mathbf{p}_{[m]}) \mathbf{Q}_{[m]}\right) \mathbf{S}_{[m]}^\top + \left(\mathbf{L}_{[m]} \odot \left(\mathbf{Q}_{[m]} \mathbf{K}_{[m]}^\top\right)\right) \widetilde{\mathbf{V}}_{[m]}.
+\end{aligned}
+$$ {#eq-ch09-gdn-dual}
+Furthermore, the gated Householder product across chunk $m$ factors exactly as
+$$
+\prod_{s=1}^{B_c} \alpha_{[m], s}\left(\mathbf{I} - \beta_{[m], s} \mathbf{k}_{[m], s} \mathbf{k}_{[m], s}^\top\right)
+= \bar{\alpha}_{[m]} \mathbf{I} - \mathbf{W}_{[m]}^\top \operatorname{diag}(\mathbf{d}_{[m]}) \mathbf{K}_{[m]}.
+$$ {#eq-ch09-gdn-wy-prod}
+:::
+
+::: {.proof}
+Suppress chunk index $[m]$ and proceed by induction on $r \in \{1, \dots, B_c\}$. From @eq-ch09-gdn-T and @eq-ch09-gdn-WU, the linear systems $\mathbf{E}_{[m]} \mathbf{W}_{[m]} = \operatorname{diag}(\boldsymbol{\beta} \odot \mathbf{p}) \mathbf{K}$ and $\mathbf{E}_{[m]} \mathbf{U}_{[m]} = \operatorname{diag}(\boldsymbol{\beta}) \mathbf{V}$ read row by row as
+$$
+\begin{aligned}
+\mathbf{w}_r + \sum_{j=1}^{r-1} \beta_r L_{r, j} (\mathbf{k}_r^\top \mathbf{k}_j) \mathbf{w}_j &= \beta_r p_r \mathbf{k}_r, \\
+\mathbf{u}_r + \sum_{j=1}^{r-1} \beta_r L_{r, j} (\mathbf{k}_r^\top \mathbf{k}_j) \mathbf{u}_j &= \beta_r \mathbf{v}_r.
+\end{aligned}
+$$ {#eq-ch09-gdn-row-ident}
+
+*Base case ($r = 1$)*: Since $p_1 = \alpha_1$, $L_{1, 1} = 1$, $\mathbf{w}_1 = \beta_1 p_1 \mathbf{k}_1$, and $\mathbf{u}_1 = \beta_1 \mathbf{v}_1$, we have
+$$
+\begin{aligned}
+p_1 \mathbf{S}_0 + L_{1, 1} (\mathbf{u}_1 - \mathbf{S}_0 \mathbf{w}_1) \mathbf{k}_1^\top
+&= \alpha_1 \mathbf{S}_0 + \beta_1 (\mathbf{v}_1 - \alpha_1 \mathbf{S}_0 \mathbf{k}_1) \mathbf{k}_1^\top \\
+&= \alpha_1 \mathbf{S}_0 (\mathbf{I} - \beta_1 \mathbf{k}_1 \mathbf{k}_1^\top) + \beta_1 \mathbf{v}_1 \mathbf{k}_1^\top = \mathbf{S}_1.
+\end{aligned}
+$$
+
+*Inductive step ($r - 1 \implies r$)*: Assume @eq-ch09-gdn-state-collapse holds at step $r - 1$. Rewrite @eq-ch09-gdn-rec as $\mathbf{S}_r = \alpha_r \mathbf{S}_{r-1} + \beta_r (\mathbf{v}_r - \alpha_r \mathbf{S}_{r-1} \mathbf{k}_r) \mathbf{k}_r^\top$. Using the multiplicative identities $\alpha_r p_{r-1} = p_r$ and $\alpha_r L_{r-1, j} = \exp(g_r - g_{r-1})\exp(g_{r-1} - g_j) = L_{r, j}$ for $j \le r - 1$, multiplying the inductive hypothesis by $\alpha_r$ gives
+$$
+\alpha_r \mathbf{S}_{r-1} = p_r \mathbf{S}_0 + \sum_{j=1}^{r-1} L_{r, j} (\mathbf{u}_j - \mathbf{S}_0 \mathbf{w}_j) \mathbf{k}_j^\top.
+$$
+Evaluating the innovation vector $\beta_r (\mathbf{v}_r - \alpha_r \mathbf{S}_{r-1} \mathbf{k}_r)$ therefore yields
+$$
+\begin{aligned}
+\beta_r (\mathbf{v}_r - \alpha_r \mathbf{S}_{r-1} \mathbf{k}_r)
+&= \left(\beta_r \mathbf{v}_r - \sum_{j=1}^{r-1} \beta_r L_{r, j} (\mathbf{k}_r^\top \mathbf{k}_j) \mathbf{u}_j\right)
+   {} - \mathbf{S}_0 \left(\beta_r p_r \mathbf{k}_r - \sum_{j=1}^{r-1} \beta_r L_{r, j} (\mathbf{k}_r^\top \mathbf{k}_j) \mathbf{w}_j\right) \\
+&= \mathbf{u}_r - \mathbf{S}_0 \mathbf{w}_r = \tilde{\mathbf{v}}_r,
+\end{aligned}
+$$
+where the second equality substitutes @eq-ch09-gdn-row-ident. Because $L_{r, r} = 1$, adding $\tilde{\mathbf{v}}_r \mathbf{k}_r^\top$ to $\alpha_r \mathbf{S}_{r-1}$ yields @eq-ch09-gdn-state-collapse for step $r$. Setting $r = B_c$ (where $L_{B_c, j} = d_j$) and right-multiplying @eq-ch09-gdn-state-collapse by $\mathbf{q}_r$ directly establishes @eq-ch09-gdn-dual. Finally, setting $\mathbf{V}_{[m]} = \mathbf{0}$ (so $\mathbf{U}_{[m]} = \mathbf{0}$ and $\widetilde{\mathbf{V}}_{[m]} = -\mathbf{W}_{[m]} \mathbf{S}_{[m]}^\top$) in the first line of @eq-ch09-gdn-dual gives $\mathbf{S}_{[m+1]} = \mathbf{S}_{[m]} (\bar{\alpha}_{[m]} \mathbf{I} - \mathbf{W}_{[m]}^\top \operatorname{diag}(\mathbf{d}_{[m]}) \mathbf{K}_{[m]})$ for every matrix $\mathbf{S}_{[m]} \in \mathbb{R}^{d_v \times d_k}$, proving @eq-ch09-gdn-wy-prod.
+:::
+
+Notice an asymmetric detail in @eq-ch09-gdn-WU that is easy to miss without the proof: $\mathbf{W}_{[m]}$ carries the prefix decay factor $\mathbf{p}_{[m]}$, whereas $\mathbf{U}_{[m]}$ does *not*. Physically, $\mathbf{W}_{[m]}$ tracks how much of the *chunk-entry state* $\mathbf{S}_{[m]}$ survives to local step $r$ before being projected out along $\mathbf{k}_r$—which decays by $p_{[m], r} = \prod_{s=1}^r \alpha_{[m], s}$—whereas $\mathbf{v}_r$ enters fresh at step $r$ without prior within-chunk attenuation. Equally crucial, every exponential inside @eq-ch09-gdn-T, @eq-ch09-gdn-WU, and @eq-ch09-gdn-dual has a strictly non-positive exponent ($g_{[m], r} \le 0$, $g_{[m], r} - g_{[m], j} \le 0$, and $g_{[m], B_c} - g_{[m], j} \le 0$), so Gated DeltaNet inherits Mamba-2's complete immunity to exponential overflow. @fig-ch09-wy-pipeline traces the complete three-stage dataflow with exact tensor shapes.
+
+![Three-stage dataflow pipeline of Chunkwise Gated DeltaNet (@thm-ch09-gated-deltanet-ut). Stage 1 executes in parallel across all $N_c$ chunks, solving the $B_c \times B_c$ unit lower-triangular system in FP32 and forming the WY key and value factors. Stage 2 runs sequentially across the $N_c = T / B_c$ chunk boundaries to compute chunk pseudo-values and propagate FP32 state checkpoints. Stage 3 computes the inter-chunk and intra-chunk readouts in parallel across all $N_c$ chunks via BF16 Tensor Core GEMMs.](../figures/ch09/fig09_02_wy_triangular_pipeline){#fig-ch09-wy-pipeline width="100%"}
+
+Extending this factorization to **RWKV-7** [@peng2025rwkv7]—which replaces scalar $\alpha_t$ with a diagonal key-decay matrix $\operatorname{diag}(\boldsymbol{\alpha}_t)$ plus decoupled removal and replacement keys—requires combining the sub-chunk shift stabilization of @prp-ch09-subchunk-stability with the UT triangular solve of @thm-ch09-gated-deltanet-ut. Because diagonal decay destroys the factorization of $L_{r,j}$ out of the inner product $\mathbf{k}_r^\top \mathbf{k}_j$, forming the off-diagonal entries of $\mathbf{E}_{[m]}$ demands sub-chunked rescaled GEMMs and extra non-GEMM diagonal loops, reducing Tensor Core utilization relative to Gated DeltaNet's scalar-gated transition.
+
+### Conditioning of Triangular Inversion {#sec-ch09-triangular-stability}
+
+Although @lem-ch09-unit-lower-block guarantees that $\mathbf{E}_{[m]}$ has determinant $1$ and is mathematically invertible for arbitrary keys $\mathbf{K}_{[m]}$ and step sizes $\boldsymbol{\beta}_{[m]}$, determinant unity does not guarantee numerical stability. In finite-precision arithmetic, the conditioning of $\mathbf{E}_{[m]}$ determines whether the chunkwise UT form agrees with the sequential recurrence or explodes into floating-point garbage.
+
+::: {#prp-ch09-ut-conditioning}
+## Conditioning and Stability Boundary of the UT Solve
+Consider the worst-case collinear key sequence inside a chunk of length $B_c$: $\mathbf{k}_1 = \dots = \mathbf{k}_{B_c} = \rho \hat{\mathbf{k}}$ with $\|\hat{\mathbf{k}}\|_2 = 1$, constant step size $\beta_r \equiv \beta > 0$, and no forgetting ($\alpha_r \equiv 1$). Let $c := \beta \rho^2$. Then the exact inverse $\mathbf{T}_{[m]} = \mathbf{E}_{[m]}^{-1}$ has closed-form strictly lower-triangular entries
+$$
+(\mathbf{T}_{[m]})_{r, j} = -c (1 - c)^{r - j - 1}, \qquad 1 \le j < r \le B_c.
+$$ {#eq-ch09-collinear-T}
+Consequently:
+1. If $c = \beta \rho^2 > 2$, the entries of $\mathbf{T}_{[m]}$ grow *exponentially* in the chunk length as $\Theta\left((c - 1)^{B_c}\right)$, causing rapid floating-point overflow and catastrophic loss of accuracy.
+2. If keys are unit-normalized ($\rho = 1$) and $\beta \in [0, 2]$, every entry satisfies $|(\mathbf{T}_{[m]})_{r, j}| \le \beta \le 2$ without exponential growth. However, at the Householder reflection boundary $\beta = 2$, $(\mathbf{T}_{[m]})_{r, j} = -2 (-1)^{r - j - 1}$ has spectral norm $\|\mathbf{T}_{[m]}\|_2 = \Theta(B_c)$, yielding condition number $\kappa_2(\mathbf{E}_{[m]}) = \|\mathbf{E}_{[m]}\|_2 \|\mathbf{T}_{[m]}\|_2 = \Theta(B_c^2)$.
+:::
+
+::: {.proof}
+Under collinear keys with $c = \beta \rho^2$ and $\alpha_r = 1$, the system matrix is $(\mathbf{E}_{[m]})_{r, j} = 1$ for $r = j$, $c$ for $r > j$, and $0$ for $r < j$. Fixing column $j$, the inverse condition $(\mathbf{E}_{[m]} \mathbf{T}_{[m]})_{r, j} = 0$ for $r > j$ reads
+$$
+T_{r, j} + c \sum_{p=j}^{r-1} T_{p, j} = 0, \qquad T_{j, j} = 1.
+$$
+For $r = j + 1$, this gives $T_{j+1, j} = -c$. Subtracting the equation for row $r - 1$ from row $r$ ($r \ge j + 2$) yields $T_{r, j} - T_{r-1, j} + c T_{r-1, j} = 0$, or $T_{r, j} = (1 - c) T_{r-1, j}$. Induction on $r - j$ proves @eq-ch09-collinear-T.
+
+If $c > 2$, then $|1 - c| = c - 1 > 1$, so $|T_{B_c, 1}| = c (c - 1)^{B_c - 2}$ grows exponentially in $B_c$. If $c \in [0, 2]$, then $|1 - c| \le 1$, so $|T_{r, j}| \le c \le 2$. At $c = 2$, let $\mathbf{z} \in \mathbb{R}^{B_c}$ have entries $z_j = (-1)^j$. Then $(\mathbf{T}_{[m]} \mathbf{z})_r = (-1)^r + \sum_{j=1}^{r-1} (-2)(-1)^{r - j - 1}(-1)^j = (-1)^r (2 r - 1)$, giving $\|\mathbf{T}_{[m]} \mathbf{z}\|_2 / \|\mathbf{z}\|_2 = \Theta(B_c)$. Similarly, applying $\mathbf{E}_{[m]}$ to the all-ones vector gives $\|\mathbf{E}_{[m]}\|_2 = \Theta(B_c)$, whence $\kappa_2(\mathbf{E}_{[m]}) = \Theta(B_c^2)$.
+:::
+
+@prp-ch09-ut-conditioning explains three non-negotiable engineering constraints in DeltaNet and Gated DeltaNet kernels. First, **$L_2$ normalization of keys ($\|\mathbf{k}_t\|_2 = 1$) together with clamping $\beta_t \in [0, 2]$** is not merely a spectral-radius convenience from @sec-ch06; without it, even a transient collinear burst of keys ($\rho = 1.2$, $\beta = 1.8 \implies c = 2.592$) inflates $|T_{64, 1}| = 2.592 \times 1.592^{62} \approx 8.6 \times 10^{12}$ inside a single chunk. Second, **the triangular solve $\mathbf{T}_{[m]} = \mathbf{E}_{[m]}^{-1}$ must execute strictly in FP32**. When $\beta \approx 2$ (the negative-eigenvalue state-tracking regime of @grazzi2025negative) and $B_c = 64$, the condition number $\kappa_2(\mathbf{E}_{[m]}) = \Theta(B_c^2) \sim 4 \times 10^3$ multiplies BF16's unit roundoff ($u_{\mathrm{BF16}} = 2^{-8} \approx 3.9 \times 10^{-3}$) into an $O(1)$ relative inversion error, completely corrupting $\mathbf{W}_{[m]}$ and $\mathbf{U}_{[m]}$; in FP32 ($u_{\mathrm{FP32}} \approx 6.0 \times 10^{-8}$), relative error remains $\lesssim 2 \times 10^{-4}$. Third, **computing $\mathbf{T}_{[m]}$ efficiently on GPUs** leverages recursive block inversion rather than naive scalar forward substitution: splitting a $64 \times 64$ unit lower-triangular matrix recursively into $16 \times 16$ diagonal tiles applies
+$$
+\begin{bmatrix} \mathbf{E}_{11} & \mathbf{0} \\ \mathbf{E}_{21} & \mathbf{E}_{22} \end{bmatrix}^{-1}
+= \begin{bmatrix} \mathbf{E}_{11}^{-1} & \mathbf{0} \\ -\mathbf{E}_{22}^{-1} \mathbf{E}_{21} \mathbf{E}_{11}^{-1} & \mathbf{E}_{22}^{-1} \end{bmatrix},
+$$ {#eq-ch09-recursive-triinv}
+which restricts sequential forward substitution to tiny $16 \times 16$ register tiles while offloading the off-diagonal merges to Tensor Cores [@yang2025gateddeltanet].
+
+Accounting for all nine matrix operations of @thm-ch09-gated-deltanet-ut per chunk (with $d_k = d_v = d_h$), Gated DeltaNet executes $6 B_c d_h^2$ inter-chunk FLOPs (forming $\widetilde{\mathbf{V}}_{[m]}$, $\mathbf{O}_{[m]}^{\mathrm{inter}}$, and $\mathbf{S}_{[m+1]}$), $6 B_c^2 d_h$ to $10 B_c^2 d_h$ intra-chunk GEMM FLOPs (depending on triangular block skipping across $\mathbf{K}\mathbf{K}^\top$, $\mathbf{W}$, $\mathbf{U}$, $\mathbf{Q}\mathbf{K}^\top$, and $\mathbf{O}^{\mathrm{intra}}$), and $\frac{1}{3} B_c^3$ FP32 triangular-solve FLOPs. At $B_c = 64, d_h = 128$, the cubic triangular solve accounts for less than $1.4\%$ of total chunk FLOPs, and total compute is only $1.5\times$–$1.8\times$ that of Mamba-2 SSD while upgrading the transition operator from scalar decay to full rank-1 Householder error correction, as summarized in @tbl-ch09-chunk-operators.
+
+| Operator | Transition $\mathbf{A}_t$ | Intra-Chunk Mechanism | Total FLOPs ($d_k = d_v = d_h$) | Primary Non-GEMM Bottleneck | Numerical Guardrail |
+|---|---|---|---|---|---|
+| RetNet [@sun2023retnet] | $\gamma \mathbf{I}$ (fixed) | Fixed Toeplitz mask $\mathbf{L}$ | $4 T d_h^2 + 4 T B_c d_h$ | None (static mask) | FP32 boundary state |
+| Mamba-2 SSD [@dao2024mamba2] | $\alpha_t \mathbf{I}$ | Dynamic mask $L_{r,j} = e^{g_r - g_j}$ | $4 T d_h^2 + 4 T B_c d_h$ | Prefix sum of $\log \alpha_t$ | $g_r - g_j \le 0$ (no overflow) |
+| GLA [@yang2024gla] | $\operatorname{diag}(\boldsymbol{\alpha}_t)$ | Sub-chunk shifted GEMMs | $4 T d_h^2 + 4 T B_c d_h$ | $K$ diagonal $B_{\mathrm{sub}}^2$ loops | Midpoint anchor (@eq-ch09-gla-anchor) |
+| DeltaNet [@yang2024deltanet] | $\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top$ | UT solve $\mathbf{T}_{[m]} = \mathbf{E}_{[m]}^{-1}$ | $6 T d_h^2 + 10 T B_c d_h + \tfrac{1}{3} T B_c^2$ | FP32 $B_c \times B_c$ tri-solve | $\|\mathbf{k}_t\|_2 = 1$, $\beta_t \in [0, 2]$ |
+| Gated DeltaNet [@yang2025gateddeltanet] | $\alpha_t(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top)$ | Gated UT solve + mask $\mathbf{L}_{[m]}$ | $6 T d_h^2 + 10 T B_c d_h + \tfrac{1}{3} T B_c^2$ | FP32 $B_c \times B_c$ tri-solve | $\|\mathbf{k}_t\|_2 = 1$, $\beta_t \in [0, 2]$, $g_r \le 0$ |
+| RWKV-7 [@peng2025rwkv7] | $\operatorname{diag}(\boldsymbol{\alpha}_t) - \hat{\mathbf{k}}_t(\boldsymbol{\beta}_t \odot \hat{\mathbf{k}}_t)^\top$ | Sub-chunked DPLR UT solve | $6 T d_h^2 + 10 T B_c d_h + O(T B_c^2)$ | Sub-chunk scaling + tri-solve | Sub-chunk anchor + FP32 solve |
+
+: Canonical comparison of chunkwise parallel execution across modern linear-time sequence operators (dense GEMM FLOP counts prior to triangular block skipping; chunk size $B_c \in \{64, 128\}$). {#tbl-ch09-chunk-operators}
+
+### Chunkwise Gated DeltaNet Contractions {#sec-ch09-gdn-code}
+
+The listing below translates @thm-ch09-gated-deltanet-ut verbatim into batched PyTorch tensor contractions, isolating the FP32 triangular solve in Stage 1 from the BF16 Tensor Core GEMMs in Stages 2 and 3.
+
+```python
+def chunkwise_gated_deltanet(q, k, v, beta, log_alpha, chunk_size=64, initial_state=None):
+    """Exact chunkwise WY / UT Gated DeltaNet dual form.
+    q, k:      [B, n_h, T, d_k]  (BF16; ||k_t||_2 = 1)
+    v:         [B, n_h, T, d_v]  (BF16)
+    beta:      [B, n_h, T]       (FP32, in [0, 2])
+    log_alpha: [B, n_h, T]       (FP32, <= 0)
+    """
+    B, n_h, T, d_k = q.shape
+    d_v, B_c = v.shape[-1], chunk_size
+    N_c = T // B_c
+
+    Q = q.view(B, n_h, N_c, B_c, d_k)             # [B, n_h, N_c, B_c, d_k]
+    K = k.view(B, n_h, N_c, B_c, d_k)             # [B, n_h, N_c, B_c, d_k]
+    V = v.view(B, n_h, N_c, B_c, d_v)             # [B, n_h, N_c, B_c, d_v]
+    Bt = beta.float().view(B, n_h, N_c, B_c)      # [B, n_h, N_c, B_c]
+    g = log_alpha.float().view(B, n_h, N_c, B_c).cumsum(dim=-1)  # [B, n_h, N_c, B_c]
+
+    # Stage 1: Parallel WY / UT triangular solve in FP32 across all N_c chunks
+    tril = torch.tril(torch.ones(B_c, B_c, device=q.device, dtype=torch.bool))
+    strict = torch.tril(tril, diagonal=-1)
+    L_f32 = torch.where(tril, (g.unsqueeze(-1) - g.unsqueeze(-2)).clamp(max=0.0).exp(), 0.0)
+    KK = torch.einsum("bhnrk,bhnjk->bhnrj", K, K).float()        # [B, n_h, N_c, B_c, B_c]
+    E = torch.eye(B_c, device=q.device) + torch.where(strict, Bt.unsqueeze(-1) * L_f32 * KK, 0.0)
+    # Solve E @ W = diag(beta * p) K and E @ U = diag(beta) V via triangular solve (FP32)
+    p_f32 = g.exp()                                              # [B, n_h, N_c, B_c]
+    W = torch.linalg.solve_triangular(E, (Bt * p_f32)[..., None] * K.float(), upper=False).to(q.dtype)
+    U = torch.linalg.solve_triangular(E, Bt[..., None] * V.float(), upper=False).to(q.dtype)
+
+    # Stage 2: Short inter-chunk state pass in FP32 (m = 0 .. N_c - 1)
+    S = torch.zeros(B, n_h, d_v, d_k, device=q.device, dtype=torch.float32) if initial_state is None else initial_state.float()
+    d_suf = (g[..., -1:] - g).exp().to(q.dtype)                  # [B, n_h, N_c, B_c]
+    alpha_bar = g[..., -1].exp()                                 # [B, n_h, N_c]
+    S_hist, V_tilde_list = [], []
+    for m in range(N_c):
+        S_bf16 = S.to(q.dtype)                                   # [B, n_h, d_v, d_k]
+        S_hist.append(S_bf16)
+        Vt = U[:, :, m] - torch.einsum("bhrk,bhvk->bhrv", W[:, :, m], S_bf16)  # [B, n_h, B_c, d_v]
+        V_tilde_list.append(Vt)
+        dS = torch.einsum("bhjv,bhjk->bhvk", Vt, K[:, :, m] * d_suf[:, :, m, :, None])
+        S = alpha_bar[:, :, m, None, None] * S + dS.float()      # [B, n_h, d_v, d_k] (FP32)
+
+    # Stage 3: Parallel dual readout GEMMs across all N_c chunks
+    S_all = torch.stack(S_hist, dim=2)                           # [B, n_h, N_c, d_v, d_k]
+    V_tilde = torch.stack(V_tilde_list, dim=2)                   # [B, n_h, N_c, B_c, d_v]
+    O_inter = torch.einsum("bhnrk,bhnvk->bhnrv", Q * p_f32.to(q.dtype)[..., None], S_all)
+    attn = torch.einsum("bhnrk,bhnjk->bhnrj", Q, K) * L_f32.to(q.dtype)
+    O_intra = torch.einsum("bhnrj,bhnjv->bhnrv", attn, V_tilde)  # [B, n_h, N_c, B_c, d_v]
+    return (O_inter + O_intra).reshape(B, n_h, T, d_v), S        # [B, n_h, T, d_v], [B, n_h, d_v, d_k]
+```
+
+Notice that calling `solve_triangular` directly on the right-hand sides avoids even materializing $\mathbf{T}_{[m]}$ in memory if desired, whereas fused Triton/CUTLASS implementations invert $\mathbf{E}_{[m]}$ in SRAM via @eq-ch09-recursive-triinv and reuse $\mathbf{T}_{[m]}$ during the backward pass to differentiate through the UT factorization in $O(T B_c d_h + T d_h^2)$ time [@yang2025gateddeltanet].
+
+## Streaming Inference and State Carryover {#sec-ch09-streaming}
+
+Training and historical prompt ingestion process batches of $T$ tokens simultaneously, enabling chunkwise parallelism to exploit Tensor Cores. Continuous-stream deployment, by contrast, operates in two sharply distinct regimes: **prefill** (ingesting an initial historical warm-up window of length $T$ in chunkwise parallel mode) and **online single-step decoding** (updating the model one newly arrived observation $\mathbf{x}_t$ at a time under strict real-time latency budgets). Treating these two regimes interchangeably obscures an important hardware fact: fixed-state recurrences do *not* escape the memory-bandwidth wall during single-step decoding—they win by capping memory traffic at a small constant independent of stream age $T$.
+
+### Prefill Versus Single Step Decode {#sec-ch09-prefill-decode}
+
+During single-step decoding of a recurrent operator at time $t$ with batch size $B$ (or $B$ parallel continuous streams in a panel, @sec-ch10), the kernel reads the previous state $\mathbf{S}_{t-1} \in \mathbb{R}^{B \times n_h \times d_v \times d_k}$ from HBM, updates it to $\mathbf{S}_t$, writes $\mathbf{S}_t$ back to HBM, and emits $\mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t$. For Mamba-2 SSD or GLA, the update plus readout performs $4 B n_h d_k d_v$ FLOPs while transferring $2 b_s B n_h d_k d_v$ state bytes (ignoring the lower-order $O(d_k + d_v)$ input vectors). For Gated DeltaNet, computing $\hat{\mathbf{v}}_t = \mathbf{S}_{t-1} \mathbf{k}_t$ ($2 d_k d_v$ FLOPs), applying $\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1} + \beta_t (\mathbf{v}_t - \alpha_t \hat{\mathbf{v}}_t) \mathbf{k}_t^\top$ ($3 d_k d_v$ FLOPs), and reading out $\mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t$ ($2 d_k d_v$ FLOPs) executes $7 B n_h d_k d_v$ FLOPs over the exact same $2 b_s B n_h d_k d_v$ state bytes.
+
+The resulting single-step decode arithmetic intensities are
+$$
+I_{\mathrm{decode}}^{\mathrm{SSD/GLA}} = \frac{2}{b_s}, \qquad
+I_{\mathrm{decode}}^{\mathrm{GDN}} = \frac{3.5}{b_s},
+$$ {#eq-ch09-decode-ai}
+which equal $0.50$ and $0.875\,\operatorname{FLOPs}/\text{byte}$ respectively for FP32 states ($b_s = 4$). Single-step recurrent decoding is therefore *just as HBM-bandwidth-bound* as KV-cache softmax attention ($I_{\mathrm{decode}}^{\mathrm{Attn}} = 2 / b_{\mathrm{io}} = 1.0\,\operatorname{FLOPs}/\text{byte}$ in BF16).
+
+Why, then, do recurrent models achieve dramatically lower latency and vastly higher batch concurrency on long streams? Because wall-clock latency in the memory-bound regime is proportional to **total bytes transferred per step**, not arithmetic intensity alone. Comparing HBM traffic per layer per step between causal attention ($2 b_{\mathrm{io}} B n_h T d_h$ bytes reading the KV cache of length $T$) and a fixed-state matrix recurrence ($2 b_s B n_h d_k d_v$ bytes reading and writing $\mathbf{S}_t$) yields the exact **streaming crossover length** $T_{\mathrm{cross}}$ (at $d_k = d_v = d_h$):
+$$
+2 b_s d_h^2 < 2 b_{\mathrm{io}} T d_h \iff T > T_{\mathrm{cross}} := \frac{b_s}{b_{\mathrm{io}}} d_h.
+$$ {#eq-ch09-decode-crossover}
+At $d_h = 128$, $b_s = 4$ (FP32 state), and $b_{\mathrm{io}} = 2$ (BF16 KV cache), recurrent decoding already moves less HBM traffic than full attention once the stream history exceeds $T_{\mathrm{cross}} = 256$ steps. By $T = 32{,}768$ steps, attention moves $128\times$ more HBM bytes per tick than Gated DeltaNet or Mamba-2, and its per-stream KV cache ($536.9\,\text{MB}$ per layer for $n_h = 32, d_h = 128$) is $256\times$ larger than the fixed FP32 recurrent state ($2.1\,\text{MB}$ per layer, independent of $T$), restricting batch concurrency to a tiny fraction of what fixed-state models sustain. Multi-Head Latent Attention (MLA, @sec-ch03; [@deepseek2024v2]) shifts this crossover outward by compressing the per-token KV cache from $2 n_h d_h$ to $d_c + d_r$ elements (roughly $8\times$–$16\times$ reduction), moving $T_{\mathrm{cross}}$ to $\sim 2{,}000$–$4{,}000$ steps, while a $3{:}1$ hybrid stack (@sec-ch08; [@lieber2024jamba]) retains linear scaling in $T$ on only one quarter of its layers, as detailed in @tbl-ch09-prefill-decode.
+
+| Operator (per layer) | Prefill FLOPs (length $T$) | Prefill AI | Decode FLOPs (1 tick) | Persistent State / Cache (bytes) | Decode HBM Traffic (1 tick) | Decode AI | Attention Crossover $T_{\mathrm{cross}}$ |
+|---|---|---|---|---|---|---|---|
+| Causal Attention [@dao2024flashattention2] | $2 B n_h T^2 d_h$ | $B_r$ (BF16) | $4 B n_h T d_h$ | $2 b_{\mathrm{io}} B n_h T d_h$ | $2 b_{\mathrm{io}} B n_h T d_h$ | $2 / b_{\mathrm{io}}$ | — |
+| MLA [@deepseek2024v2] | $2 B n_h T^2 d_h$ | $B_r$ (BF16) | $2 B n_h T (d_c + d_r)$ | $b_{\mathrm{io}} B T (d_c + d_r)$ | $b_{\mathrm{io}} B T (d_c + d_r)$ | $\approx 2 n_h / b_{\mathrm{io}}$ | $\frac{2 b_s n_h d_h^2}{b_{\mathrm{io}}(d_c + d_r)}$ |
+| Mamba-2 SSD [@dao2024mamba2] | $B n_h(4 T d_h^2 + 4 T B_c d_h)$ | $\Theta(B_c)$ | $4 B n_h d_h^2$ | $b_s B n_h d_h^2$ | $2 b_s B n_h d_h^2$ | $2 / b_s$ | $(b_s / b_{\mathrm{io}}) d_h$ |
+| GLA [@yang2024gla] | $B n_h(4 T d_h^2 + 4 T B_c d_h)$ | $\Theta(B_c)$ | $4 B n_h d_h^2$ | $b_s B n_h d_h^2$ | $2 b_s B n_h d_h^2$ | $2 / b_s$ | $(b_s / b_{\mathrm{io}}) d_h$ |
+| Gated DeltaNet [@yang2025gateddeltanet] | $B n_h(6 T d_h^2 + 10 T B_c d_h)$ | $\Theta(B_c)$ | $7 B n_h d_h^2$ | $b_s B n_h d_h^2$ | $2 b_s B n_h d_h^2$ | $3.5 / b_s$ | $(b_s / b_{\mathrm{io}}) d_h$ |
+| $3{:}1$ Hybrid (GDN + Attn) | $\frac{3}{4} W_{\mathrm{GDN}} + \frac{1}{4} W_{\mathrm{Attn}}$ | $\Theta(B_c)$ | $\frac{3}{4} W_{\mathrm{GDN}}^{\mathrm{dec}} + B n_h T d_h$ | $\frac{3}{4} M_{\mathrm{GDN}} + \frac{1}{4} M_{\mathrm{Attn}}$ | $\frac{3}{4} Q_{\mathrm{GDN}}^{\mathrm{dec}} + \frac{1}{4} Q_{\mathrm{Attn}}^{\mathrm{dec}}$ | $O(1)$ | $4\times$ KV reduction |
+
+: Exact prefill versus single-step streaming decode complexity per layer ($d_k = d_v = d_h$; BF16 I/O $b_{\mathrm{io}} = 2$, FP32 state $b_s = 4$; MLA evaluated in matrix-absorbed inference mode where $n_h$ heads share the latent cache of width $d_c + d_r$). {#tbl-ch09-prefill-decode}
+
+A subtle consequence of @eq-ch09-decode-ai applies whenever a streaming deployment processes bursts of $K > 1$ newly arrived ticks simultaneously (such as multi-horizon speculative verification or batched ingestion of asynchronously arriving continuous sensor bursts): switching from $K$ sequential single-step updates back to the chunkwise algorithm of @sec-ch09-chunk-dual or @sec-ch09-wy-transform with chunk length $B_c = K$ amortizes the $2 b_s B n_h d_h^2$ state transfer across all $K$ ticks, multiplying decode throughput by roughly $\min(K,\, d_h / 2)$ for free.
+
+### Truncated Backpropagation with State Carryover {#sec-ch09-tbptt}
+
+Continuous physical and econometric streams routinely span $T_{\mathrm{stream}} \in [10^5, 10^8]$ ticks—far longer than the segment length $T_{\mathrm{seg}} = N_c B_c$ (typically $2{,}048$ to $32{,}768$) whose activation graph fits inside GPU memory during training. Two opposing strategies bridge this mismatch:
+
+1. **Sliding-window recomputation**: Extract overlapping windows of length $T_{\mathrm{seg}}$ with stride $S < T_{\mathrm{seg}}$, reset $\mathbf{S}_0 = \mathbf{0}$ at the start of every window, and compute losses only on the final $S$ positions (discarding the $T_{\mathrm{seg}} - S$ warm-up prefix). This strategy wastes a fraction $(T_{\mathrm{seg}} - S) / T_{\mathrm{seg}}$ of all training compute on redundant prefix recomputation—at $75\%$ overlap, $4\times$ more FLOPs per supervised tick—and strictly truncates any dynamical mode whose memory half-life exceeds $T_{\mathrm{seg}} - S$.
+2. **Truncated backpropagation through time (TBPTT) with state carryover**: Partition the stream into contiguous non-overlapping segments $s = 0, 1, 2, \dots$ of length $T_{\mathrm{seg}}$ and pass the detached terminal state of segment $s$ directly as the initial state of segment $s + 1$:
+   $$
+   \mathbf{S}_{[0]}^{(s+1)} := \operatorname{stopgrad}\left(\mathbf{S}_{[N_c]}^{(s)}\right).
+   $$ {#eq-ch09-tbptt-carry}
+   Because @eq-ch09-ssd-dual and @eq-ch09-gdn-dual accept any arbitrary initial state $\mathbf{S}_{[0]}$ in their inter-chunk loop without changing a single line of kernel logic, TBPTT state carryover eliminates $100\%$ of redundant prefix recomputation and achieves *exact forward equivalence* with an unbounded infinite-horizon stream.
+
+State carryover does not come without a mathematical price: severing the computational graph via $\operatorname{stopgrad}$ introduces a deterministic gradient bias whose magnitude is governed by the spectral contraction rate of the transition operators $\mathbf{A}_t$.
+
+::: {#prp-ch09-tbptt-bias}
+## Gradient Truncation Bias under State Carryover
+Consider a recurrent temporal operator $\mathbf{S}_t = \mathbf{S}_{t-1} \mathbf{A}_t + \mathbf{U}_t$ trained with per-step loss $\ell_t(\mathbf{o}_t)$ on contiguous segments of length $T_{\mathrm{seg}}$ using @eq-ch09-tbptt-carry. Let $\mathcal{L}^{(s+1)} := \frac{1}{T_{\mathrm{seg}}} \sum_{t=1}^{T_{\mathrm{seg}}} \ell_t^{(s+1)}$ denote the average loss on segment $s + 1$, and suppose that uniformly along the trajectory $\|\mathbf{A}_t\|_2 \le \bar{\alpha} < 1$, $\|\partial \ell_t / \partial \mathbf{o}_t\|_2 \|\mathbf{q}_t\|_2 \le G_o$, and $\|\partial \mathbf{S}_{[0]}^{(s+1)} / \partial \boldsymbol{\theta}\|_F \le G_S$ for each parameter $\boldsymbol{\theta}$. Then the exact parameter gradient decomposes as
+$$
+\begin{aligned}
+\frac{\partial \mathcal{L}^{(s+1)}}{\partial \boldsymbol{\theta}}
+&= \underbrace{\left.\frac{\partial \mathcal{L}^{(s+1)}}{\partial \boldsymbol{\theta}}\right|_{\mathbf{S}_{[0]}^{(s+1)}\text{ const}}}_{\text{TBPTT gradient }\mathbf{g}_{\mathrm{TBPTT}}} \\
+&\quad {} + \underbrace{\left\langle \frac{\partial \mathcal{L}^{(s+1)}}{\partial \mathbf{S}_{[0]}^{(s+1)}},\; \frac{\partial \mathbf{S}_{[0]}^{(s+1)}}{\partial \boldsymbol{\theta}} \right\rangle_F}_{\text{dropped boundary gradient }\boldsymbol{\delta}_{\mathrm{trunc}}},
+\end{aligned}
+$$ {#eq-ch09-tbptt-decomp}
+where the truncated boundary bias satisfies
+$$
+\|\boldsymbol{\delta}_{\mathrm{trunc}}\|_2
+\le \frac{G_o G_S}{T_{\mathrm{seg}}} \sum_{t=1}^{T_{\mathrm{seg}}} \bar{\alpha}^t
+\le \frac{\bar{\alpha}\, G_o G_S}{(1 - \bar{\alpha}) T_{\mathrm{seg}}}.
+$$ {#eq-ch09-tbptt-bound}
+:::
+
+::: {.proof}
+Applying the multivariate chain rule to $\mathcal{L}^{(s+1)}$ viewed as a function of $\boldsymbol{\theta}$ directly inside segment $s + 1$ and indirectly through $\mathbf{S}_{[0]}^{(s+1)}(\boldsymbol{\theta})$ gives @eq-ch09-tbptt-decomp. Within segment $s + 1$, the sensitivity of state $\mathbf{S}_t$ to the initial state $\mathbf{S}_{[0]}^{(s+1)}$ propagates via the transition product $\boldsymbol{\Phi}_{t} := \mathbf{A}_1 \mathbf{A}_2 \cdots \mathbf{A}_t$:
+$$
+\frac{\partial \ell_t^{(s+1)}}{\partial \mathbf{S}_{[0]}^{(s+1)}}
+= \left(\frac{\partial \ell_t^{(s+1)}}{\partial \mathbf{o}_t} \mathbf{q}_t^\top\right) \boldsymbol{\Phi}_t^\top.
+$$
+By submultiplicativity of the Frobenius/spectral norm ($\|\mathbf{X}\mathbf{Y}\|_F \le \|\mathbf{X}\|_F \|\mathbf{Y}\|_2$) and the uniform contraction bound $\|\boldsymbol{\Phi}_t\|_2 \le \prod_{j=1}^{t} \|\mathbf{A}_j\|_2 \le \bar{\alpha}^t$, we obtain
+$$
+\begin{aligned}
+\left\|\frac{\partial \mathcal{L}^{(s+1)}}{\partial \mathbf{S}_{[0]}^{(s+1)}}\right\|_F
+&\le \frac{1}{T_{\mathrm{seg}}} \sum_{t=1}^{T_{\mathrm{seg}}} \left\|\frac{\partial \ell_t^{(s+1)}}{\partial \mathbf{o}_t}\right\|_2 \|\mathbf{q}_t\|_2 \bar{\alpha}^t \\
+&\le \frac{G_o}{T_{\mathrm{seg}}} \frac{\bar{\alpha} (1 - \bar{\alpha}^{T_{\mathrm{seg}}})}{1 - \bar{\alpha}}.
+\end{aligned}
+$$
+Applying Cauchy-Schwarz to the Frobenius inner product in @eq-ch09-tbptt-decomp yields @eq-ch09-tbptt-bound.
+:::
+
+@eq-ch09-tbptt-bound identifies precisely when TBPTT state carryover succeeds and when it breaks down. Whenever a head's effective memory horizon $\tau_{\mathrm{eff}} := (1 - \bar{\alpha})^{-1}$ is much shorter than the training segment length $T_{\mathrm{seg}}$, the relative truncation bias shrinks as $O(\tau_{\mathrm{eff}} / T_{\mathrm{seg}})$ and becomes negligible. Conversely, for slow-integrating heads whose learned horizon exceeds $T_{\mathrm{seg}}$ (for example, $\bar{\alpha} = 0.9999 \implies \tau_{\mathrm{eff}} = 10^4$ trained with $T_{\mathrm{seg}} = 2{,}048$), or for pure DeltaNet heads with $\alpha_t \equiv 1$ along orthogonal key directions, the gradient contribution from long-range dependencies across the boundary is systematically severed. Empirically, this truncation bias creates an implicit downward pressure on learned decay gates $\alpha_t$: optimization can accurately credit short-horizon retention inside $[1, T_{\mathrm{seg}}]$ but receives zero gradient reward for preserving signals past $T_{\mathrm{seg}}$. Two operational safeguards mitigate this defect in continuous-stream training: first, always enforce $T_{\mathrm{seg}} \ge 2 \tau_{\mathrm{eff}}^{\max}$ for the longest timescale targeted by the task (or periodically sample jittered segment boundaries so boundary bias averages out across epochs); second, maintain a strict 1-to-1 stream-slot mapping across consecutive training batches so that a carried state $\mathbf{S}_{[0]}^{(s+1)}$ is *never* inherited from a different entity or a temporally discontinuous slice, and reset $\mathbf{S}_{[0]} \leftarrow \mathbf{0}$ explicitly whenever a new stream starts in a slot.
+
+### Mixed Precision State Accumulation {#sec-ch09-precision}
+
+Training and deploying chunkwise operators in BF16 or FP16 creates an acute precision asymmetry between stateless feedforward layers and stateful recurrent memory. While a single matrix multiplication in BF16 introduces a benign local relative error on the order of the unit roundoff $u_{\mathrm{BF16}} = 2^{-8} \approx 3.91 \times 10^{-3}$, a recurrent state $\mathbf{S}_t$ accumulates errors multiplicatively and additively across tens of thousands of continuous ticks. Storing or updating $\mathbf{S}_t$ in low precision triggers two distinct failure mechanisms—*gate swamping* and *update swamping*—that silently destroy long-horizon filtering even when training loss appears finite.
+
+::: {#prp-ch09-fp-swamping}
+## Swamping Thresholds and Rounding Drift in Recurrent States
+Suppose a scalar or matrix state evolves under $\mathbf{S}_t = \alpha \mathbf{S}_{t-1} + \mathbf{U}_t$ with constant retention rate $\alpha = 1 - \delta$ ($\delta \in (0, 1)$) in IEEE-754 floating-point arithmetic $\operatorname{fl}(\cdot)$ with unit roundoff $u$ (for round-to-nearest: $u_{\mathrm{FP32}} = 2^{-24} \approx 5.96 \times 10^{-8}$, $u_{\mathrm{FP16}} = 2^{-11} \approx 4.88 \times 10^{-4}$, $u_{\mathrm{BF16}} = 2^{-8} \approx 3.91 \times 10^{-3}$).
+1. **Decay-Gate Swamping**: If $\delta < u$, then $\operatorname{fl}(1 - \delta) = 1$ identically; the recurrence loses all exponential forgetting and degenerates into an unbounded integrator. More generally, any effective memory half-life exceeding
+   $$
+   \tau_{1/2}^{\max}(u) := \frac{\ln 2}{u}
+   $$ {#eq-ch09-swamp-horizon}
+   cannot be faithfully represented when $\alpha$ is stored directly at unit roundoff $u$.
+2. **Additive Update Swamping**: When entries of $\mathbf{U}_t$ have scale $\sigma_U$ and the stationary state reaches scale $\|\mathbf{S}_{t-1}\|_\infty \sim \sigma_U / \delta$, the relative magnitude of each incoming update is $|\mathbf{U}_t| / |\mathbf{S}_{t-1}| \sim \delta$. Whenever $\delta < u$, floating-point addition satisfies $\operatorname{fl}(s + \Delta s) = s$, absorbing new observations completely into rounding noise.
+3. **Accumulated Relative Drift**: Assuming no underflow or overflow and $\|\mathbf{U}_t\|_F \le M_U$ for all $t$, let $\widehat{\mathbf{S}}_t = \operatorname{fl}(\alpha \widehat{\mathbf{S}}_{t-1} + \mathbf{U}_t)$ and $\mathbf{E}_t := \widehat{\mathbf{S}}_t - \mathbf{S}_t$. To first order in $u$, the worst-case rounding error obeys
+   $$
+   \|\mathbf{E}_t\|_F \le \frac{2 u}{1 - \alpha} \left(1 - \alpha^t\right) \sup_{s \le t} \|\mathbf{S}_s\|_F + O(u^2).
+   $$ {#eq-ch09-fp-drift}
+:::
+
+::: {.proof}
+Under IEEE-754 round-to-nearest-even arithmetic with $p$ significand bits ($u = 2^{-p}$), the largest representable floating-point number strictly below $1$ is $1 - 2^{-p} = 1 - u$, whose midpoint to $1$ lies at $1 - u / 2$, and the spacing in $[1/2, 1)$ is $u$ (with spacing $2 u$ in $[1, 2)$). Thus any $\delta < u / 2$ rounds unconditionally to $1$, and the coarsest representable decay below $1$ is $\delta = u$, capping the slowest non-trivial half-life at $\ln 2 / \delta \approx (\ln 2) / u$ (@eq-ch09-swamp-horizon). Similarly, in adding $\Delta s$ to $s \in [2^e, 2^{e+1})$, the unit in the last place is $\operatorname{ulp}(s) = 2 u \cdot 2^e \ge u |s|$; any update with $|\Delta s| < \frac{1}{2}\operatorname{ulp}(s) \sim u |s|$ leaves $s$ bitwise unchanged.
+
+For Part 3, standard floating-point error analysis gives $\operatorname{fl}(\alpha \widehat{\mathbf{S}}_{t-1} + \mathbf{U}_t) = (\alpha \widehat{\mathbf{S}}_{t-1}(1 + \theta_1) + \mathbf{U}_t)(1 + \theta_2)$ with entrywise $|\theta_1|, |\theta_2| \le u$. Subtracting $\mathbf{S}_t = \alpha \mathbf{S}_{t-1} + \mathbf{U}_t$ and keeping first-order terms in $u$ yields
+$$
+\begin{aligned}
+\mathbf{E}_t &= \alpha \mathbf{E}_{t-1} + \boldsymbol{\xi}_t, \\
+\|\boldsymbol{\xi}_t\|_F &\le u \alpha \|\mathbf{S}_{t-1}\|_F + u \|\mathbf{S}_t\|_F \le 2 u \sup_{s \le t} \|\mathbf{S}_s\|_F.
+\end{aligned}
+$$
+Unrolling from $\mathbf{E}_0 = \mathbf{0}$ gives $\|\mathbf{E}_t\|_F \le \sum_{j=0}^{t-1} \alpha^j \|\boldsymbol{\xi}_{t-j}\|_F \le 2 u \frac{1 - \alpha^t}{1 - \alpha} \sup_{s \le t} \|\mathbf{S}_s\|_F$, proving @eq-ch09-fp-drift.
+:::
+
+The concrete numbers implied by @prp-ch09-fp-swamping are stark. For BF16 ($u_{\mathrm{BF16}} \approx 3.91 \times 10^{-3}$), the maximum representable decay half-life @eq-ch09-swamp-horizon is merely $\tau_{1/2}^{\max} \approx 177$ steps, and the relative drift factor $2 u / (1 - \alpha)$ exceeds $100\%$ for any horizon $(1 - \alpha)^{-1} \ge 128$ steps. Storing recurrent states or cumulative log-decays in BF16 therefore blinds a sequence model to every timescale longer than roughly two chunks. For FP32 ($u_{\mathrm{FP32}} \approx 5.96 \times 10^{-8}$), by contrast, $\tau_{1/2}^{\max} \approx 1.16 \times 10^7$ steps, and at a $10{,}000$-step horizon ($1 - \alpha = 10^{-4}$) the worst-case relative drift bound $2 u / (1 - \alpha) \approx 1.2 \times 10^{-3}$ preserves three to four full decimal digits of accuracy across unbounded continuous streams (and random-sign rounding errors grow even more slowly, as $O(u / \sqrt{1 - \alpha^2}) \approx 4 \times 10^{-6}$).
+
+| Tensor / Computation | Recommended Precision | Rationale and Hardware Cost |
+|---|---|---|
+| Projections $\mathbf{Q}_{[m]}, \mathbf{K}_{[m]}, \mathbf{V}_{[m]}, \mathbf{O}_{[m]}$ | BF16 | Feeds Tensor Core `wgmma` pipelines; $2\times$ lower activation HBM bandwidth than FP32 |
+| Log-decay $\log \alpha_t$, cumsum $g_{[m], r}$, gates $\beta_t$ | FP32 | Prevents decay-gate swamping (@eq-ch09-swamp-horizon) and cumsum rounding drift |
+| UT system $\mathbf{E}_{[m]}$ and solve $\mathbf{T}_{[m]} = \mathbf{E}_{[m]}^{-1}$ | FP32 | Guards against $\kappa_2(\mathbf{E}_{[m]}) = \Theta(B_c^2)$ amplification at $\beta_t \to 2$ (@prp-ch09-ut-conditioning) |
+| WY factors $\mathbf{W}_{[m]}, \mathbf{U}_{[m]}, \widetilde{\mathbf{V}}_{[m]}$ (GEMM inputs) | BF16 (cast post-solve) | Enables BF16 Tensor Core GEMMs in Stages 2–3 after FP32 triangular solve |
+| Recurrent state $\mathbf{S}_{[m]}$ (inter-chunk and streaming) | FP32 (cast in SRAM for GEMM) | Eliminates update swamping and drift (@eq-ch09-fp-drift); adds only $O(B n_h d_k d_v)$ state memory |
+| GEMM accumulators inside Tensor Cores | FP32 (hardware native) | Native `wgmma` accumulation with zero throughput penalty |
+
+: Mixed-precision specification for chunkwise training and long-horizon continuous streaming inference. {#tbl-ch09-precision-rules}
+
+@tbl-ch09-precision-rules establishes the clean mixed-precision contract shared by FlashLinearAttention, Mamba-2, and Gated DeltaNet kernels. Because Tensor Core MMA instructions natively accept BF16 operands while accumulating inner products into FP32 registers at full $989\,\text{TFLOP/s}$ speed, casting $\mathbf{S}_{[m]}$ from FP32 to BF16 on the fly inside SRAM right before the readout GEMM $\mathbf{Q}_{[m]} \mathbf{S}_{[m]}^\top$—while keeping the state update $\mathbf{S}_{[m+1]}$ itself strictly in FP32—delivers full BF16 Tensor Core throughput together with FP32 long-horizon numerical fidelity. The sole additional memory cost is $2\times$ on the small $O(B n_h d_k d_v)$ recurrent state, leaving the $O(B n_h T d_h)$ sequence activation footprint untouched.
+
+## Bibliographic Notes {.unnumbered}
+
+The roofline performance model used throughout @sec-ch09-scan-bottleneck originates with @williams2009roofline, while work-efficient parallel prefix sums were formalized by @blelloch1990prefix. The realization that IO-aware SRAM tiling rather than asymptotic FLOP count governs modern GPU sequence throughput was crystallized by FlashAttention [@dao2022flashattention] and FlashAttention-2 [@dao2024flashattention2], which showed how keeping $O(B_r B_c)$ intermediate attention scores inside on-chip memory converts causal softmax attention into a compute-intensive Tensor Core kernel.
+
+Early linear-attention architectures [@katharopoulos2020transformers] noted both the recurrent $O(T)$ and parallel $O(T^2)$ views, but struggled to surpass tiled FlashAttention in wall-clock speed due to HBM-bound sequential loops and low-intensity prefix scans. Mamba-1 [@gu2024mamba] introduced hardware-aware SRAM-fused selective scans to avoid materializing $\mathbf{S}_t$ in HBM, trading off small state dimension ($N_s = 16$) and SIMT vector execution against linear-time complexity. Chunkwise dual algorithms—combining parallel intra-chunk masked matmuls with shortened inter-chunk recurrences—emerged in RetNet [@sun2023retnet] for fixed scalar decay, were generalized to data-dependent diagonal key gating with secondary sub-chunk overflow stabilization in Gated Linear Attention (GLA) [@yang2024gla], and were cast into the $1$-semiseparable Structured State-Space Duality (SSD) framework by Mamba-2 [@dao2024mamba2]. Terminology differs across these sources: Mamba-2 refers to chunk size $B_c$ as block size $Q$ and describes the inter-chunk pass as block-decomposed semiseparable matrix multiplication, whereas GLA and the FlashLinearAttention library denote chunk length by $C$ and state checkpoints by $\mathbf{S}_{[i]}$; our canonical notation uses $B_c$ and $\mathbf{S}_{[m]}$ throughout to avoid collisions with channel count $C$ and batch size $B$.
+
+Parallelizing non-diagonal rank-1 delta transitions [@schlag2021linear] required importing the WY representation [@bischof1987wy] and its compact UT triangular factorization [@joffrain2006accumulating] from blocked numerical linear algebra into deep sequence modeling. @yang2024deltanet derived the chunkwise UT algorithm for pure DeltaNet, and @yang2025gateddeltanet extended it to Gated DeltaNet with scalar decay masks $\mathbf{L}_{[m]}$ and recursive $16 \times 16$ block triangular inversion, unlocking stable negative-eigenvalue state tracking [@grazzi2025negative] at Tensor Core speed. Subsequent diagonal-plus-low-rank (DPLR) generalizations such as RWKV-7 [@peng2025rwkv7] and mini-batch test-time optimization layers such as TTT [@sun2024ttt], Titans [@behrouz2025titans], and MesaNet [@vonoswald2026mesanet] all adopt variants of chunkwise blocking—either computing exact WY/UT triangular solves for linear matrix states or approximating within-chunk sequential updates by mini-batch gradient descent across chunk length $B_c$ when inner-loop memory updates are nonlinear.
+
+On the streaming inference side, Multi-Head Latent Attention [@deepseek2024v2], Attention Sinks [@xiao2024streamingllm], Native Sparse Attention [@yuan2025nsa], and hybrid recurrent-attention backbones [@lieber2024jamba] represent complementary systems responses to the growing KV-cache memory wall analyzed in @tbl-ch09-prefill-decode. Several open systems and numerical problems remain unresolved: extending chunkwise exactness beyond linear-in-state transitions without reverting to mini-batch approximation bias (as in nonlinear TTT-MLP and Titans), designing FP8-native chunkwise kernels that preserve FP32-grade stability in the UT solve under $\beta_t \in (1, 2]$, and eliminating TBPTT boundary bias for ultra-slow memory heads ($\tau_{\mathrm{eff}} > 10^5$) without incurring linear-in-stream activation checkpointing costs.

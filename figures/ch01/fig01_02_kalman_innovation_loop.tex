@@ -1,0 +1,171 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[>=Stealth]
+
+  % ==========================================
+  % UPPER TRACK: MEAN / INNOVATION LOOP
+  % ==========================================
+  \node[dlop, draw=dlBlue, text=dlBlue, minimum size=0.72cm, font=\scriptsize\bfseries]
+    (delayz) at (0.75, 2.75) {$z^{-1}$};
+
+  \node[dlblock, minimum width=3.10cm, minimum height=1.05cm] (zpred) at (4.45, 2.75) {
+    \textbf{State Predict}\\[2pt]
+    $\widehat{\mathbf{z}}_{t|t-1} = \mathbf{F}_t \widehat{\mathbf{z}}_{t-1|t-1}$
+  };
+
+  \node[dlblockNeutral, minimum width=2.45cm, minimum height=0.92cm] (obsmap) at (8.55, 1.10) {
+    \textbf{Emit Predict}\\[1pt]
+    $\mathbf{C}_t \widehat{\mathbf{z}}_{t|t-1}$
+  };
+
+  \node[dlop, draw=dlCoral, text=dlCoral, minimum size=0.68cm] (sub) at (11.55, 1.10) {$-$};
+
+  \node[dlblockCoral, minimum width=2.25cm, minimum height=0.82cm] (obs) at (11.55, 3.65) {
+    \textbf{Observation} $\mathbf{x}_t$
+  };
+
+  \node[dlblockAmber, minimum width=2.30cm, minimum height=0.95cm] (gainmul) at (14.40, 1.10) {
+    \textbf{Gain Apply}\\[1pt]
+    $\mathbf{K}_t^{\mathrm{kal}} \mathbf{e}_t$
+  };
+
+  \node[dlop, draw=dlBlue, text=dlBlue, minimum size=0.68cm] (addz) at (14.40, 2.75) {$+$};
+
+  \node[dlblock, minimum width=2.50cm, minimum height=1.05cm] (zpost) at (17.25, 2.75) {
+    \textbf{Posterior Mean}\\[2pt]
+    $\widehat{\mathbf{z}}_{t|t}$
+  };
+
+  % ==========================================
+  % LOWER TRACK: COVARIANCE & KALMAN GAIN
+  % ==========================================
+  \node[dlop, draw=dlTeal, text=dlTeal, minimum size=0.72cm, font=\scriptsize\bfseries]
+    (delayS) at (0.75, -1.90) {$z^{-1}$};
+
+  \node[dlblockTeal, minimum width=3.70cm, minimum height=1.15cm] (spred) at (5.10, -1.90) {
+    \textbf{Covariance Predict}\\[2pt]
+    $\boldsymbol{\Sigma}_{t|t-1} = \mathbf{F}_t \boldsymbol{\Sigma}_{t-1|t-1} \mathbf{F}_t^\top + \mathbf{Q}_t$
+  };
+
+  \node[dlblockTeal, minimum width=3.40cm, minimum height=1.15cm] (inncov) at (10.25, -3.55) {
+    \textbf{Innovation Covariance}\\[2pt]
+    $\boldsymbol{\Gamma}_t = \mathbf{C}_t \boldsymbol{\Sigma}_{t|t-1} \mathbf{C}_t^\top + \mathbf{R}_t$
+  };
+
+  \node[dlblockAmber, minimum width=3.15cm, minimum height=1.10cm] (kgain) at (14.40, -1.40) {
+    \textbf{Kalman Gain}\\[2pt]
+    $\mathbf{K}_t^{\mathrm{kal}} = \boldsymbol{\Sigma}_{t|t-1} \mathbf{C}_t^\top \boldsymbol{\Gamma}_t^{-1}$
+  };
+
+  \node[dlblockPurple, minimum width=3.65cm, minimum height=1.25cm] (spost) at (16.70, -3.55) {
+    \textbf{Joseph Covariance}\\[2pt]
+    {\scriptsize $(\mathbf{I}-\mathbf{K}_t^{\mathrm{kal}}\mathbf{C}_t)\boldsymbol{\Sigma}_{t|t-1}(\cdot)^\top$}\\
+    {\scriptsize ${}+ \mathbf{K}_t^{\mathrm{kal}} \mathbf{R}_t (\mathbf{K}_t^{\mathrm{kal}})^\top$}
+  };
+
+  % --- Background Containers (On background layer, wide vertical clearance) ---
+  \begin{scope}[on background layer]
+    \fill[dlBlueFill!45, rounded corners=6pt] (-0.25, 0.25) rectangle (18.95, 5.15);
+    \draw[dlBlue!35, line width=0.8pt, rounded corners=6pt] (-0.25, 0.25) rectangle (18.95, 5.15);
+
+    \fill[dlTealFill!45, rounded corners=6pt] (-0.25, -5.25) rectangle (18.95, -0.30);
+    \draw[dlTeal!35, line width=0.8pt, rounded corners=6pt] (-0.25, -5.25) rectangle (18.95, -0.30);
+  \end{scope}
+
+  % --- Band Headers (In completely dedicated margin bands) ---
+  \node[dlcaption, text=dlBlue, anchor=west] at (0.10, 4.82)
+    {Mean Trajectory (State Prediction \& Innovation Correction)};
+  \node[dlcaption, text=dlTeal, anchor=west] at (0.10, -4.92)
+    {Second-Moment Trajectory (Covariance Propagation \& Optimal Gain)};
+
+  % ==========================================
+  % ARROWS: UPPER TRACK
+  % ==========================================
+  \draw[dlarrow, draw=dlBlue] (delayz.east) -- (zpred.west)
+    node[midway, above=3pt, tensoredge, text=dlBlue] {[B, d\_z]};
+
+  % zpred -> addz
+  \draw[dlarrow, draw=dlBlue] (zpred.east) -- (addz.west)
+    node[pos=0.35, above=3pt, tensoredge, text=dlBlue] {[B, d\_z]}
+    node[pos=0.35, below=3pt, font=\scriptsize\sffamily, text=dlBlue] {$\widehat{\mathbf{z}}_{t|t-1}$};
+
+  % Branch from zpred -> obsmap (strictly right of zpred.east!)
+  \coordinate (zbranch) at (6.65, 2.75);
+  \fill[dlBlue] (zbranch) circle (2.2pt);
+  \draw[dlarrow] (zbranch) |- (obsmap.west);
+
+  % obsmap -> sub
+  \draw[dlarrow] (obsmap.east) -- (sub.west)
+    node[midway, below=3pt, tensoredge] {[B, C]};
+
+  % obs -> sub
+  \draw[dlarrow, draw=dlCoral] (obs.south) -- (sub.north)
+    node[pos=0.45, right=4pt, tensoredge, text=dlCoral] {[B, C]};
+  \node[font=\scriptsize\sffamily\bfseries, text=dlCoral] at (11.22, 1.62) {$+$};
+  \node[font=\scriptsize\sffamily\bfseries, text=dlCoral] at (11.02, 1.32) {$-$};
+
+  % sub -> gainmul (innovation e_t)
+  \draw[dlarrow, draw=dlCoral, line width=1.1pt] (sub.east) -- (gainmul.west)
+    node[midway, above=3pt, font=\scriptsize\sffamily\bfseries, text=dlCoral] {$\mathbf{e}_t$}
+    node[midway, below=3pt, tensoredge, text=dlCoral] {[B, C]};
+
+  % gainmul -> addz
+  \draw[dlarrow, draw=dlAmber, line width=1.05pt] (gainmul.north) -- (addz.south)
+    node[midway, right=4pt, tensoredge, text=dlAmber] {[B, d\_z]};
+
+  % addz -> zpost
+  \draw[dlarrow, draw=dlBlue] (addz.east) -- (zpost.west);
+
+  % Feedback zpost -> delayz cleanly along y = 4.38 (between header y=4.82 and obs top y=4.06!)
+  \draw[dlarrow, draw=dlBlue, dashed, line width=0.95pt]
+    (zpost.north) -- (17.25, 4.38) -- (0.75, 4.38) -- (delayz.north);
+  \node[font=\scriptsize\sffamily, text=dlBlue, fill=dlBlueFill!45, inner sep=2pt]
+    at (5.80, 4.38) {Carry posterior mean $\widehat{\mathbf{z}}_{t|t}$ to step $t+1$};
+
+  % ==========================================
+  % ARROWS: LOWER TRACK & CROSS-TRACK COUPLING
+  % ==========================================
+  \draw[dlarrow, draw=dlTeal] (delayS.east) -- (spred.west)
+    node[midway, above=3pt, tensoredge, text=dlTeal] {[d\_z, d\_z]};
+
+  % Branch point strictly right of spred.east (plain line to junction dot)
+  \coordinate (sbranch) at (7.85, -1.90);
+  \draw[draw=dlTeal, line width=0.9pt] (spred.east) -- (sbranch);
+  \fill[dlTeal] (sbranch) circle (2.2pt);
+
+  % sbranch -> kgain (upper rail)
+  \draw[dlarrow, draw=dlTeal] (sbranch) |- (kgain.west)
+    node[pos=0.72, above=3pt, tensoredge, text=dlTeal] {[d\_z, d\_z]}
+    node[pos=0.72, below=3pt, font=\scriptsize\sffamily, text=dlTeal] {$\boldsymbol{\Sigma}_{t|t-1}$};
+
+  % sbranch -> inncov (down rail)
+  \draw[dlarrow, draw=dlTeal] (sbranch) |- (inncov.west);
+
+  % sbranch -> spost (middle rail routing cleanly between kgain and inncov!)
+  \draw[dlarrow, draw=dlTeal]
+    (sbranch) -- (7.85, -2.42) -- (14.20, -2.42) -- (14.20, -3.28) -- ($(spost.west) + (0, 0.27)$);
+
+  % inncov -> kgain (enter cleanly at kgain.south slightly left of center)
+  \draw[dlarrow, draw=dlTeal]
+    (inncov.east) -- (13.35, -3.55) -- (13.35, -1.95)
+    node[pos=0.22, left=3pt, tensoredge, text=dlTeal] {[C, C]};
+
+  % kgain -> gainmul (cross-track optimal gain coupling!)
+  \draw[dlresarrow, draw=dlAmber] (kgain.north) -- (gainmul.south)
+    node[midway, right=4pt, tensoredge, text=dlAmber] {[d\_z, C]};
+
+  % kgain -> spost (clean orthogonal drop with non-overlapping label)
+  \draw[dlarrow, draw=dlAmber, line width=1.05pt]
+    (kgain.east) -| (spost.north)
+    node[pos=0.78, right=4pt, font=\scriptsize\sffamily\bfseries, text=dlAmber] {$\mathbf{K}_t^{\mathrm{kal}}$};
+
+  % Feedback spost -> delayS cleanly along y = -4.48 (above bottom header y=-4.92)
+  \draw[dlarrow, draw=dlPurple, dashed, line width=0.95pt]
+    (spost.south) -- (16.70, -4.48) -- (0.75, -4.48) -- (delayS.south);
+  \node[font=\scriptsize\sffamily, text=dlPurple, fill=dlTealFill!45, inner sep=2pt]
+    at (5.80, -4.48) {Carry PSD covariance $\boldsymbol{\Sigma}_{t|t}$ to step $t+1$};
+
+\end{tikzpicture}
+\end{document}

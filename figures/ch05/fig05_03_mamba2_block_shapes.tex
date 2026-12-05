@@ -1,0 +1,113 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}
+
+% =========================================================================
+% BOTTOM-TO-TOP MAMBA-2 PARALLEL PROJECTION BLOCK WITH EXACT TENSOR SHAPES
+% =========================================================================
+
+% --- Row 0: Input stream ---
+\node[dlblockNeutral, minimum width=3.5cm, minimum height=0.72cm] (input) at (0, 0)
+  {Normalized Input $\mathbf{u}$};
+
+% --- Row 1: Single Parallel Linear Input Projection ---
+\node[dlblock, minimum width=14.4cm, minimum height=0.92cm] (inproj) at (0, 1.55)
+  {\textbf{Parallel Input Linear Projection}\\[-1pt]
+   {\scriptsize Joint fused GEMM producing $(\mathbf{z},\, \mathbf{x},\, \mathbf{K},\, \mathbf{Q},\, \tilde{\boldsymbol{\Delta}})$ simultaneously}};
+
+\draw[dlarrow] (input.north) -- node[tensoredge, right=3pt] {[B, T, d]} (inproj.south);
+
+% Five evenly spaced lane anchors (spacing = 2.95cm, zero horizontal crowding)
+\coordinate (z0) at (-5.90, 2.01);
+\coordinate (x0) at (-2.95, 2.01);
+\coordinate (k0) at ( 0.00, 2.01);
+\coordinate (q0) at ( 2.95, 2.01);
+\coordinate (d0) at ( 5.90, 2.01);
+
+% --- Row 2: Short Causal Conv1d (lanes x, K, Q) + SiLU gate (lane z) + ZOH Decay (lane Delta) ---
+\node[dlblockAmber, minimum width=2.25cm, minimum height=0.88cm] (siluz) at (-5.90, 4.05)
+  {$\operatorname{SiLU}(\mathbf{z})$\\[-1pt]{\scriptsize Output gate}};
+
+\node[dlblockAmber, minimum width=8.15cm, minimum height=0.88cm] (conv) at (0.00, 4.05)
+  {\textbf{Causal Depthwise Conv1d ($k=4$) + SiLU}\\[-1pt]
+   {\scriptsize Local n-gram / lag mixing across $(\mathbf{x}, \mathbf{K}, \mathbf{Q})$}};
+
+\node[dlblockCoral, minimum width=2.45cm, minimum height=0.88cm] (decay) at (5.90, 4.05)
+  {Softplus + ZOH\\[-1pt]{\scriptsize $\alpha_t = \exp(-\Delta_t a)$}};
+
+% Arrows Row 1 -> Row 2 with stacked 2-line shape annotations (generous horizontal gaps)
+\draw[dlarrow] (z0) -- node[tensoredge, align=center, font=\scriptsize\ttfamily, pos=0.50]
+  {$\mathbf{z}$\\[-1pt][B,T,n\_h d\_v]} (siluz.south);
+\draw[dlarrow] (x0) -- node[tensoredge, align=center, font=\scriptsize\ttfamily, pos=0.50]
+  {$\mathbf{x}$\\[-1pt][B,T,n\_h d\_v]} (-2.95, 3.61);
+\draw[dlarrow] (k0) -- node[tensoredge, align=center, font=\scriptsize\ttfamily, pos=0.50]
+  {$\mathbf{K}\;(\mathbf{B})$\\[-1pt][B,T,n\_g d\_k]} ( 0.00, 3.61);
+\draw[dlarrow] (q0) -- node[tensoredge, align=center, font=\scriptsize\ttfamily, pos=0.50]
+  {$\mathbf{Q}\;(\mathbf{C})$\\[-1pt][B,T,n\_g d\_k]} ( 2.95, 3.61);
+\draw[dlarrow] (d0) -- node[tensoredge, align=center, font=\scriptsize\ttfamily, pos=0.50]
+  {$\tilde{\boldsymbol{\Delta}}$\\[-1pt][B,T,n\_h]} (decay.south);
+
+% --- Row 3: Structured State-Space Duality (SSD) Core ---
+\node[dlblockTeal, minimum width=11.0cm, minimum height=1.24cm] (ssd) at (1.55, 6.55)
+  {\textbf{Structured State-Space Duality (SSD) Core}\\[-1pt]
+   {$\mathbf{O} = \bigl(\mathbf{L} \odot (\mathbf{Q}\mathbf{K}^\top)\bigr)\mathbf{V} + \mathbf{D} \odot \mathbf{x}$, \quad $\mathbf{V} = \boldsymbol{\Delta} \odot \mathbf{x}$}\\[-1pt]
+   {\scriptsize Chunkwise dual GEMM (training) $\;\longleftrightarrow\;$ Recurrent state $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ (streaming)}};
+
+% Arrows Row 2 -> Row 3 with reshaped per-head shapes
+\draw[dlarrow] (-2.95, 4.49) -- node[tensoredge, align=center, font=\scriptsize\ttfamily, pos=0.50]
+  {$\mathbf{x}$\\[-1pt][B,n\_h,T,d\_v]} (-2.95, 5.93);
+\draw[dlarrow] ( 0.00, 4.49) -- node[tensoredge, align=center, font=\scriptsize\ttfamily, pos=0.50]
+  {$\mathbf{K}$\\[-1pt][B,n\_h,T,d\_k]} ( 0.00, 5.93);
+\draw[dlarrow] ( 2.95, 4.49) -- node[tensoredge, align=center, font=\scriptsize\ttfamily, pos=0.50]
+  {$\mathbf{Q}$\\[-1pt][B,n\_h,T,d\_k]} ( 2.95, 5.93);
+\draw[dlarrow] (decay.north) -- node[tensoredge, align=center, font=\scriptsize\ttfamily, pos=0.50]
+  {$\boldsymbol{\alpha},\boldsymbol{\Delta}$\\[-1pt][B,n\_h,T]} (5.90, 5.93);
+
+% Recurrent state side annotation
+\node[rectangle, rounded corners=3pt, draw=dlTeal, dashed, fill=dlTealFill,
+      inner sep=4.5pt, align=center, font=\scriptsize\sffamily, text=dlSlate]
+      (statebox) at (-5.65, 6.55)
+  {Head state $\mathbf{S}_t$\\[-1pt]\texttt{[B,n\_h,d\_v,d\_k]}};
+\draw[<->, dlTeal, dashed, line width=0.8pt] (statebox.east) -- (ssd.west);
+
+% --- Row 4: Output Hadamard Gate + Gated RMSNorm ---
+\node[dlop, minimum size=0.66cm] (gateop) at (0.0, 8.45) {$\odot$};
+\node[dlblockPurple, minimum width=4.8cm, minimum height=0.84cm] (rmsnorm) at (0.0, 9.75)
+  {\textbf{Gated RMSNorm}\\[-1pt]
+   {\scriptsize $\operatorname{RMSNorm}\bigl(\mathbf{o} \odot \operatorname{SiLU}(\mathbf{z})\bigr)$}};
+
+% Route z gate cleanly around left side of statebox to left of gateop
+\draw[dlarrow] (siluz.north) -- (-5.90, 5.18) -- (-7.30, 5.18) |- (gateop.west);
+\node[tensoredge, font=\scriptsize\ttfamily] at (-7.30, 7.65) {[B,T,n\_h d\_v]};
+
+% Route SSD output into gateop
+\draw[dlarrow] (1.55, 7.17) -- (1.55, 7.82) -| (gateop.south);
+\node[tensoredge, font=\scriptsize\ttfamily] at (2.80, 7.52) {[B,T,n\_h d\_v]};
+
+% Gate -> RMSNorm
+\draw[dlarrow] (gateop.north) -- (rmsnorm.south);
+
+% --- Row 5: Output Linear Projection ---
+\node[dlblock, minimum width=5.9cm, minimum height=0.84cm] (outproj) at (0.0, 11.35)
+  {\textbf{Linear Output Projection}\\[-1pt]
+   {\scriptsize Single All-Reduce boundary under tensor parallelism}};
+
+\draw[dlarrow] (rmsnorm.north) -- node[tensoredge, right=4pt, font=\scriptsize\ttfamily] {[B,T,n\_h d\_v]} (outproj.south);
+
+% Output arrow
+\draw[dlarrow] (outproj.north) -- ++(0, 0.72) node[above, font=\small\sffamily, text=dlSlate]
+  {Block Output $\mathbf{y}$ \;\texttt{\scriptsize\color{dlGray}[B,T,d]}};
+
+% --- Paper notation key box ---
+\node[rectangle, rounded corners=3pt, draw=dlLightGray, fill=dlSlateFill,
+      inner sep=5.5pt, align=left, font=\scriptsize\sffamily, text=dlSlate]
+      (legendbox) at (5.35, 9.75)
+  {\textbf{Canonical Mapping}\\[1.5pt]
+   $\mathbf{K} \leftrightarrow \mathbf{B}$,\; $\mathbf{Q} \leftrightarrow \mathbf{C}$\\
+   $d_k = N_s$,\; $d_v = P_{\mathrm{head}}$\\
+   $n_g \le n_h$: KV groups};
+
+\end{tikzpicture}
+\end{document}

@@ -1,0 +1,127 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[font=\sffamily\small]
+
+  % =========================================================================
+  % STAGE 1 (LEFT): Parallel Intra-Chunk WY / UT Factorization (all N_c)
+  % =========================================================================
+  \node[dlblockNeutral, minimum width=3.5cm, minimum height=0.84cm, font=\scriptsize\sffamily]
+    (inKV) at (0.0, 5.20) {\textbf{Chunk Inputs}\\$\mathbf{K}_{[m]},\;\mathbf{V}_{[m]},\;\boldsymbol{\beta}_{[m]},\;\mathbf{g}_{[m]}$};
+
+  \node[dlblockPurple, minimum width=5.8cm, minimum height=0.92cm, font=\scriptsize\sffamily]
+    (gram) at (0.0, 3.30) {\textbf{Gated Gram System}\\$\mathbf{E}_{[m]} = \mathbf{I} + \operatorname{tril}\big(\operatorname{diag}(\boldsymbol{\beta}_{[m]})(\mathbf{L}_{[m]} \odot \mathbf{K}_{[m]}\mathbf{K}_{[m]}^\top),\, -1\big)$};
+
+  \node[dlblockCoral, minimum width=4.2cm, minimum height=0.84cm, font=\scriptsize\sffamily]
+    (triinv) at (0.0, 1.45) {\textbf{FP32 Triangular Solve}\\$\mathbf{T}_{[m]} = \mathbf{E}_{[m]}^{-1}$ \ (unit lower-triangular)};
+
+  \node[dlblock, minimum width=3.6cm, minimum height=0.88cm, font=\scriptsize\sffamily]
+    (Wnode) at (-2.35, -0.75) {\textbf{WY Key Factor}\\$\mathbf{W}_{[m]} = \mathbf{T}_{[m]}\operatorname{diag}(\boldsymbol{\beta}_{[m]}\odot\mathbf{p}_{[m]})\mathbf{K}_{[m]}$};
+
+  \node[dlblock, minimum width=3.2cm, minimum height=0.88cm, font=\scriptsize\sffamily]
+    (Unode) at (2.15, -0.75) {\textbf{WY Value Factor}\\$\mathbf{U}_{[m]} = \mathbf{T}_{[m]}\operatorname{diag}(\boldsymbol{\beta}_{[m]})\mathbf{V}_{[m]}$};
+
+  % Stage 1 internal arrows
+  \draw[dlarrow] (inKV.south) -- (gram.north)
+    node[midway, right=4pt, tensoredge] {[B, n\_h, N\_c, B\_c, d\_k/d\_v]};
+  \draw[dlarrow, draw=dlPurple] (gram.south) -- (triinv.north)
+    node[midway, right=4pt, tensoredge] {[B, n\_h, N\_c, B\_c, B\_c]};
+  \draw[dlarrow, draw=dlCoral] (triinv.south) -- ++(0, -0.46) -| (Wnode.north);
+  \draw[dlarrow, draw=dlCoral] (triinv.south) -- ++(0, -0.46) -| (Unode.north);
+  \node[tensoredge] at (0.0, 0.30) {[B, n\_h, N\_c, B\_c, B\_c] (FP32)};
+
+  % Stage 1 group box
+  \begin{scope}[on background layer]
+    \node[dlgroup, draw=dlPurple, fill=dlPurpleFill, fill opacity=0.22,
+          fit=(inKV)(gram)(triinv)(Wnode)(Unode), inner sep=12pt] (grp1) {};
+  \end{scope}
+  \node[dlcaption, text=dlPurple, anchor=south west] at ([yshift=2pt]grp1.north west)
+    {Stage 1: Parallel WY/UT Factorization (all $N_c$ chunks)};
+
+  % =========================================================================
+  % STAGE 2 (MIDDLE): Sequential Inter-Chunk State Recurrence (m = 0..N_c-1)
+  % =========================================================================
+  \node[dlblockTeal, minimum width=4.2cm, minimum height=0.90cm, font=\scriptsize\sffamily]
+    (vtilde) at (10.10, 0.90) {\textbf{Pseudo-Values (GEMM)}\\$\widetilde{\mathbf{V}}_{[m]} = \mathbf{U}_{[m]} - \mathbf{W}_{[m]}\mathbf{S}_{[m]}^\top$};
+
+  \node[dlblockTeal, minimum width=4.7cm, minimum height=0.92cm, font=\scriptsize\sffamily]
+    (stateupd) at (10.10, 3.25) {\textbf{FP32 State Recurrence}\\$\mathbf{S}_{[m+1]} = \bar{\alpha}_{[m]}\mathbf{S}_{[m]} + \widetilde{\mathbf{V}}_{[m]}^\top(\mathbf{d}_{[m]} \odot \mathbf{K}_{[m]})$};
+
+  \node[dlblockNeutral, minimum width=2.9cm, minimum height=0.78cm, font=\scriptsize\sffamily]
+    (statebuf) at (10.10, 5.20) {\textbf{State Checkpoints}\\$\{\mathbf{S}_{[m]}\}_{m=0}^{N_c-1}$};
+
+  % Connections from Stage 1 (W, U) to Stage 2 (V_tilde) in generous gap (x=4.2..7.5)
+  \draw[dlarrow, draw=dlBlue] (Unode.east) -- (6.20, -0.75) |- ([yshift=-6pt]vtilde.west);
+  \node[tensoredge, align=center] at (5.05, -0.20) {$\mathbf{U}_{[m]}$:\\[1pt][B, n\_h, B\_c, d\_v]};
+
+  \draw[dlarrow, draw=dlBlue] (Wnode.south) -- ++(0, -0.66) -- (6.75, -1.85) |- ([yshift=6pt]vtilde.west);
+  \node[tensoredge] at (2.15, -1.85) {$\mathbf{W}_{[m]}$: [B, n\_h, B\_c, d\_k]};
+
+  % Stage 2 internal recurrence arrows
+  \draw[dlarrow, draw=dlTeal, line width=1.1pt] (vtilde.north) -- (stateupd.south)
+    node[midway, right=4pt, tensoredge] {[B, n\_h, B\_c, d\_v]};
+  \draw[dlarrow, draw=dlTeal, line width=1.1pt] (stateupd.north) -- (statebuf.south)
+    node[midway, right=4pt, tensoredge] {[B, n\_h, N\_c, d\_v, d\_k]};
+
+  % Carryover feedback loop S_[m] -> V_tilde cleanly inside left margin of Stage 2
+  \draw[dlarrow, draw=dlTeal, dashed, line width=1.0pt]
+    (stateupd.west) -- ++(-0.68, 0) |- ([yshift=15pt]vtilde.west);
+  \node[font=\scriptsize\sffamily\bfseries, text=dlTeal, rotate=90, fill=white, inner sep=1.5pt]
+    at (7.07, 2.25) {$\mathbf{S}_{[m]}$ (carry)};
+
+  % Stage 2 group box
+  \begin{scope}[on background layer]
+    \node[dlgroup, draw=dlTeal, fill=dlTealFill, fill opacity=0.24,
+          fit=(vtilde)(stateupd)(statebuf), inner xsep=30pt, inner ysep=12pt] (grp2) {};
+  \end{scope}
+  \node[dlcaption, text=dlTeal, anchor=south west] at ([yshift=2pt]grp2.north west)
+    {Stage 2: Inter-Chunk Pass ($m = 0,\dots,N_c{-}1$)};
+
+  % =========================================================================
+  % STAGE 3 (RIGHT): Parallel Dual GEMM Readout (all N_c chunks)
+  % =========================================================================
+  \node[dlblockNeutral, minimum width=3.9cm, minimum height=0.72cm, font=\scriptsize\sffamily]
+    (qIn) at (18.80, 5.20) {\textbf{Queries} $\mathbf{Q}_{[m]}$ \ {\ttfamily\color{dlGray}[B, n\_h, N\_c, B\_c, d\_k]}};
+
+  \node[dlblockAmber, minimum width=4.0cm, minimum height=0.90cm, font=\scriptsize\sffamily]
+    (interOut) at (18.80, 3.65) {\textbf{Inter-Chunk GEMM}\\$\mathbf{O}_{[m]}^{\mathrm{inter}} = (\mathbf{p}_{[m]} \odot \mathbf{Q}_{[m]})\mathbf{S}_{[m]}^\top$};
+
+  \node[dlop] (sumOut) at (18.80, 2.25) {$+$};
+
+  \node[dlblock, minimum width=4.0cm, minimum height=0.90cm, font=\scriptsize\sffamily]
+    (intraOut) at (18.80, 0.90) {\textbf{Intra-Chunk Masked GEMM}\\$\mathbf{O}_{[m]}^{\mathrm{intra}} = (\mathbf{L}_{[m]} \odot \mathbf{Q}_{[m]}\mathbf{K}_{[m]}^\top)\widetilde{\mathbf{V}}_{[m]}$};
+
+  % Cleanly positioned output box OUTSIDE Stage 3 box to the right
+  \node[dlblockNeutral, minimum width=2.2cm, minimum height=0.84cm, font=\scriptsize\sffamily]
+    (finalO) at (23.85, 2.25) {\textbf{Chunk Output}\\$\mathbf{O}_{[m]}$};
+
+  % Arrows into Stage 3 (wide clean gap between x=13.5 and x=16.8)
+  \draw[dlarrow, draw=dlTeal] (statebuf.east) -- ++(2.65, 0) |- (interOut.west);
+  \node[tensoredge] at (14.85, 4.45) {$\mathbf{S}_{[m]}$ (FP32)};
+
+  \draw[dlarrow, draw=dlTeal] (vtilde.east) -- (intraOut.west)
+    node[pos=0.50, above=4pt, tensoredge] {$\widetilde{\mathbf{V}}_{[m]}$}
+    node[pos=0.50, below=4pt, tensoredge] {[B, n\_h, N\_c, B\_c, d\_v]};
+
+  % Query arrows routed cleanly inside right margin of Stage 3
+  \draw[dlarrow] (qIn.south) -- (interOut.north);
+  \draw[dlarrow] (qIn.east) -- ++(0.65, 0) |- (intraOut.east);
+
+  % Sum and final output (clean jump out of Stage 3 box)
+  \draw[dlarrow, draw=dlAmber] (interOut.south) -- (sumOut.north);
+  \draw[dlarrow, draw=dlBlue] (intraOut.north) -- (sumOut.south);
+  \draw[dlarrow, line width=1.15pt] (sumOut.east) -- (finalO.west);
+  \node[tensoredge] at (23.85, 1.38) {[B, n\_h, N\_c, B\_c, d\_v]};
+
+  % Stage 3 group box (includes right margin for query bypass, excludes finalO)
+  \coordinate (qRight) at ([xshift=0.85cm]qIn.east);
+  \begin{scope}[on background layer]
+    \node[dlgroup, draw=dlAmber, fill=dlAmberFill, fill opacity=0.20,
+          fit=(qIn)(interOut)(intraOut)(sumOut)(qRight), inner xsep=16pt, inner ysep=12pt] (grp3) {};
+  \end{scope}
+  \node[dlcaption, text=dlAmber, anchor=south west] at ([yshift=2pt]grp3.north west)
+    {Stage 3: Parallel Dual Readout (all $N_c$ chunks)};
+
+\end{tikzpicture}
+\end{document}

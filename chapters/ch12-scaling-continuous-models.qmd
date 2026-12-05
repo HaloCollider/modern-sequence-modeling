@@ -1,0 +1,545 @@
+# Scaling Continuous Models {#sec-ch12}
+
+Empirical scaling laws for discrete language models relate validation cross-entropy to parameter count $P$ and training tokens $D$ through a smooth power law whose asymptotic floor $L_\infty$ is small enough that raw log-log loss curves decline nearly linearly across six orders of magnitude in compute [@hoffmann2022chinchilla]. Continuous stochastic streams break this geometry. When a physical, telemetry, or econometric process carries an irreducible conditional innovation variance $\sigma_\varepsilon^2$ that accounts for the vast majority of multi-horizon uncertainty, the Bayes-optimal loss floor $L_\infty$ dominates raw evaluation metrics, compressing apparent log-log scaling slopes by more than an order of magnitude while simultaneously accelerating finite-sample noise memorization whenever parameter count or training epochs outpace effective independent information [@yao2025tsfmscaling; @edwards2024scalingts]. Worse, continuous data growth is not one-dimensional: extending historical span, refining sampling frequency, and widening a multivariate panel produce radically different yields in independent statistical information because of temporal autocorrelation and cross-sectional factor structure.
+
+Scaling a continuous foundation model therefore requires four coupled quantitative disciplines. First, scaling curves must be analyzed in excess risk $L - L_\infty$ rather than raw loss, accounting explicitly for data-constrained multi-epoch noise memorization. Second, compute-optimal allocation must substitute the effective sample size $N_{\mathrm{eff}}$—discounted by both serial persistence and cross-sectional correlation—for the nominal tensor volume $N \cdot T \cdot C$. Third, empirical progress must be certified under strictly causal walk-forward protocols that enforce horizon-overlap purging, embargo buffers, causal rolling normalization, read-only recurrent state warm-up, and autocorrelation-consistent statistical testing. Fourth, the temporal backbone itself must be matched to the physical stream regime using the exact capacity, spectral, complexity, and hardware bounds proved across Chapters 1 through 11.
+
+## Irreducible Noise Floors {#sec-ch12-noise-floor}
+
+Throughout this section we adopt standard scaling-law notation alongside the global conventions of the monograph: $P$ denotes non-embedding trainable parameter count (distinguished from patch length $P_{\mathrm{patch}}$ in @sec-ch02-patching), $D$ denotes nominal training observations or token-patch updates, and $\mathcal{C}$ denotes total training compute measured in $\operatorname{FLOPs}$ (distinguished from variate count $C$ and panel breadth $N$). For a dense architecture evaluated across $D$ forward-backward token updates, the standard compute approximation is $\mathcal{C} = c_0 P D$ with $c_0 \approx 6$ [@hoffmann2022chinchilla], whereas sparse Mixture-of-Experts layers (@sec-ch08-moe) decouple active compute $c_0 P_{\mathrm{act}} D$ from total parameter storage $P$.
+
+### Compute Optimal Excess Risk {#sec-ch12-compute-optimal}
+
+To separate learnable temporal structure from irreducible stochasticity, we decompose any strictly proper evaluation loss (@sec-ch11-scoring; @gneiting2007strictly) into its Bayes floor and its reducible excess risk.
+
+::: {#def-ch12-excess-risk}
+## Excess Risk and Predictive Signal-to-Noise Ratio
+
+Let $\mathcal{F}_t = \sigma(\{\mathbf{x}_{i,s} : 1 \le i \le N,\ 1 \le s \le t\})$ denote the causal filtration at step $t$, let $p^*(\cdot \mid \mathcal{F}_t)$ be the true conditional density of the target $\mathbf{y}_{t+1:t+H} \in \mathbb{R}^{H \times C}$, and let $\hat{p}_{P,D}(\cdot \mid \mathcal{F}_t)$ be the predictive density produced by a model with $P$ parameters trained on $D$ observations under a strictly proper scoring rule $\mathcal{S}$. The expected population risk decomposes as
+$$
+L(P, D) = \mathbb{E}\left[\mathcal{S}\left(\hat{p}_{P,D}(\cdot \mid \mathcal{F}_t),\, \mathbf{y}_{t+1:t+H}\right)\right] = L_\infty + E(P, D),
+$$ {#eq-ch12-risk-decomp}
+where the **irreducible noise floor** is
+$$
+L_\infty := \mathbb{E}\left[\mathcal{S}\left(p^*(\cdot \mid \mathcal{F}_t),\, \mathbf{y}_{t+1:t+H}\right)\right],
+$$
+and the **reducible excess risk** $E(P, D) := L(P, D) - L_\infty \ge 0$ equals zero if and only if $\hat{p}_{P,D}(\cdot \mid \mathcal{F}_t) = p^*(\cdot \mid \mathcal{F}_t)$ almost surely. For a scalar continuous target $y_{t+1} = \mu_t^* + \varepsilon_{t+1}$ with $\mu_t^* = \mathbb{E}[y_{t+1} \mid \mathcal{F}_t]$ and $\mathbb{E}[\varepsilon_{t+1}^2 \mid \mathcal{F}_t] = \sigma_\varepsilon^2$, the **predictive signal-to-noise ratio** is
+$$
+\operatorname{SNR}_{\mathrm{pred}} := \frac{\operatorname{Var}(\mu_t^*)}{\mathbb{E}[\sigma_\varepsilon^2]}.
+$$
+:::
+
+Two concrete scoring rules illustrate how severely low $\operatorname{SNR}_{\mathrm{pred}}$ alters loss geometry. Under squared error, $L_\infty = \mathbb{E}[\sigma_\varepsilon^2]$, while an unconditional mean predictor incurs risk $L_0 = \operatorname{Var}(\mu_t^*) + \mathbb{E}[\sigma_\varepsilon^2] = L_\infty (1 + \operatorname{SNR}_{\mathrm{pred}})$. The entire reducible signal budget between a trivial constant baseline and the exact Bayes oracle is therefore bounded by $L_0 - L_\infty = \operatorname{SNR}_{\mathrm{pred}}\, L_\infty$. Under Gaussian negative log-likelihood with homoscedastic variance $\sigma_\varepsilon^2$, the irreducible floor is the differential entropy $L_\infty = \frac{1}{2}\log(2\pi e \sigma_\varepsilon^2)$, while the maximum possible log-likelihood improvement over an unconditional Gaussian baseline is
+$$
+L_0 - L_\infty = \frac{1}{2}\log\left(1 + \operatorname{SNR}_{\mathrm{pred}}\right) \approx \frac{1}{2}\operatorname{SNR}_{\mathrm{pred}} \qquad (\operatorname{SNR}_{\mathrm{pred}} \ll 1).
+$$ {#eq-ch12-nll-budget}
+When $\operatorname{SNR}_{\mathrm{pred}} = 0.02$—a typical regime in turbulent physical forecasting, high-frequency sensor telemetry, or diffusive macroeconomic increments—the total reducible excess risk $E(P, D)$ spans less than $0.01$ nats atop an irreducible floor $L_\infty$ that may exceed $1.5$ to $3.0$ nats depending on target scale and dimensionality.
+
+Following @hoffmann2022chinchilla, @edwards2024scalingts, and @yao2025tsfmscaling, we model reducible excess risk over a regular compute range as the sum of an approximation-capacity term and a finite-sample estimation term:
+$$
+L(P, D) = L_\infty + A P^{-\alpha} + B D^{-\beta}, \qquad A, B, \alpha, \beta > 0.
+$$ {#eq-ch12-chinchilla}
+Minimizing @eq-ch12-chinchilla under a fixed dense compute budget $\mathcal{C} = c_0 P D$ yields the compute-optimal allocation frontier.
+
+::: {#prp-ch12-compute-optimal}
+## Compute-Optimal Excess-Risk Frontier
+
+Under the parametric risk law @eq-ch12-chinchilla and dense compute constraint $\mathcal{C} = c_0 P D$, the unique compute-optimal parameter count $P^*(\mathcal{C})$, observation budget $D^*(\mathcal{C})$, and optimal excess risk $E^*(\mathcal{C}) = L(P^*(\mathcal{C}), D^*(\mathcal{C})) - L_\infty$ satisfy
+$$
+\begin{aligned}
+P^*(\mathcal{C}) &= G \left(\frac{\mathcal{C}}{c_0}\right)^{a}, \qquad
+D^*(\mathcal{C}) = G^{-1} \left(\frac{\mathcal{C}}{c_0}\right)^{b}, \\
+E^*(\mathcal{C}) &= E_0 \mathcal{C}^{-\gamma},
+\end{aligned}
+$$ {#eq-ch12-optimal-frontier}
+where the scaling exponents and prefactors are
+$$
+a = \frac{\beta}{\alpha + \beta}, \qquad
+b = \frac{\alpha}{\alpha + \beta}, \qquad
+\gamma = \frac{\alpha \beta}{\alpha + \beta},
+$$
+and
+$$
+G = \left(\frac{\alpha A}{\beta B}\right)^{\frac{1}{\alpha + \beta}}, \qquad
+E_0 = c_0^{\gamma} \left(A G^{-\alpha} + B G^{\beta}\right).
+$$
+:::
+
+::: {.proof}
+Substituting $D = \mathcal{C} / (c_0 P)$ into @eq-ch12-chinchilla expresses total loss purely as a function of $P$:
+$$
+f(P) = L_\infty + A P^{-\alpha} + B \left(\frac{c_0}{\mathcal{C}}\right)^{\beta} P^{\beta}.
+$$
+Because $\alpha, \beta, A, B > 0$, the second derivative $f''(P) = \alpha(\alpha+1)A P^{-\alpha-2} + \beta(\beta-1)B(c_0/\mathcal{C})^\beta P^{\beta-2}$ confirms convexity in $\log P$ via the change of variables $u = \log P$, for which $\mathrm{d}^2 f / \mathrm{d} u^2 = \alpha^2 A e^{-\alpha u} + \beta^2 B (c_0/\mathcal{C})^\beta e^{\beta u} > 0$. Setting the first-order condition $\mathrm{d}f / \mathrm{d}P = 0$ cancels $L_\infty$ identically and gives
+$$
+\alpha A P^{-\alpha - 1} = \beta B \left(\frac{c_0}{\mathcal{C}}\right)^{\beta} P^{\beta - 1}
+\iff P^{\alpha + \beta} = \frac{\alpha A}{\beta B} \left(\frac{\mathcal{C}}{c_0}\right)^{\beta}.
+$$
+Taking the $(\alpha + \beta)$-th root yields $P^*(\mathcal{C}) = G (\mathcal{C}/c_0)^a$ with $a = \beta/(\alpha + \beta)$, and substituting into $D^* = \mathcal{C}/(c_0 P^*)$ yields $D^*(\mathcal{C}) = G^{-1}(\mathcal{C}/c_0)^b$ with $b = 1 - a = \alpha/(\alpha+\beta)$. Finally, evaluating $E^*(\mathcal{C}) = A (P^*)^{-\alpha} + B (D^*)^{-\beta}$ uses $\alpha a = \beta b = \alpha\beta / (\alpha + \beta) = \gamma$, producing $E^*(\mathcal{C}) = E_0 \mathcal{C}^{-\gamma}$.
+:::
+
+Although $L_\infty$ cancels algebraically from the first-order optimality condition in @prp-ch12-compute-optimal, this invariance holds only if one already knows $(\alpha, \beta, A, B)$ and observes $D$ independent samples. In empirical scaling experiments on low-SNR continuous streams, neither condition holds: omitting or misestimating $L_\infty$ severely distorts fitted exponents, and noise variance enters the estimation prefactor $B$ directly.
+
+### Apparent Slope Distortion {#sec-ch12-slope-distortion}
+
+Practitioners frequently diagnose whether a continuous foundation model "scales" by plotting raw validation loss $L(\mathcal{C})$ against compute $\mathcal{C}$ on log-log axes and inspecting the linear regression slope. When $L_\infty \gg E^*(\mathcal{C})$, that visual and statistical test systematically produces false negatives.
+
+::: {#thm-ch12-slope-distortion}
+## Log-Log Slope Compression Under Omitted Noise Floors
+
+Suppose the compute-optimal loss obeys $L(\mathcal{C}) = L_\infty + E(\mathcal{C})$ with $L_\infty > 0$ and power-law excess risk $E(\mathcal{C}) = E_0 \mathcal{C}^{-\gamma}$ ($\gamma > 0$). Define the instantaneous apparent scaling exponent on log-log axes by $\hat{\gamma}(\mathcal{C}) := -\frac{\mathrm{d}\log L(\mathcal{C})}{\mathrm{d}\log \mathcal{C}}$. Then:
+
+1. **Exact slope attenuation:** For every $\mathcal{C} > 0$,
+   $$
+   \hat{\gamma}(\mathcal{C}) = \gamma \cdot \frac{E(\mathcal{C})}{L_\infty + E(\mathcal{C})} = \frac{\gamma}{1 + L_\infty / E(\mathcal{C})} < \gamma.
+   $$ {#eq-ch12-apparent-slope}
+2. **Strict log-log convexity (apparent saturation):** The curve $\log L(\mathcal{C})$ versus $\log \mathcal{C}$ bends strictly upward,
+   $$
+   \frac{\mathrm{d}^2 \log L(\mathcal{C})}{\mathrm{d}(\log \mathcal{C})^2} = \gamma^2 \frac{L_\infty E(\mathcal{C})}{\left(L_\infty + E(\mathcal{C})\right)^2} > 0,
+   $$ {#eq-ch12-log-convexity}
+   so $|\hat{\gamma}(\mathcal{C})|$ decays monotonically toward zero as $\mathcal{C} \to \infty$ even though excess risk continues to decrease at the unattenuated rate $\gamma$.
+3. **Naive log-linear regression bias:** Any ordinary least-squares fit $\log L(\mathcal{C}) \approx \tilde{c} - \hat{\gamma}_{\mathrm{naive}} \log \mathcal{C}$ over a compact compute interval $[\mathcal{C}_1, \mathcal{C}_2]$ satisfies $\hat{\gamma}(\mathcal{C}_2) < \hat{\gamma}_{\mathrm{naive}} < \hat{\gamma}(\mathcal{C}_1)$, underestimating the true exponent $\gamma$ by a relative error exceeding $\left(1 + E(\mathcal{C}_1) / L_\infty\right)^{-1}$.
+:::
+
+::: {.proof}
+Let $z = \log \mathcal{C}$ so that $E(e^z) = E_0 e^{-\gamma z}$ and $\frac{\mathrm{d}E}{\mathrm{d}z} = -\gamma E$. Differentiating $\log L(e^z) = \log(L_\infty + E(e^z))$ gives
+$$
+\frac{\mathrm{d}\log L}{\mathrm{d}z} = \frac{1}{L_\infty + E} \frac{\mathrm{d}E}{\mathrm{d}z} = -\gamma \frac{E}{L_\infty + E},
+$$
+which establishes @eq-ch12-apparent-slope. Differentiating a second time with respect to $z$ yields
+$$
+\frac{\mathrm{d}^2 \log L}{\mathrm{d}z^2} = -\gamma \frac{(L_\infty + E)(-\gamma E) - E(-\gamma E)}{(L_\infty + E)^2} = \gamma^2 \frac{L_\infty E}{(L_\infty + E)^2} > 0,
+$$
+proving @eq-ch12-log-convexity and strict monotone decrease of $\hat{\gamma}(\mathcal{C})$. For the third claim, let $z_i = \log \mathcal{C}_i \in [\log \mathcal{C}_1, \log \mathcal{C}_2]$ be any non-degenerate design points with mean $\bar{z}$. The OLS slope is
+$$
+\hat{\gamma}_{\mathrm{naive}} = -\frac{\sum_i (z_i - \bar{z}) \log L(e^{z_i})}{\sum_i (z_i - \bar{z})^2}.
+$$
+By the mean-value theorem applied to the strictly decreasing negative derivative $g(z) = \log L(e^z)$ with $g'(z) = -\hat{\gamma}(e^z)$, writing $\sum_i (z_i - \bar{z})(g(z_i) - g(\bar{z})) = \sum_i (z_i - \bar{z})^2 g'(\xi_i)$ for intermediate points $\xi_i$ between $z_i$ and $\bar{z}$ expresses $\hat{\gamma}_{\mathrm{naive}}$ as a strictly positive convex combination of $\{\hat{\gamma}(e^{\xi_i})\}$. Because $\hat{\gamma}$ is strictly decreasing on $[\mathcal{C}_1, \mathcal{C}_2]$, it follows that $\hat{\gamma}(\mathcal{C}_2) < \hat{\gamma}_{\mathrm{naive}} < \hat{\gamma}(\mathcal{C}_1)$. Since $\hat{\gamma}(\mathcal{C}_1)/\gamma = E(\mathcal{C}_1)/(L_\infty + E(\mathcal{C}_1))$, the relative underestimation $1 - \hat{\gamma}_{\mathrm{naive}}/\gamma$ exceeds $L_\infty / (L_\infty + E(\mathcal{C}_1)) = (1 + E(\mathcal{C}_1)/L_\infty)^{-1}$.
+:::
+
+@fig-ch12-low-snr-scaling illustrates @thm-ch12-slope-distortion across three noise floors sharing the exact same reducible excess-risk law $E^*(\mathcal{C}) = 0.25 (\mathcal{C}/10^{16})^{-0.15}$ over $\mathcal{C} \in [10^{16}, 10^{22}]$ $\operatorname{FLOPs}$. When $L_\infty = 0.10$ (high-SNR discrete-like regime), raw total loss drops visibly from $0.350$ to $0.132$. When $L_\infty = 2.50$ (low-SNR continuous stream), the identical eightfold reduction in reducible excess risk shifts raw loss only from $2.750$ to $2.532$, compressing the apparent log-log slope $|\hat{\gamma}|$ from $0.15$ down to $0.006$ near mid-range—a $25\times$ attenuation that visually mimics complete scaling failure.
+
+![Raw total loss versus excess-risk scaling across compute budgets in low-SNR continuous streams. Panel (a) shows that identical reducible excess risk $E(\mathcal{C}) = 0.25(\mathcal{C}/10^{16})^{-0.15}$ appears nearly flat on log-log axes when $L_\infty$ is large, compressing apparent slopes by more than an order of magnitude. Panel (b) isolates $L(\mathcal{C}) - L_\infty$, exposing both the true power-law frontier (slope $-\gamma = -0.15$) and the peel-off and noise-memorization uptick incurred under finite effective data budgets and excessive multi-epoch repetition.](../figures/ch12/fig12_01_low_snr_scaling){#fig-ch12-low-snr-scaling width="98%"}
+
+Replacing naive log-log regression with excess-risk modeling resolves the slope-compression defect, but introduces a concrete new statistical cost: **joint identifiability instability**. Fitting all five parameters $(L_\infty, A, B, \alpha, \beta)$ of @eq-ch12-chinchilla on a small grid of $(P, D)$ runs suffers from strong collinearity between $L_\infty$ and $(\alpha, \beta)$—a slight upward perturbation in $\widehat{L}_\infty$ steepens the inferred exponents $(\hat{\alpha}, \hat{\beta})$ while producing almost identical residuals on training loss. Two disciplined practices mitigate this ill-conditioning without circularity: first, estimating $L_\infty$ independently on held-out folds via nonparametric local residual entropy or well-calibrated out-of-sample ensembles, or fitting risk **differences** $L(P_1, D) - L(P_2, D) = A(P_1^{-\alpha} - P_2^{-\alpha})$ along iso-data slices (which eliminate $L_\infty$ exactly before solving for $B, \beta$ along iso-parameter slices); second, profiling the Huber objective of @hoffmann2022chinchilla with bootstrap confidence intervals over independent temporal folds (@sec-ch12-evaluation). Even then, parametric power laws break down in two regimes: near sharp architectural capacity thresholds (such as the rank-$d_k$ superposition wall of @sec-ch04-capacity or the $\mathsf{TC}^0$ state-tracking barrier of @sec-ch06-state-tracking), and under non-stationary volatility regimes where $L_\infty(t)$ drifts across calendar time rather than remaining a stationary constant.
+
+### Data Constrained Noise Memorization {#sec-ch12-repetition}
+
+In discrete text pre-training, corpora often exceed $10^{13}$ tokens, allowing single-epoch runs over huge parameter counts. In continuous physical, medical, industrial, or econometric panels, unique historical observations $D_{\mathrm{uniq}}$ are strictly bounded by physical archive length and sensor deployment. Practitioners frequently attempt to spend excess compute by repeating $D_{\mathrm{uniq}}$ for $R = D / D_{\mathrm{uniq}} > 1$ epochs while expanding model size $P$.
+
+@muennighoff2023scaling formalized diminishing returns under token repetition in language modeling by replacing nominal tokens $D$ with an exponentially saturating effective token count:
+$$
+D_{\mathrm{eff}}(D_{\mathrm{uniq}}, R) = D_{\mathrm{uniq}} \left[ 1 + R_D^* \left(1 - \exp\left(-\frac{R - 1}{R_D^*}\right)\right) \right],
+$$ {#eq-ch12-muennighoff}
+where $R_D^*$ is the characteristic repetition half-life in epochs (empirically $R_D^* \approx 4$ for web text), and similarly decaying effective parameter reuse when $P$ exceeds the data-matched capacity. Under @eq-ch12-muennighoff, extra epochs saturate harmlessly toward a horizontal plateau $(1 + R_D^*) D_{\mathrm{uniq}}$.
+
+In low-SNR continuous streams, however, multi-epoch repetition over an over-parameterized backbone does not merely saturate—it actively degrades out-of-sample excess risk, producing the upward memorization hook in @fig-ch12-low-snr-scaling(b). The mechanism follows directly from the bias-variance decomposition of iteratively fitted noisy regression.
+
+::: {#prp-ch12-data-constrained-memorization}
+## Noise Variance Amplification Under Multi-Epoch Repetition
+
+Consider predicting a scalar continuous target $y_i = \langle \mathbf{w}^*, \boldsymbol{\phi}(\mathbf{x}_i) \rangle + \varepsilon_i$ from $N_{\mathrm{eff}}$ independent observations with feature covariance $\boldsymbol{\Sigma} = \mathbb{E}[\boldsymbol{\phi}(\mathbf{x})\boldsymbol{\phi}(\mathbf{x})^\top] \in \mathbb{R}^{p \times p}$ and irreducible noise variance $\mathbb{E}[\varepsilon_i^2] = \sigma_\varepsilon^2$. Suppose $R$ passes of gradient descent with step size $\eta$ (equivalent in spectral filtering to effective ridge regularization $\lambda(R) \asymp (\eta R)^{-1}$) produce estimator $\widehat{\mathbf{w}}_R$. In the under-regularized regime $\lambda(R) \to 0$ with $p < N_{\mathrm{eff}}$, the out-of-sample excess squared risk satisfies
+$$
+\begin{aligned}
+E(R) &= \underbrace{\|\lambda(R)(\boldsymbol{\Sigma} + \lambda(R)\mathbf{I})^{-1}\mathbf{w}^*\|_{\boldsymbol{\Sigma}}^2}_{\text{shrinkage bias } B_{\mathrm{bias}}(R)} \\
+&\quad + \underbrace{\frac{\sigma_\varepsilon^2}{N_{\mathrm{eff}}} \operatorname{tr}\left(\boldsymbol{\Sigma}^2 (\boldsymbol{\Sigma} + \lambda(R)\mathbf{I})^{-2}\right)}_{\text{noise-memorization variance } V_{\mathrm{var}}(R)} + O(N_{\mathrm{eff}}^{-3/2}).
+\end{aligned}
+$$ {#eq-ch12-memorization-risk}
+Defining the effective degrees of freedom $p_{\mathrm{eff}}(\lambda) := \operatorname{tr}(\boldsymbol{\Sigma}^2(\boldsymbol{\Sigma} + \lambda \mathbf{I})^{-2})$, the optimal epoch budget $R^*$ minimizing $E(R)$ is strictly decreasing in the noise-to-signal ratio $\sigma_\varepsilon^2 / \|\mathbf{w}^*\|_{\boldsymbol{\Sigma}}^2$. Whenever $R > R^*$, additional epochs monotonically inflate out-of-sample excess risk by fitting the realized training innovations $\{\varepsilon_i\}$.
+:::
+
+::: {.proof}
+For the spectral ridge equivalent $\widehat{\mathbf{w}}_R = (\widehat{\boldsymbol{\Sigma}} + \lambda(R)\mathbf{I})^{-1}\frac{1}{N_{\mathrm{eff}}}\boldsymbol{\Phi}^\top \mathbf{y}$ with $\mathbf{y} = \boldsymbol{\Phi}\mathbf{w}^* + \boldsymbol{\varepsilon}$ and $\widehat{\boldsymbol{\Sigma}} = \frac{1}{N_{\mathrm{eff}}}\boldsymbol{\Phi}^\top\boldsymbol{\Phi}$, the parameter error decomposes as
+$$
+\begin{aligned}
+\widehat{\mathbf{w}}_R - \mathbf{w}^* &= -\lambda(R)(\widehat{\boldsymbol{\Sigma}} + \lambda(R)\mathbf{I})^{-1}\mathbf{w}^* \\
+&\quad + \frac{1}{N_{\mathrm{eff}}}(\widehat{\boldsymbol{\Sigma}} + \lambda(R)\mathbf{I})^{-1}\boldsymbol{\Phi}^\top \boldsymbol{\varepsilon}.
+\end{aligned}
+$$
+Taking conditional expectation over $\boldsymbol{\varepsilon}$ with $\mathbb{E}[\boldsymbol{\varepsilon}\boldsymbol{\varepsilon}^\top] = \sigma_\varepsilon^2 \mathbf{I}$ and evaluating the $\boldsymbol{\Sigma}$-weighted norm $\mathbb{E}[\|\widehat{\mathbf{w}}_R - \mathbf{w}^*\|_{\boldsymbol{\Sigma}}^2]$ gives the exact bias term plus variance term
+$$
+\frac{\sigma_\varepsilon^2}{N_{\mathrm{eff}}} \operatorname{tr}\left(\boldsymbol{\Sigma} (\widehat{\boldsymbol{\Sigma}} + \lambda(R)\mathbf{I})^{-1} \widehat{\boldsymbol{\Sigma}} (\widehat{\boldsymbol{\Sigma}} + \lambda(R)\mathbf{I})^{-1}\right).
+$$
+Replacing $\widehat{\boldsymbol{\Sigma}}$ by $\boldsymbol{\Sigma}$ up to $O(N_{\mathrm{eff}}^{-1/2})$ matrix-concentration fluctuations yields the variance term $\frac{\sigma_\varepsilon^2}{N_{\mathrm{eff}}} p_{\mathrm{eff}}(\lambda(R))$. Differentiating with respect to $\lambda > 0$ along each eigenmode $\mu_j > 0$ of $\boldsymbol{\Sigma}$ with signal projection $w_j^*$ gives
+$$
+\frac{\mathrm{d}E}{\mathrm{d}\lambda} = 2 \sum_{j=1}^p \frac{\mu_j^2}{(\mu_j + \lambda)^3} \left[ \lambda (w_j^*)^2 - \frac{\sigma_\varepsilon^2}{N_{\mathrm{eff}}} \mu_j \right].
+$$
+At the stationary point $\lambda^* = \lambda(R^*)$, the bracket balances signal bias against noise variance. Increasing $\sigma_\varepsilon^2 / \|\mathbf{w}^*\|_{\boldsymbol{\Sigma}}^2$ shifts the zero-crossing $\lambda^*$ strictly upward, which decreases the optimal epoch count $R^* \asymp (\eta \lambda^*)^{-1}$. For every $R > R^*$ ($\lambda(R) < \lambda^*$), $\mathrm{d}E/\mathrm{d}\lambda < 0$, so increasing $R$ strictly increases $E(R)$.
+:::
+
+Notice the operational consequence of @prp-ch12-data-constrained-memorization: in language modeling, next-token conditional entropy is moderate and many syntactic/factual patterns have near-deterministic local transitions, so $R^* \approx 4$ epochs remain productive [@muennighoff2023scaling]. In continuous low-SNR streams where $\operatorname{SNR}_{\mathrm{pred}} \ll 1$, the optimal regularization $\lambda^*$ scales inversely with $\operatorname{SNR}_{\mathrm{pred}}$, driving the safe repetition ceiling $R^*$ down toward $1\text{--}2$ epochs—or even a single pass with strong weight decay, stochastic depth, and multi-head auxiliary regularization (@sec-ch11-multihead)—unless $N_{\mathrm{eff}}$ itself grows.
+
+## Panel Versus Parameter Scaling {#sec-ch12-panel-scaling}
+
+Scaling continuous foundation models requires distinguishing between the **nominal data count** $D_{\mathrm{raw}} = N \cdot T \cdot C$ stored in a training tensor and the **effective sample size** $N_{\mathrm{eff}}$ that governs variance reduction in @eq-ch12-chinchilla and @eq-ch12-memorization-risk. Treating $D_{\mathrm{raw}}$ as independent observations leads directly to severe over-parameterization and wasted compute [@yao2025tsfmscaling; @han2024channel].
+
+### Three Axes of Data Growth {#sec-ch12-three-axes}
+
+A continuous multivariate dataset spanning physical duration $T_{\mathrm{phys}}$, sampled at discrete interval $\Delta \tau$ ($T = T_{\mathrm{phys}} / \Delta \tau$ discrete timestamps) across $N$ entities or series, can be expanded along three fundamentally distinct axes:
+
+1. **Historical span ($T_{\mathrm{phys}} \uparrow$ at fixed $\Delta \tau, N$):** Collecting longer calendar archives introduces genuinely new realizations of slow latent states, seasonal cycles, and macroeconomic or physical regimes. Its binding failure mode is **structural non-stationarity** (@sec-ch01-nonstationarity): observations from distant epochs may have been generated under a shifted conditional law $p_{\mathrm{old}} \ne p_{\mathrm{now}}$, trading lower variance for irreducible distribution-shift bias.
+2. **Sampling frequency ($\Delta \tau \downarrow$, increasing $T = T_{\mathrm{phys}}/\Delta \tau$ at fixed $T_{\mathrm{phys}}, N$):** Subdividing a fixed physical interval into finer bars or ticks increases the nominal sequence length $T$ and linearly (for recurrences) or quadratically (for full attention) inflates training FLOPs. Yet whenever the underlying state or multi-horizon target exhibits serial correlation time $\tau_{\mathrm{corr}} \gg \Delta \tau$, adjacent samples become nearly collinear copies, yielding sharply diminishing statistical information.
+3. **Panel breadth ($N \uparrow$ at fixed $T_{\mathrm{phys}}, \Delta \tau$):** Pooling heterogeneous sensors, instruments, or domains through a shared backbone (@sec-ch10-ci; @das2024timesfm; @woo2024moirai) expands cross-sectional coverage without extending calendar time. Its ceiling is **cross-sectional factor coupling**: if all $N$ series load onto a shared global shock, adding correlated series inflates training FLOPs linearly in $N$ while effective sample size hits a hard finite asymptote.
+
+We now derive exact analytical expressions for the effective sample size along the temporal and cross-sectional axes, then combine them into a unified scaling law.
+
+### Temporal Autocorrelation and Sampling Frequency {#sec-ch12-temporal-neff}
+
+Consider estimating an expected loss gradient or mean parameter from a serially correlated univariate score stream $\{e_t\}_{t=1}^T$. Under stationary first-order autoregressive persistence, the exact variance inflation takes a clean closed form [@hamilton1994time].
+
+::: {#thm-ch12-ar1-neff}
+## Effective Sample Size Under AR(1) Serial Correlation
+
+Let $\{e_t\}_{t=1}^T$ be a covariance-stationary zero-mean $\mathrm{AR}(1)$ process $e_t = \rho e_{t-1} + \eta_t$ with persistence $|\rho| < 1$, innovation variance $\sigma_\eta^2 = (1 - \rho^2)\sigma^2$, marginal variance $\operatorname{Var}(e_t) = \sigma^2$, and autocovariance $\gamma(k) = \operatorname{Cov}(e_t, e_{t-k}) = \sigma^2 \rho^{|k|}$. The exact variance of the sample average $\bar{e}_T = \frac{1}{T}\sum_{t=1}^T e_t$ is
+$$
+\operatorname{Var}(\bar{e}_T) = \frac{\sigma^2}{T} \left[ \frac{1 + \rho}{1 - \rho} - \frac{2\rho(1 - \rho^T)}{T(1 - \rho)^2} \right].
+$$ {#eq-ch12-ar1-exact-var}
+Consequently, defining the temporal effective sample size as the number of i.i.d. observations achieving the same estimator variance, $N_{\mathrm{eff}}^{\mathrm{time}} := \sigma^2 / \operatorname{Var}(\bar{e}_T)$, we obtain for $T \gg (1 - \rho)^{-1}$:
+$$
+N_{\mathrm{eff}}^{\mathrm{time}} = T \cdot \frac{1 - \rho}{1 + \rho} + O\left(\frac{1}{1 - \rho}\right).
+$$ {#eq-ch12-ar1-neff}
+:::
+
+::: {.proof}
+Expanding the variance of the sample mean and grouping identical lag differences $|t - s| = k$ yields
+$$
+\operatorname{Var}(\bar{e}_T) = \frac{1}{T^2} \sum_{t=1}^T \sum_{s=1}^T \gamma(t - s) = \frac{\sigma^2}{T} \left[ 1 + 2 \sum_{k=1}^{T-1} \left(1 - \frac{k}{T}\right) \rho^k \right].
+$$
+Evaluating the two finite geometric sums directly gives
+$$
+\sum_{k=1}^{T-1} \rho^k = \frac{\rho - \rho^T}{1 - \rho}, \qquad
+\sum_{k=1}^{T-1} k \rho^k = \frac{\rho - T\rho^T + (T-1)\rho^{T+1}}{(1 - \rho)^2}.
+$$
+Substituting both identities into the bracketed variance-inflation factor yields
+$$
+\begin{aligned}
+1 + 2\frac{\rho - \rho^T}{1 - \rho} &- \frac{2}{T}\frac{\rho - T\rho^T + (T-1)\rho^{T+1}}{(1 - \rho)^2} \\
+&= \frac{1 + \rho - 2\rho^T}{1 - \rho} - \frac{2\rho(1 - \rho^T)}{T(1 - \rho)^2} + \frac{2\rho^T(1 - \rho)}{1 - \rho} \\
+&= \frac{1 + \rho}{1 - \rho} - \frac{2\rho(1 - \rho^T)}{T(1 - \rho)^2},
+\end{aligned}
+$$
+proving @eq-ch12-ar1-exact-var. Inverting $\operatorname{Var}(\bar{e}_T) / \sigma^2$ gives
+$$
+\begin{aligned}
+N_{\mathrm{eff}}^{\mathrm{time}} &= T \frac{1 - \rho}{1 + \rho} \left[ 1 - \frac{2\rho(1 - \rho^T)}{T(1 - \rho^2)} \right]^{-1} \\
+&= T \frac{1 - \rho}{1 + \rho} + O\left(\frac{1}{1 - \rho}\right)
+\end{aligned}
+$$
+whenever $T(1 - \rho) \gg 1$.
+:::
+
+@thm-ch12-ar1-neff reveals an immediate trap when scaling sequence length by increasing sampling frequency rather than physical span.
+
+::: {#cor-ch12-oversampling-limit}
+## Information Ceiling Under Continuous-Time Oversampling
+
+Suppose a continuous-time Ornstein-Uhlenbeck process $\mathrm{d}z_\tau = -\theta z_\tau \,\mathrm{d}\tau + \sigma_0 \,\mathrm{d}W_\tau$ ($\theta > 0$) is observed over a fixed physical span $T_{\mathrm{phys}}$ at sampling interval $\Delta \tau = T_{\mathrm{phys}} / T$, generating discrete samples with lag-1 autocorrelation $\rho(\Delta \tau) = \exp(-\theta \Delta \tau)$. As sampling frequency increases ($\Delta \tau \to 0$, $T \to \infty$), the effective sample size for mean/drift estimation converges to a finite ceiling independent of $T$:
+$$
+\lim_{\Delta \tau \to 0} N_{\mathrm{eff}}^{\mathrm{time}}(\Delta \tau) = \lim_{\Delta \tau \to 0} \frac{T_{\mathrm{phys}}}{\Delta \tau} \cdot \frac{1 - e^{-\theta \Delta \tau}}{1 + e^{-\theta \Delta \tau}} = \frac{\theta T_{\mathrm{phys}}}{2} < \infty.
+$$ {#eq-ch12-ou-limit}
+:::
+
+::: {.proof}
+Using the first-order Taylor expansion $1 - e^{-\theta \Delta \tau} = \theta \Delta \tau + O(\Delta \tau^2)$ and $1 + e^{-\theta \Delta \tau} = 2 + O(\Delta \tau)$ as $\Delta \tau \to 0$, the ratio $\frac{1 - e^{-\theta \Delta \tau}}{\Delta \tau (1 + e^{-\theta \Delta \tau})}$ converges to $\theta / 2$. Multiplying by $T_{\mathrm{phys}}$ yields @eq-ch12-ou-limit.
+:::
+
+@cor-ch12-oversampling-limit draws a sharp distinction between two physical quantities. Refining $\Delta \tau \to 0$ over a fixed calendar span **cannot** overcome finite-sample uncertainty in low-frequency drift or long-horizon conditional expectations; doubling sampling frequency merely doubles compute while holding $\theta T_{\mathrm{phys}}/2$ fixed. By contrast, finer sampling *does* increase Fisher information for **local quadratic variation (instantaneous volatility)** and high-frequency microstructure jumps, whose innovations remain uncorrelated at fine scales—precisely why @sec-ch11-multihead uses high-SNR local dispersion heads to extract richer training signal from fine-grained streams than directional mean targets alone can provide.
+
+### Cross Sectional Dependence in Panels {#sec-ch12-panel-neff}
+
+A symmetric ceiling governs horizontal expansion across $N$ pooled series whenever the panel shares common macroeconomic, environmental, or spatial drivers.
+
+::: {#thm-ch12-panel-vif}
+## Cross-Sectional Variance Inflation in Pooled Panels
+
+Let $\mathbf{u}_t = (u_{1,t}, \dots, u_{N,t})^\top \in \mathbb{R}^N$ be a cross-sectional vector of zero-mean, unit-variance loss scores or gradient projections at time $t$ with correlation matrix $\mathbf{R} = \mathbb{E}[\mathbf{u}_t \mathbf{u}_t^\top]$ ($R_{ii} = 1$). Define the average pairwise off-diagonal cross-sectional correlation
+$$
+\bar{\rho}_c := \frac{1}{N(N-1)} \sum_{i=1}^N \sum_{j \ne i} R_{ij}.
+$$
+Then the variance of the cross-sectional average $\bar{u}_t = \frac{1}{N} \sum_{i=1}^N u_{i,t}$ satisfies
+$$
+\operatorname{Var}(\bar{u}_t) = \frac{1 + (N - 1)\bar{\rho}_c}{N},
+$$ {#eq-ch12-vif}
+where $\operatorname{VIF}_c(N, \bar{\rho}_c) := 1 + (N - 1)\bar{\rho}_c$ is the cross-sectional variance-inflation factor. The cross-sectional effective sample size is
+$$
+N_{\mathrm{eff}}^{\mathrm{panel}} := \frac{1}{\operatorname{Var}(\bar{u}_t)} = \frac{N}{1 + (N - 1)\bar{\rho}_c},
+$$ {#eq-ch12-panel-neff}
+which for any positive common correlation $\bar{\rho}_c > 0$ obeys the hard asymptotic ceiling $\lim_{N \to \infty} N_{\mathrm{eff}}^{\mathrm{panel}} = 1 / \bar{\rho}_c$.
+:::
+
+::: {.proof}
+Writing $\bar{u}_t = \frac{1}{N}\mathbf{1}_N^\top \mathbf{u}_t$ gives
+$$
+\begin{aligned}
+\operatorname{Var}(\bar{u}_t) &= \frac{1}{N^2} \mathbf{1}_N^\top \mathbf{R} \mathbf{1}_N = \frac{1}{N^2} \left( \sum_{i=1}^N R_{ii} + \sum_{i \ne j} R_{ij} \right) \\
+&= \frac{N + N(N-1)\bar{\rho}_c}{N^2} = \frac{1 + (N-1)\bar{\rho}_c}{N}.
+\end{aligned}
+$$
+Since $\mathbf{R}$ is positive semidefinite, $\mathbf{1}_N^\top \mathbf{R} \mathbf{1}_N \ge 0$ guarantees $\bar{\rho}_c \ge -\frac{1}{N-1}$. Inverting $\operatorname{Var}(\bar{u}_t)$ yields @eq-ch12-panel-neff, and dividing numerator and denominator by $N$ gives $\frac{1}{N^{-1} + (1 - N^{-1})\bar{\rho}_c} \to \bar{\rho}_c^{-1}$ as $N \to \infty$ whenever $\bar{\rho}_c > 0$.
+:::
+
+::: {#exm-ch12-panel-ceiling}
+## Factor Saturation in a Correlated Sensor Panel
+
+Consider a panel of $N = 1{,}000$ spatially co-located weather stations or tightly coupled economic series whose forecast errors obey a one-factor structure $u_{i,t} = \sqrt{\bar{\rho}_c}\, f_t + \sqrt{1 - \bar{\rho}_c}\, \zeta_{i,t}$ with common factor variance share $\bar{\rho}_c = 0.25$. Although the panel contains $1{,}000$ raw series per timestamp, @eq-ch12-vif produces $\operatorname{VIF}_c = 1 + 999 \times 0.25 = 250.75$, collapsing the cross-sectional effective sample size to
+$$
+N_{\mathrm{eff}}^{\mathrm{panel}} = \frac{1{,}000}{250.75} \approx 3.99.
+$$
+Expanding the panel tenfold to $N = 10{,}000$ equally correlated series increases training compute by $10\times$ while raising $N_{\mathrm{eff}}^{\mathrm{panel}}$ only from $3.988$ to $3.999$. Genuine panel scaling therefore requires either pooling across weakly coupled domains ($\bar{\rho}_c \approx 0$, as in multi-domain time-series foundation corpora [@das2024timesfm; @woo2024moirai]) or training on **cross-sectionally demeaned / factor-neutralized residuals** $u_{i,t} - \bar{u}_t$, for which $\bar{\rho}_c$ is explicitly removed at the target level so idiosyncratic learning scales linearly with $N - 1$.
+:::
+
+### Joint Effective Sample Size {#sec-ch12-joint-neff}
+
+When a pooled panel experiences both serial autocorrelation and cross-sectional coupling simultaneously, the two variance-inflation factors compound multiplicatively.
+
+::: {#prp-ch12-joint-neff}
+## Separable Space-Time Effective Sample Size
+
+Suppose a pooled panel $\{e_{i,t}\}_{i=1..N,\, t=1..T}$ exhibits separable covariance $\operatorname{Cov}(e_{i,t}, e_{j,s}) = \sigma^2 R_{ij} \rho^{|t-s|}$ with average off-diagonal cross-sectional correlation $\bar{\rho}_c > 0$ and temporal persistence $|\rho| < 1$. For $T \gg (1 - \rho)^{-1}$, the variance of the pooled space-time average $\bar{e}_{N,T} = \frac{1}{NT}\sum_{i=1}^N \sum_{t=1}^T e_{i,t}$ satisfies
+$$
+\operatorname{Var}(\bar{e}_{N,T}) = \frac{\sigma^2}{N T} \left[1 + (N - 1)\bar{\rho}_c\right] \left[\frac{1 + \rho}{1 - \rho} + O\left(\frac{1}{T(1-\rho)^2}\right)\right],
+$$
+giving joint effective sample size
+$$
+N_{\mathrm{eff}}(N, T) \approx \frac{N}{1 + (N - 1)\bar{\rho}_c} \cdot T \frac{1 - \rho}{1 + \rho}.
+$$ {#eq-ch12-joint-neff}
+Substituting $D \leftarrow N_{\mathrm{eff}}(N, T)$ into @prp-ch12-compute-optimal shifts the optimal parameter count downward by the ratio $(N_{\mathrm{eff}} / (NT))^{\beta/(\alpha+\beta)}$ relative to naive i.i.d. token counting.
+:::
+
+::: {.proof}
+Because the covariance tensor is a Kronecker product $\boldsymbol{\Sigma}_{\mathrm{panel}} = \sigma^2 (\mathbf{R} \otimes \boldsymbol{\Gamma}_T)$ with $(\boldsymbol{\Gamma}_T)_{ts} = \rho^{|t-s|}$, the quadratic form for the grand mean factorizes identically:
+$$
+\begin{aligned}
+\operatorname{Var}(\bar{e}_{N,T}) &= \frac{\sigma^2}{N^2 T^2} (\mathbf{1}_N^\top \mathbf{R} \mathbf{1}_N) (\mathbf{1}_T^\top \boldsymbol{\Gamma}_T \mathbf{1}_T) \\
+&= \sigma^2 \left(\frac{1 + (N-1)\bar{\rho}_c}{N}\right) \left(\frac{\operatorname{Var}(\bar{e}_T)}{\sigma^2}\right).
+\end{aligned}
+$$
+Applying @thm-ch12-ar1-neff and @thm-ch12-panel-vif directly yields @eq-ch12-joint-neff. In the compute-optimal trade-off of @prp-ch12-compute-optimal, while forward-backward FLOPs still scale with nominal tensor size $\mathcal{C} = c_0 P (NT)$, the statistical estimation term scales with $N_{\mathrm{eff}}^{-\beta} = (\kappa_{\mathrm{eff}} NT)^{-\beta}$ where $\kappa_{\mathrm{eff}} = N_{\mathrm{eff}} / (NT) \in (0, 1]$ is the data efficiency ratio. Absorbing $\kappa_{\mathrm{eff}}^{-\beta}$ into the effective data prefactor $\widetilde{B} = B \kappa_{\mathrm{eff}}^{-\beta}$ shifts $G = (\alpha A / (\beta \widetilde{B}))^{1/(\alpha+\beta)} = G_0 \kappa_{\mathrm{eff}}^{\beta/(\alpha+\beta)}$, reducing optimal model size $P^*(\mathcal{C})$ by $\kappa_{\mathrm{eff}}^{\beta/(\alpha+\beta)}$ and shifting compute from parameters toward acquiring more genuinely independent observations.
+:::
+
+Notice the exact structural trade-off highlighted by @prp-ch12-joint-neff: when $\kappa_{\mathrm{eff}} = 10^{-2}$ (for example, $\bar{\rho}_c = 0.05$ across $N=100$ series combined with $\rho = 0.65$), naive Chinchilla sizing over-allocates parameters by roughly $10\times$ (for $\alpha \approx \beta$), driving the model squarely into the over-parameterized noise-memorization regime of @prp-ch12-data-constrained-memorization. @tbl-ch12-data-axes summarizes the comparative scaling mechanics and breakdown regimes across the three axes of continuous data growth.
+
+| Data Growth Axis | Nominal Volume Gain | Effective Sample Yield $N_{\mathrm{eff}}$ | Compute Cost Impact | Primary Statistical Ceiling | Structural Mitigation |
+|---|---|---|---|---|---|
+| Longer Span ($T_{\mathrm{phys}} \uparrow$) | Linear in $T_{\mathrm{phys}}$ | $\Theta(T_{\mathrm{phys}})$ for stationary regimes | Linear (recurrent) or quadratic (attention) | Non-stationarity bias when $p_{\mathrm{old}} \ne p_{\mathrm{now}}$ | Time-decayed sampling, causal rolling normalization, adaptive forgetting (@sec-ch06-gated-delta) |
+| Finer Sampling ($\Delta \tau \downarrow$) | Linear in $1/\Delta \tau$ | Saturates at $\theta T_{\mathrm{phys}}/2$ for drift (@cor-ch12-oversampling-limit) | Linear to quadratic in $1/\Delta \tau$ | Collinear observations; vanishing Fisher gain per step | Temporal patching (@sec-ch02-patching), multi-head volatility/activity targets (@sec-ch11-multihead) |
+| Broader Panel ($N \uparrow$) | Linear in $N$ | $N / (1 + (N-1)\bar{\rho}_c) \le 1/\bar{\rho}_c$ (@thm-ch12-panel-vif) | Linear in $N$ (CI) or $O(N^2)$ (cross-attention) | Common-factor saturation; cross-entity overfitting | Multi-domain pooling [@das2024timesfm; @woo2024moirai], channel independence (@sec-ch10-ci), factor demeaning |
+
+: Comparison of the three axes of continuous data expansion in pooled foundation models, contrasting nominal tensor volume against effective independent sample yield and statistical ceilings. {#tbl-ch12-data-axes}
+
+## Leakage Free Evaluation {#sec-ch12-evaluation}
+
+In low-SNR continuous streams where genuine out-of-sample predictability may represent only $1\text{--}3\%$ of total target variance, even a minuscule lookahead leak—an unpurged multi-horizon boundary, a non-causal normalization window, or an unsynchronized cross-entity batch—produces artificial accuracy gains an order of magnitude larger than true architectural progress. Evaluating continuous foundation models therefore demands formal measurability guarantees across both time and panel axes.
+
+### Causal Filtration and Leakage Taxonomy {#sec-ch12-leakage-taxonomy}
+
+Recall from @sec-ch01-processes that strict operational causality requires every prediction $\hat{p}_{i,t}(\mathbf{y}_{i,t+1:t+H})$ issued at timestamp $t$ to be measurable with respect to the joint historical filtration $\mathcal{F}_t = \sigma(\{\mathbf{x}_{j,s} : 1 \le j \le N,\ 1 \le s \le t\})$. Under standard i.i.d. learning, randomly partitioning samples into $K$ cross-validation folds preserves independence between training and validation risks. @bergmeir2018note showed that $K$-fold cross-validation remains asymptotically valid for purely autoregressive one-step models *only* under the stringent assumption that the model is correctly specified so that true one-step residuals are serially uncorrelated white noise across fold boundaries. In pooled continuous foundation models—which are misspecified, predict overlapping multi-step horizons $H > 1$, experience non-stationary volatility shifts, and share weights across contemporaneously correlated panels—those conditions fail simultaneously.
+
+::: {#def-ch12-causal-eval-protocol}
+## Strictly Causal Walk-Forward Protocol
+
+Let a panel span timestamps $t \in \{1, \dots, T_{\mathrm{total}}\}$ across $N$ entities. A walk-forward evaluation schedule consists of $K$ chronological folds, where fold $k \in \{1, \dots, K\}$ specifies a training cutoff $t_k^{\mathrm{tr}}$, an embargoed validation start $t_k^{\mathrm{val}}$, and a validation end $t_k^{\mathrm{end}}$ satisfying $1 < t_k^{\mathrm{tr}} < t_k^{\mathrm{val}} < t_k^{\mathrm{end}} \le T_{\mathrm{total}}$ and $t_{k+1}^{\mathrm{tr}} > t_k^{\mathrm{tr}}$. Fold $k$ is **strictly leakage-free** if all four conditions hold:
+
+1. **Parameter measurability:** Estimated weights $\boldsymbol{\theta}_k^*$, early-stopping checkpoints, loss weights, and architecture selections are $\mathcal{F}_{t_k^{\mathrm{tr}}}$-measurable.
+2. **Horizon containment (purging):** Every training origin $t \in \mathcal{T}_k^{\mathrm{tr}}$ whose loss depends on future targets $\mathbf{y}_{i, t+1:t+H}$ satisfies
+   $$
+   t + H \le t_k^{\mathrm{tr}},
+   $$ {#eq-ch12-purge-rule}
+   removing all origins in the purge interval $(t_k^{\mathrm{tr}} - H,\, t_k^{\mathrm{tr}}]$.
+3. **Embargo separation:** Validation begins at $t_k^{\mathrm{val}} = t_k^{\mathrm{tr}} + E$ with embargo buffer $E \ge \max(H,\, \tau_{\mathrm{corr}})$, decorrelating validation residuals from boundary training errors.
+4. **Synchronous causal online state:** For every entity $i \in \{1, \dots, N\}$ and validation timestamp $t \in [t_k^{\mathrm{val}}, t_k^{\mathrm{end}}]$, both the normalization statistics $(\hat{\boldsymbol{\mu}}_{i,t}, \hat{\boldsymbol{\sigma}}_{i,t})$ and the sequence-operator state $\mathbf{S}_{i,t}$ (or KV cache $\mathcal{M}_{i,t}$) depend solely on observations in $\mathcal{F}_t$, initialized by a read-only forward warm-up pass with $\boldsymbol{\theta}_k^*$ frozen.
+:::
+
+Violating any single component of @def-ch12-causal-eval-protocol opens a mathematically distinct leakage channel. Five mechanisms account for virtually all spurious benchmark gains in continuous sequence modeling:
+
+1. **Horizon-overlap target leakage:** If training includes origins $t \in (t_k^{\mathrm{tr}} - H, t_k^{\mathrm{tr}}]$ while validation starts at $t_k^{\mathrm{tr}} + 1$, training labels $\mathbf{y}_{t+1:t+H}$ overlap directly with validation targets. For an $H$-step cumulative sum $Y_t^{(H)} = \sum_{h=1}^H \varepsilon_{t+h}$ of i.i.d. unit-variance shocks, the overlap correlation between $Y_t^{(H)}$ and $Y_s^{(H)}$ is $\max(0, 1 - |t-s|/H)$, allowing weights trained at $t = t_k^{\mathrm{tr}}$ to memorize shocks realized through $t_k^{\mathrm{tr}} + H$.
+2. **Non-causal instance normalization leakage:** Standard Reversible Instance Normalization (RevIN; @kim2022revin) standardizes each input window using its full-window mean and variance. If the normalization window straddles future validation bars or if global split-wide statistics $(\hat{\mu}_{\mathrm{val}}, \hat{\sigma}_{\mathrm{val}})$ are computed over $[t_k^{\mathrm{val}}, t_k^{\mathrm{end}}]$ before evaluation, future level shifts leak backward into $\tilde{\mathbf{x}}_{i,t}$ at $t = t_k^{\mathrm{val}}$ (@prp-ch02-window-leakage, @sec-ch02-normalization). A model then exploits the apparent "deviation" from the unseen future mean to predict mean reversion with impossible accuracy.
+3. **Contemporaneous cross-entity leakage:** In pooled panels, practitioners sometimes evaluate generalization via **entity-split** cross-validation—holding out $20\%$ of entities for testing while training on the remaining $80\%$ across the *exact same* calendar timestamps $[1, T_{\mathrm{total}}]$. Under a common factor structure, this leaks contemporaneous future shocks directly across entities (extending the synchronous batch-leakage analysis of @prp-ch10-sync-leakage).
+4. **Iterative validation overfitting (selection bias):** Evaluating $M$ hyperparameter configurations, checkpoints, or architectural variants repeatedly against the same walk-forward validation folds turns validation loss into an implicit optimization objective. Even when all $M$ candidates have identical true risk and correlated Gaussian evaluation noise with variance $\sigma_{\mathrm{eval}}^2$, extreme-value theory yields an expected optimistic bias of $\mathbb{E}[\min_{m \le M} \hat{L}_m] - L_0 \approx -\sigma_{\mathrm{eval}}\sqrt{2\log M}$. Mitigating this requires separating nested inner validation folds (for model selection) from a strictly locked outer test period touched once.
+5. **Cold-start state mismatch versus leaking warm-up:** Resetting recurrent matrix states $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ to zero at $t_k^{\mathrm{val}}$ introduces artificial startup distortion over the initial relaxation timescale $\tau_{\mathrm{decay}} = -(\log \bar{\alpha})^{-1}$, whereas initializing states from a bidirectional encoder leaks future validation steps backward.
+
+### Horizon Purging and Embargo Gaps {#sec-ch12-purge-embargo}
+
+The cross-entity leakage mechanism deserves an exact quantitative proof because entity-random splitting remains common in time-series benchmarks despite being fundamentally non-causal whenever panel series co-move.
+
+::: {#prp-ch12-cross-entity-leakage}
+## Contemporaneous Cross-Entity Factor Leakage
+
+Consider a panel of $N$ series generated by a one-factor model $y_{i,t} = \beta_i f_t + \varepsilon_{i,t}$, where $f_t \sim \mathcal{N}(0, \sigma_f^2)$ is an unpredictable i.i.d. common shock ($\mathbb{E}[f_t \mid \mathcal{F}_{t-1}] = 0$), $\varepsilon_{i,t} \sim \mathcal{N}(0, \sigma_\varepsilon^2)$ are independent idiosyncratic shocks, and $\beta_i = 1$. Suppose a model is evaluated on held-out entity $i$ at timestamp $t$ while either (a) cross-sectional mixing layers observe contemporaneous values $\{y_{j,t}\}_{j \in \mathcal{I}_{\mathrm{tr}}}$ of training entities, or (b) time-indexed embeddings / weights were trained on contemporaneous observations $\{y_{j,t}\}_{j \in \mathcal{I}_{\mathrm{tr}}}$ from $N_{\mathrm{tr}}$ peers. Then a model with **zero true temporal forecasting skill** achieves an artificial out-of-sample $R^2$ up to
+$$
+R^2_{\mathrm{leak}} = \frac{\sigma_f^2}{\sigma_f^2 + \sigma_\varepsilon^2} \cdot \frac{N_{\mathrm{tr}} \sigma_f^2}{N_{\mathrm{tr}} \sigma_f^2 + \sigma_\varepsilon^2} \xrightarrow{N_{\mathrm{tr}} \to \infty} \bar{\rho}_c,
+$$ {#eq-ch12-cross-entity-leak}
+where $\bar{\rho}_c = \sigma_f^2 / (\sigma_f^2 + \sigma_\varepsilon^2)$ is the pairwise cross-sectional correlation.
+:::
+
+::: {.proof}
+Given contemporaneous peer observations $\bar{y}_{\mathrm{tr}, t} = \frac{1}{N_{\mathrm{tr}}} \sum_{j \in \mathcal{I}_{\mathrm{tr}}} y_{j,t} = f_t + \bar{\varepsilon}_{\mathrm{tr}, t}$ with $\operatorname{Var}(\bar{\varepsilon}_{\mathrm{tr}, t}) = \sigma_\varepsilon^2 / N_{\mathrm{tr}}$, the minimum-MSE estimator of the hidden shock $f_t$ is $\hat{f}_t = \frac{\sigma_f^2}{\sigma_f^2 + \sigma_\varepsilon^2 / N_{\mathrm{tr}}} \bar{y}_{\mathrm{tr}, t}$. Because $y_{i,t} = f_t + \varepsilon_{i,t}$ with $\varepsilon_{i,t} \perp \bar{y}_{\mathrm{tr}, t}$, the variance explained by predicting $\hat{y}_{i,t} = \hat{f}_t$ is
+$$
+\operatorname{Var}(\hat{f}_t) = \frac{\sigma_f^4}{\sigma_f^2 + \sigma_\varepsilon^2 / N_{\mathrm{tr}}} = \sigma_f^2 \frac{N_{\mathrm{tr}} \sigma_f^2}{N_{\mathrm{tr}} \sigma_f^2 + \sigma_\varepsilon^2}.
+$$
+Dividing by $\operatorname{Var}(y_{i,t}) = \sigma_f^2 + \sigma_\varepsilon^2$ gives @eq-ch12-cross-entity-leak. As $N_{\mathrm{tr}} \to \infty$, $\hat{f}_t \to f_t$ almost surely and $R^2_{\mathrm{leak}} \to \bar{\rho}_c$, even though the Bayes-optimal causal $R^2$ given $\mathcal{F}_{t-1}$ is identically zero.
+:::
+
+Preventing contemporaneous cross-entity leakage therefore requires a **synchronous panel cutoff**: in @def-ch12-causal-eval-protocol, every entity $i \in \{1, \dots, N\}$ shares the exact same chronological boundary $t_k^{\mathrm{tr}}$, and any cross-sectional mixing layer (@sec-ch10-mixing) at validation step $t$ may attend exclusively to peers at timestamps $s \le t$—never to peer targets or future observations at $s > t$. @fig-ch12-walkforward-embargo depicts the complete walk-forward architecture across folds, explicitly showing the horizon-overlap purge rule ($t + H \le t_k^{\mathrm{tr}}$), the embargo buffer $E$, the read-only causal state warm-up window, and the synchronous cross-entity cutoff.
+
+![Strictly causal walk-forward evaluation across a pooled multivariate panel. Panel (a) shows two expanding folds separated by step $\Delta_{\mathrm{fold}}$, each enforcing a purge gap of width $H$, an embargo buffer $E$, and a read-only causal state warm-up window $W_{\mathrm{warm}}$ passing frozen-weight recurrent states $\mathbf{S}_t$ and causal normalization moments $(\hat{\boldsymbol{\mu}}_t, \hat{\boldsymbol{\sigma}}_t)$ into validation. Panel (b) illustrates the horizon-overlap purge rule, and Panel (c) illustrates the synchronous cross-entity cutoff preventing contemporaneous peer leakage.](../figures/ch12/fig12_02_walkforward_embargo){#fig-ch12-walkforward-embargo width="98%"}
+
+### Rolling Normalization and State Warmup {#sec-ch12-warmup}
+
+Operationalizing @def-ch12-causal-eval-protocol cleanly for recurrent and hybrid backbones (Mamba-2, Gated DeltaNet, Online RLS, or 3:1 interleaved hybrids) requires synchronizing two stateful subsystems across the split boundary: the causal reversible normalizer (@sec-ch02-normalization) and the recurrent memory state $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ (plus any local causal convolution buffers and sliding-window KV caches from @sec-ch08-short-conv and @sec-ch03-sinks).
+
+During validation fold $k$, weights $\boldsymbol{\theta}_k^*$ remain strictly frozen with gradient tracking disabled. Rather than starting fold $k$ at $t = t_k^{\mathrm{val}}$ with zero-initialized states, the evaluator runs a **read-only causal warm-up pass** over the immediately preceding prefix $t \in [t_k^{\mathrm{val}} - W_{\mathrm{warm}},\, t_k^{\mathrm{val}} - 1]$, where $W_{\mathrm{warm}}$ exceeds both the causal EWMA/rolling normalization half-life and the dominant recurrent decay horizon $-(\log \bar{\alpha})^{-1}$. Because every warm-up input lies strictly prior to $t_k^{\mathrm{val}}$ and no parameter gradient update is performed during warm-up, the resulting boundary state $\mathbf{S}_{t_k^{\mathrm{val}} - 1}$ and causal statistics $(\hat{\boldsymbol{\mu}}_{t_k^{\mathrm{val}} - 1}, \hat{\boldsymbol{\sigma}}_{t_k^{\mathrm{val}} - 1})$ are strictly $\mathcal{F}_{t_k^{\mathrm{val}} - 1}$-measurable. This matches exact online deployment, where a deployed model maintains continuous state carryover across live ticks (@sec-ch09-streaming) without re-fitting weights on embargoed observations.
+
+The listing below formalizes the complete fold slicing, horizon purging, read-only causal warm-up, and per-timestamp loss-differential aggregation in PyTorch-style tensor notation.
+
+```python
+import torch
+
+def causal_walkforward_fold(
+    X: torch.Tensor,          # [N, T_total, C] raw panel features
+    Y: torch.Tensor,          # [N, T_total, H, C_out] multi-horizon targets
+    model,                    # backbone supporting forward_step / chunk_prefill
+    normalizer,               # strictly causal rolling / EWMA normalizer
+    t_tr: int,                # training cutoff index (exclusive of future)
+    horizon: int,             # forecast horizon H
+    embargo: int,             # embargo gap E >= H
+    t_end: int,               # end of validation fold
+    w_warm: int,              # read-only causal warm-up length W_warm
+) -> torch.Tensor:
+    """Return strictly causal per-timestamp panel validation loss [T_val]."""
+    assert embargo >= horizon and t_tr > horizon and t_end > t_tr + embargo
+    # 1. Purged training slice: target y_{t+1:t+H} lies strictly within [0, t_tr)
+    t_tr_purged = t_tr - horizon
+    X_tr = X[:, :t_tr_purged, :]            # [N, t_tr - H, C]
+    Y_tr = Y[:, :t_tr_purged, :, :]         # [N, t_tr - H, H, C_out]
+    model.fit_causal(X_tr, Y_tr, normalizer=normalizer)  # theta_k* in F_{t_tr}
+
+    # 2. Read-only causal warm-up ending strictly before t_val = t_tr + embargo
+    t_val = t_tr + embargo
+    t_warm_start = max(0, t_val - w_warm)
+    X_warm = X[:, t_warm_start:t_val, :]    # [N, W_warm, C]
+    model.eval()
+    with torch.no_grad():
+        X_warm_norm, norm_state = normalizer.warmup_causal(X_warm)
+        state = model.prefill_state(X_warm_norm)   # S_t: [N, n_h, d_v, d_k]
+
+        # 3. Strictly causal validation rollout over [t_val, t_end)
+        val_losses = []
+        for t in range(t_val, t_end):
+            x_t = X[:, t : t + 1, :]               # [N, 1, C]
+            x_norm, norm_state = normalizer.step_causal(x_t, norm_state)
+            pred_dist, state = model.step_causal(x_norm, state)
+            pred_raw = normalizer.denormalize(pred_dist, norm_state)
+            y_t = Y[:, t, :, :]                    # [N, H, C_out]
+            # Average across panel entities FIRST to preserve temporal DM structure
+            loss_t = model.proper_score(pred_raw, y_t).mean(dim=0)  # scalar
+            val_losses.append(loss_t)
+    return torch.stack(val_losses, dim=0)          # [T_val]
+```
+
+Notice the critical design detail in the final lines of the listing: averaging the proper score across the $N$ panel entities *at each validation timestamp $t$* yields a single scalar time series of length $T_{\mathrm{val}}$, rather than flattening $N \cdot T_{\mathrm{val}}$ dependent panel entries into a single pool. That aggregation structure directly protects the subsequent statistical hypothesis test from cross-sectional correlation inflation.
+
+### Correlated Forecast Comparison Tests {#sec-ch12-dm-test}
+
+Suppose two candidate architectures $A$ and $B$—for instance, a pure Mamba-2 backbone versus a 3:1 Gated DeltaNet hybrid—are evaluated through the strictly causal walk-forward protocol above, producing paired panel-averaged loss sequences $\{\ell_t^{(A)}\}_{t=1}^{T_{\mathrm{val}}}$ and $\{\ell_t^{(B)}\}_{t=1}^{T_{\mathrm{val}}}$ with loss differential
+$$
+d_t := \ell_t^{(A)} - \ell_t^{(B)}, \qquad t = 1, \dots, T_{\mathrm{val}}.
+$$
+Under low SNR, differences in mean loss $\bar{d} = \frac{1}{T_{\mathrm{val}}}\sum_{t=1}^{T_{\mathrm{val}}} d_t$ are often small relative to single-step volatility, making rigorous statistical significance testing indispensable. Yet applying a standard paired $t$-test to $\{d_t\}$—or worse, stacking $\{d_{i,t}\}$ across all $N \cdot T_{\mathrm{val}}$ pairs as if independent—violates independence in two compounding ways: cross-sectional correlation inflates apparent sample size by $\operatorname{VIF}_c = 1 + (N-1)\bar{\rho}_c$, and multi-horizon forecasts ($H > 1$) induce unavoidable serial correlation up to lag $H - 1$ even for Bayes-optimal predictors.
+
+::: {#thm-ch12-diebold-mariano}
+## Diebold-Mariano Test with Bartlett-HAC Long-Run Variance
+
+Let $\{d_t\}_{t=1}^{T_{\mathrm{val}}}$ be a covariance-stationary panel-averaged loss-differential series comparing two $H$-step-ahead causal forecasts under the null hypothesis of equal predictive accuracy $H_0: \mathbb{E}[d_t] = 0$, with absolutely summable autocovariances $\gamma_d(k) = \operatorname{Cov}(d_t, d_{t-k})$ and strictly positive long-run variance
+$$
+\Omega := \gamma_d(0) + 2 \sum_{k=1}^{\infty} \gamma_d(k) > 0.
+$$
+Define the empirical sample autocovariance at lag $k$ by $\hat{\gamma}_d(k) = \frac{1}{T_{\mathrm{val}}} \sum_{t=k+1}^{T_{\mathrm{val}}} (d_t - \bar{d})(d_{t-k} - \bar{d})$ and the Bartlett (Newey-West) heteroscedasticity and autocorrelation consistent (HAC) variance estimator with truncation bandwidth $q \ge H - 1$ by
+$$
+\widehat{\Omega}_{\mathrm{HAC}}(q) := \hat{\gamma}_d(0) + 2 \sum_{k=1}^{q} \left(1 - \frac{k}{q + 1}\right) \hat{\gamma}_d(k).
+$$ {#eq-ch12-hac-var}
+Then $\widehat{\Omega}_{\mathrm{HAC}}(q) \ge 0$ holds identically for every finite sample. Moreover, if $q \to \infty$ with $q / T_{\mathrm{val}}^{1/3} \to 0$ (or for exact $\mathrm{MA}(H-1)$ forecast-error differentials with $q \ge H - 1$ adjusted for Bartlett kernel bias), the Diebold-Mariano statistic [@diebold1995comparing] satisfies
+$$
+\mathrm{DM} := \frac{\bar{d}}{\sqrt{\widehat{\Omega}_{\mathrm{HAC}}(q) / T_{\mathrm{val}}}} \xrightarrow{d} \mathcal{N}(0, 1) \qquad \text{under } H_0.
+$$ {#eq-ch12-dm-stat}
+:::
+
+::: {.proof}
+Because optimal $H$-step-ahead forecast errors at times $t$ and $t - k$ share realized innovations over the overlapping window $(t, t - k + H]$ whenever $|k| \le H - 1$, $d_t$ exhibits nonzero autocovariance at least through lag $H - 1$. By the central limit theorem for stationary mixing processes with absolutely summable autocovariances [@hamilton1994time], $\sqrt{T_{\mathrm{val}}}\,\bar{d} \xrightarrow{d} \mathcal{N}(0, \Omega)$, where $\Omega = 2\pi f_d(0)$ is $2\pi$ times the spectral density of $d_t$ at frequency zero.
+
+To verify guaranteed nonnegativity of $\widehat{\Omega}_{\mathrm{HAC}}(q)$, express $\hat{\gamma}_d(k)$ via the periodogram $I_T(\omega) = \frac{1}{2\pi T_{\mathrm{val}}} \left|\sum_{t=1}^{T_{\mathrm{val}}} (d_t - \bar{d}) e^{-i \omega t}\right|^2 \ge 0$. Because the Bartlett triangular weights $w_{\mathrm{B}}(k, q) = 1 - |k|/(q+1)$ for $|k| \le q$ are the exact Fourier coefficients of the nonnegative Fejér kernel
+$$
+F_q(\omega) = \frac{1}{2\pi(q+1)} \left(\frac{\sin((q+1)\omega/2)}{\sin(\omega/2)}\right)^2 \ge 0,
+$$
+Parseval's identity gives $\widehat{\Omega}_{\mathrm{HAC}}(q) = 2\pi \int_{-\pi}^{\pi} F_q(\omega) I_T(\omega)\,\mathrm{d}\omega \ge 0$. (By contrast, the rectangular truncated estimator using unit weights $w(k) = 1$ for $|k| \le H-1$ corresponds to the Dirichlet kernel, which takes negative sidelobes and can yield negative variance estimates in finite samples.) Consistency $\widehat{\Omega}_{\mathrm{HAC}}(q) \xrightarrow{p} \Omega$ under standard mixing conditions with $q \to \infty$ and $q = o(T_{\mathrm{val}}^{1/3})$ combines with Slutsky's theorem to establish @eq-ch12-dm-stat.
+:::
+
+Three operational caveats bound the applicability of @thm-ch12-diebold-mariano—illustrating the critical rigor required in model selection. First, **cross-sectional pre-averaging is mandatory**: computing $d_t = \frac{1}{N}\sum_{i=1}^N d_{i,t}$ first makes $\hat{\gamma}_d(0)$ reflect the true cross-sectional variance $\operatorname{Var}(d_t) \propto \frac{1 + (N-1)\bar{\rho}_c}{N}$, automatically preventing the spurious $\sqrt{\operatorname{VIF}_c}$ inflation of test statistics that occurs when entity-time pairs are pooled without clustering. Second, **small-sample size distortion**: when $T_{\mathrm{val}}$ is only a modest multiple of $H$, $\mathrm{DM}$ over-rejects under the standard normal quantiles; replacing normal critical values with Student-$t$ quantiles at $T_{\mathrm{val}} - 1$ degrees of freedom and applying the finite-sample Harvey-Leybourne-Newbold variance correction mitigates size inflation. Third, **nested-model degeneracy**: if model $A$ strictly nests model $B$ (for example, testing whether adding a specific auxiliary head or extra attention layer improves over a shared checkpoint), the null hypothesis $H_0$ corresponds to the extra parameters equaling zero, under which $d_t \equiv 0$ in population and $\Omega = 0$, invalidating standard normal asymptotics. In nested ablations, walk-forward evaluation across multiple independent outer folds paired with bootstrap block resampling (block length $\ge H$) remains more reliable than asymptotic normal approximations.
+
+## Architecture Selection for Deployment {#sec-ch12-deployment}
+
+The eleven preceding chapters established exact mathematical mechanisms, capacity limits, complexity barriers, and hardware bottlenecks across every major class of modern sequence operators. Choosing an architecture for a continuous foundation model is therefore not a heuristic beauty contest across incomparable public leaderboards; it is a constrained matching problem between measurable properties of the target stochastic stream and the provable operating envelope of each operator family.
+
+### Operational Regimes and Theoretical Bounds {#sec-ch12-regime-bounds}
+
+Five measurable diagnostics characterize any continuous deployment stream and map directly onto theorems proved earlier in the monograph:
+
+1. **Effective context horizon $T$ and streaming latency budget:** Every exact non-parametric attention layer stores an explicit history cache of size $O(n_h d_k T)$ (or $O((d_c + d_r) T)$ under Multi-Head Latent Attention in @sec-ch03-latent-sparse), forcing per-tick decoding latency to become memory-bandwidth bound once $T$ grows large. By contrast, fixed-state recurrences compress history into $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ with $O(1)$ per-step memory and constant streaming latency (@sec-ch01-tradeoff, @sec-ch09-streaming). Yet the information-theoretic copying lower bound (@thm-ch01-copy-lower-bound; @jelassi2024repeat) guarantees that **lossless verbatim retrieval over arbitrary lag $T$ requires $\Omega(T)$ state bits**—a hard wall that no fixed-size recurrent state can cross alone.
+2. **Associative recall density and finite-state tracking complexity:** Within the fixed-state family, additive and diagonally gated recurrences (Linear Attention, RetNet, GLA, Mamba-1, Mamba-2) suffer three provable structural ceilings: exact zero-error retrieval requires key orthogonality ($K \le d_k$, @thm-ch04-exact-recall), random non-orthogonal keys incur associative-recall superposition MSE growing as $\Theta(K / d_k)$ (@thm-ch04-random-mse; @welch1974lower), scalar or diagonal gates cannot selectively erase an arbitrary key direction (@thm-ch04-erasure-impossibility), and non-negative diagonal transition operators remain trapped inside the constant-depth threshold circuit class $\mathsf{TC}^0$ (@thm-ch06-tc0-diagonal; @merrill2024illusion), unable to track parity or non-solvable finite-state dynamics ($S_5$). Introducing rank-1 Householder-like erasure $\mathbf{A}_t = \alpha_t (\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top)$ with $\beta_t \in [0, 2]$ in **Gated DeltaNet** (@thm-ch06-eigenvalues, @thm-ch06-stability; @yang2025gateddeltanet) resolves these limitations simultaneously: $\beta_t \in (0, 1]$ performs selective key erasure without disturbing orthogonal memories, $\alpha_t \in (0, 1)$ flushes stale regimes globally, and $\beta_t \in (1, 2]$ creates negative eigenvalues whose Householder products generate arbitrary orthogonal state tracking (@thm-ch06-cartan-dieudonne; @grazzi2025negative).
+3. **Key conditioning number $\kappa$ and continuous-stream autocorrelation:** Continuous observations are rarely isotropic; consecutive patches and lag embeddings exhibit high serial correlation, yielding ill-conditioned key covariance matrices $\mathbf{K}^\top \mathbf{K}$ with condition number $\kappa \gg 1$. Because DeltaNet executes first-order online gradient descent (LMS, equivalent to TTT-Linear by @thm-ch07-ttt-deltanet), its per-step convergence along small-eigenvalue feature directions slows proportionally to $\kappa$ (@thm-ch07-conditioning). Replacing first-order updates with exponentially weighted **Recursive Least Squares (Online RLS / MesaNet)** preconditions the innovation by the inverse empirical key covariance $\mathbf{P}_t$—recovering the exact linear-Gaussian Kalman filter of @thm-ch01-kalman under random-walk parameter drift (@thm-ch07-rls-kalman; @kalman1960new; @vonoswald2026mesanet; @wang2025testtimeregression)—while **TTT-MLP / Titans** lift state capacity beyond linear rank-$d_k$ subspaces via nonlinear inner-loop memory [@sun2024ttt; @behrouz2025titans].
+4. **Hardware arithmetic intensity during training and prefill:** Expressive recurrences survive at foundation-model scale only when they map onto matrix-multiply Tensor Cores rather than HBM-bound parallel prefix scans (@thm-ch09-scan-bottleneck; @williams2009roofline). Mamba-2's Structured State-Space Duality (@thm-ch05-ssd; @dao2024mamba2) achieves peak chunkwise GEMM efficiency ($\Theta(B_c)$ arithmetic intensity by @thm-ch09-chunk-dual and @prp-ch09-chunk-intensity) by constraining decay to a per-head scalar $\alpha_t \mathbf{I}$, while Gated DeltaNet preserves high chunkwise arithmetic intensity despite non-diagonal transitions via the WY/UT triangular representation (@thm-ch09-wy-deltanet, @thm-ch09-gated-deltanet-ut; @yang2024deltanet; @yang2025gateddeltanet), subject to FP32 state accumulation to prevent long-horizon floating-point swamping (@prp-ch09-fp-swamping). Second-order RLS and nonlinear TTT-MLP layers pay higher per-step compute or conjugate-gradient iteration overhead, restricting their deployment to streams where conditioning $\kappa$ or rapid nonlinear test-time adaptation justifies the extra FLOPs.
+5. **Predictive SNR, non-stationarity, and cross-sectional panel coupling:** When $\operatorname{SNR}_{\mathrm{pred}} \ll 1$ and $N_{\mathrm{eff}}(N, T)$ is constrained (@sec-ch12-noise-floor, @sec-ch12-panel-scaling), early dense channel-mixing overfits $O(C^2)$ spurious cross-correlations (@thm-ch10-ci-cm-risk; @han2024channel). Channel-independent patching with causal rolling normalization (@prp-ch02-window-leakage, @thm-ch02-patch-aliasing) maximizes statistical efficiency when cross-series lead-lag is weak, whereas factorized axial space-time blocks (alternating temporal recurrences with cross-sectional attention; @sec-ch10-mixing) capture genuine contemporaneous or lead-lag panel coupling without quadratic joint space-time complexity. Across all low-SNR regimes, training the shared backbone with higher-SNR structural auxiliary heads—such as local dispersion, signed activity imbalance, and multi-quantile calibration (@prp-ch11-crps-pinball, @prp-ch11-student-t-influence)—aligns the shared subspace and reduces primary-target sample complexity (@thm-ch11-subspace-alignment).
+
+### Comparative Operator Selection Matrix {#sec-ch12-decision-matrix}
+
+@fig-ch12-operator-decision-map synthesizes these five axes into a two-dimensional operational phase diagram separating architectures across streaming context/regime-shift pressure (horizontal axis) and exact retrieval, conditioning, and panel-coupling demand (vertical axis). Each dashed boundary corresponds to a formal theorem proved in the monograph: the vertical KV-cache bandwidth wall ($T \gg d_k$), the lower horizontal $\mathsf{TC}^0$ and additive superposition barrier ($K > d_k$), and the upper horizontal exact-copying lower bound ($\Omega(T)$ bits).
+
+![Operational decision map matching continuous stream regimes to frontier sequence backbones. Dashed boundaries correspond to formal limits proved across the monograph: the KV-cache decode bandwidth wall ($T \gg d_k$, Chapter 3), the additive superposition and $\mathsf{TC}^0$ state-tracking barrier (Chapters 4 and 6), and the $\Omega(T)$-bit exact long-range copying lower bound (Chapter 1). Arrows trace the progression from smooth streaming filters through selective erasure and preconditioned online regression to interleaved hybrid space-time foundation models.](../figures/ch12/fig12_03_operator_decision_map){#fig-ch12-operator-decision-map width="98%"}
+
+@tbl-ch12-architecture-matrix translates @fig-ch12-operator-decision-map into an explicit deployment matrix in canonical notation, pairing every operator family with the exact defect of its predecessor that it resolves, the exact new cost it introduces, and the concrete regime where it breaks down.
+
+| Operator Family | Canonical State / Cache | Decode Step Cost | Optimal Stream Regime | Defect Resolved vs. Predecessor | New Cost and Failure Regime |
+|---|---|---|---|---|---|
+| Causal Attention and MLA (@sec-ch03) | Explicit cache $\mathcal{M}_t$: $[B, T, d_c + d_r]$ (MLA) or $[B, n_h, T, 2d_k]$ | $O(T d_c)$ or $O(T n_h d_k)$ | Short-to-moderate $T \le 8\text{k}$; dense exact retrieval; any-variate panel packing (@sec-ch10-mixing) | Eliminates fixed-state compression loss and $K \le d_k$ recall ceiling (@sec-ch04-capacity) | $O(T)$ KV memory wall at long $T$; attention dilution under low-SNR noise; constant-depth $\mathsf{TC}^0$ limit; RoPE aliasing on extrapolation |
+| Mamba-2 / SSD (@sec-ch05, @sec-ch09) | Matrix state $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$, $\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$ | $O(n_h d_k d_v)$ (constant in $T$) | Ultra-long streams ($T \gg 32\text{k}$); smooth adaptive-timescale filtering; strict latency/throughput ceilings | Breaks $O(T)$ KV memory wall while restoring Tensor-Core GEMM utilization over scan-bound Mamba-1 | Scalar decay $\alpha_t \mathbf{I}$ cannot erase specific keys; additive superposition MSE $\Theta(K/d_k)$; non-negative spectrum trapped in $\mathsf{TC}^0$ |
+| Gated DeltaNet (@sec-ch06, @sec-ch09) | $\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1}(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top) + \beta_t \mathbf{v}_t \mathbf{k}_t^\top$, $\beta_t \in [0, 2]$ | $O(n_h d_k d_v)$ (constant in $T$) | Long non-stationary streams with abrupt regime shifts, key overwriting, and discrete/phase state tracking | Adds selective orthogonal erasure and negative eigenvalues ($\beta_t > 1$) unlocking non-$\mathsf{TC}^0$ tracking while keeping WY/UT chunkwise GEMMs | First-order LMS slows as $O(\kappa)$ under strongly correlated keys; bounded to linear rank-$d_k$ capacity; requires FP32 state accumulation |
+| Online RLS / MesaNet and Titans (@sec-ch07) | Preconditioned $(\mathbf{S}_t, \mathbf{P}_t)$ (RLS) or nonlinear MLP $(\mathbf{W}_t, \mathbf{M}_t)$ (Titans) | $O(n_h d_k^2)$ or CG steps / MLP backward | Rapidly drifting continuous systems with severely correlated keys ($\kappa \gg 1$) or nonlinear local regime manifolds | Eliminates $O(\kappa)$ LMS lag via exact second-order Kalman equivalence (RLS) or lifts linear rank-$d_k$ bottleneck (Titans) | Higher step latency and harder chunkwise parallelization; $\mathbf{P}_t$ numerical drift in low precision; gradient-norm surprise spikes under heavy-tailed outliers (Titans) |
+| Interleaved Hybrid and Axial Space-Time (@sec-ch08, @sec-ch10, @sec-ch11) | 3:1 or 7:1 Gated DeltaNet / Mamba-2 + periodic MLA / sliding attention + axial cross-entity layer | $O(1)$ recurrent + $O(T / r_{\mathrm{hyb}})$ periodic KV | General-purpose pooled multivariate foundation models requiring long context, exact sparse recall, and cross-entity coupling | Breaks the $O(1)$-versus-$O(T)$ Pareto frontier ($4\times\text{--}8\times$ smaller KV cache than pure attention while restoring exact retrieval) | Cross-layer activation/gradient scale mismatch requiring QK-Norm and gated RMSNorm (@sec-ch08-stability); residual KV growth at unbounded $T$; calendar sync overhead |
+
+: Monograph synthesis matrix mapping operational continuous-stream regimes to sequence operator families, canonical state structures, mathematical improvements, and failure boundaries. {#tbl-ch12-architecture-matrix}
+
+### Reference Backbone Configurations {#sec-ch12-reference-designs}
+
+To make @tbl-ch12-architecture-matrix concrete across the entire twelve-chapter pipeline—from raw bar ingestion through temporal mixing, panel scaling, pre-training heads, and walk-forward validation—we specify three canonical end-to-end configurations together with the exact boundary conditions that trigger migration from one tier to the next.
+
+**Configuration A: Low-Latency Channel-Independent Streaming Backbone.** Consider a high-frequency single-domain telemetry or sensor fleet with large $T$, strict per-tick latency budgets, low predictive SNR, and weak or asynchronous cross-entity coupling. The front-end applies strictly causal rolling/EWMA reversible normalization with variance-stabilizing transforms (@prp-ch02-window-leakage, @sec-ch02-normalization) followed by causal continuous patch projection of length $P_{\mathrm{patch}}$ (@thm-ch02-patch-aliasing, @sec-ch02-discretization) and elapsed-time Fourier encodings (@sec-ch02-time-encodings). The temporal backbone is a channel-independent stack (@thm-ch10-ci-cm-risk, @sec-ch10-ci) of Mamba-2 (if smooth multi-scale filtering suffices) or Gated DeltaNet with short width-$4$ causal depthwise convolutions (@thm-ch08-conv-induction) to provide lag-shift induction circuits without consuming recurrent rank. Training executes via chunkwise dual GEMMs ($B_c \in \{64, 128\}$, @thm-ch09-chunk-dual, @thm-ch09-gated-deltanet-ut), while deployment runs $O(1)$ online step updates with FP32 state accumulation and uninterrupted state carryover (@prp-ch09-fp-swamping, @sec-ch09-streaming). The readout combines a heteroscedastic Student-$t$ or multi-quantile CRPS head (@prp-ch11-crps-pinball, @prp-ch11-student-t-influence) with high-SNR local dispersion auxiliary heads (@thm-ch11-subspace-alignment) balanced via uncertainty weighting (@prp-ch11-uncertainty-mle). *Migration trigger:* Configuration A breaks down as soon as cross-entity lead-lag dependencies account for a non-negligible share of predictive variance, or when tasks require exact retrieval of discrete events spaced further apart than the recurrent capacity $d_k$.
+
+**Configuration B: Non-Stationary Correlated Regime-Tracking Backbone.** Consider an engineering control stream, physiological monitor, or physical dynamical system characterized by abrupt regime shifts, strongly correlated continuous covariates ($\kappa \gg 1$), and non-stationary latent dynamics. Retaining the strictly causal front-end of Configuration A, the temporal stack replaces purely scalar-decay layers with Gated DeltaNet layers (allowing $\beta_t \in [0, 2]$ for rapid erasure and phase/oscillatory tracking; @thm-ch06-eigenvalues, @thm-ch06-cartan-dieudonne) interleaved with selective **Online RLS / MesaNet** layers (@thm-ch07-conditioning, @thm-ch07-rls-kalman) where ill-conditioned keys demand second-order preconditioning, and augments dense FFNs with sparse Mixture-of-Experts routing using auxiliary-loss-free bias balancing (@prp-ch08-auxfree-balancing; @wang2024auxfree) so distinct regime dynamics route cleanly to specialized expert channels without catastrophic cross-regime interference. Because heavy-tailed outlier spikes can destabilize unclipped gradient-based memory updates (@sec-ch07-titans), innovation residuals entering inner-loop updates must be Huber-clipped or normalized before updating $\mathbf{S}_t$ or $\mathbf{P}_t$. *Migration trigger:* Configuration B becomes suboptimal if ultra-long verbatim retrieval exceeds finite parametric memory or if step-latency budgets forbid $O(d_k^2)$ preconditioned updates.
+
+**Configuration C: Pooled Multivariate Foundation Model.** Consider a large-scale cross-domain foundation model pre-trained over heterogeneous multivariate panels of varying cardinality $C_i$, mixed sampling frequencies, and multi-horizon probabilistic queries. The macro-architecture combines four monograph components into a single coherent stack:
+
+1. *Causal front-end and conditioning:* Causal rolling normalization paired with multi-scale continuous patch embeddings (avoiding heavy-tail clipping of discrete binning proved in @thm-ch02-quantization-heavy-tail), missingness masks, and static entity/frequency conditioning via AdaLN or FiLM (@sec-ch10-conditioning; @perez2018film; @peebles2023dit).
+2. *Interleaved hybrid temporal mixer:* A 3:1 or 7:1 ratio of Gated DeltaNet (or Mamba-2) layers interleaved with periodic Multi-Head Latent Attention (MLA; @sec-ch03-latent-sparse; @deepseek2024v2) or hardware-aligned Native Sparse Attention (NSA; @yuan2025nsa), stabilized with QK-Norm and output-gated $\operatorname{RMSNorm}$ (@thm-ch08-qknorm-bound, @sec-ch08-stability; @dehghani2023qknorm). This ratio achieves $4\times\text{--}8\times$ KV-cache reduction relative to a pure Transformer while preserving non-parametric exact recall across long contexts (@thm-ch08-pareto-dominance; @lieber2024jamba; @ren2025samba).
+3. *Factorized axial panel mixing:* Periodic cross-sectional attention sublayers applied across synchronized entity tokens at fixed timestamp $t$ (masked causally for asynchronous halts; @prp-ch10-sync-leakage, @sec-ch10-asynchronous), avoiding both the blind spot of pure channel independence and the $O(N^2 T^2)$ cost of flat space-time attention (@sec-ch10-mixing).
+4. *Scaling, objectives, and certification:* Model parameter count $P$ is sized against the space-time effective sample size $N_{\mathrm{eff}}(N, T)$ (@prp-ch12-joint-neff) rather than raw tensor volume $NT$, trained near single-pass or low-repetition budgets ($R \lesssim R^*$) with shared-backbone multi-head auxiliary pre-training (@thm-ch11-subspace-alignment) and strictly proper probabilistic readouts (multi-quantile / Student-$t$ / Flow Matching; @sec-ch11-scoring; @lipman2023flow). Every scaling decision and architectural ablation is certified in excess risk $L - L_\infty$ over strictly causal, horizon-purged, embargoed walk-forward folds (@def-ch12-causal-eval-protocol) using panel-averaged Bartlett-HAC Diebold-Mariano statistics (@thm-ch12-diebold-mariano).
+
+*Migration trigger:* Configuration C carries the highest engineering complexity—synchronized multi-entity batching, cross-layer hybrid kernel scheduling, and residual linear KV-cache growth in its periodic attention layers. On single-entity low-latency edge streams or small homogeneous panels with $N_{\mathrm{eff}}$ too small to justify cross-sectional attention parameters, stepping back to Configuration A or B strictly dominates in both latency and out-of-sample variance.
+
+The progression across all twelve chapters closes here as a unified design grammar. Classical state-space filtering [@kalman1960new] identified innovation-driven state updates as the optimal compression of a noisy continuous stream; modern sequence modeling rediscovered that principle at foundation-model scale through gated recurrences, Householder delta transitions, preconditioned online regression, chunkwise Tensor-Core algorithms, and hybrid attention stacks. Grounding those architectures in excess-risk scaling laws, correlation-adjusted effective sample size, and leakage-free walk-forward inference converts continuous sequence modeling from empirical trial-and-error into a disciplined predictive science.
+
+## Bibliographic Notes {.unnumbered}
+
+**Compute-Optimal and Time-Series Scaling Laws.** The parametric compute-optimal frontier $L(P, D) = L_\infty + A P^{-\alpha} + B D^{-\beta}$ and its iso-FLOP and Huber estimation procedures were established for language models by @hoffmann2022chinchilla, while diminishing returns under data-constrained multi-epoch repetition were characterized by @muennighoff2023scaling. Systematic investigations of neural scaling laws specifically for time-series foundation models—documenting shallower apparent exponents, sensitivity to irreducible entropy floors, and the interplay between context length, panel breadth, and parameter count—were carried out by @edwards2024scalingts and @yao2025tsfmscaling. Our treatment in @thm-ch12-slope-distortion and @prp-ch12-data-constrained-memorization formalizes why low predictive SNR compresses raw log-log slopes and converts the flat repetition plateau of text into an active out-of-sample noise-memorization uptick in continuous regression.
+
+**Effective Sample Size and Pooled Panels.** Exact finite-sample variance formulas for serially correlated stationary processes and continuous-time Ornstein-Uhlenbeck limits are classical results in time-series econometrics and state-space statistics [@hamilton1994time; @durbin2012time]. In modern time-series foundation modeling, the tension between channel-independent weight sharing across large pooled panels and cross-variate mixing has been examined theoretically and empirically by @han2024channel, @nie2023patchtst, @liu2024itransformer, @das2024timesfm, @ansari2024chronos, and @woo2024moirai. Note a recurring terminology pitfall across the literature: papers frequently report "training time points" or "tokens" ($N \cdot T$) as though equivalent to independent web tokens, overlooking both the AR(1) oversampling discount $(1-\rho)/(1+\rho)$ and the cross-sectional factor ceiling $1/\bar{\rho}_c$ derived in @thm-ch12-ar1-neff and @thm-ch12-panel-vif.
+
+**Leakage-Free Evaluation and Statistical Testing.** @bergmeir2018note analyzed carefully when $K$-fold cross-validation remains valid for purely autoregressive time series—specifically requiring uncorrelated one-step model residuals—highlighting by contrast why multi-horizon, misspecified, or non-stationary panels require chronological walk-forward protocols with explicit horizon purging and embargo separation. Reversible instance normalization [@kim2022revin] resolved scale drift under non-stationarity but requires strictly causal rolling estimation across evaluation boundaries to prevent window-level lookahead. Formal predictive-accuracy comparison under serially correlated multi-horizon loss differentials was founded by @diebold1995comparing, paired with proper scoring rules from @gneiting2007strictly and Bartlett-Newey-West long-run variance estimation [@hamilton1994time].
+
+**Architectural Synthesis Across Sequence Operators.** The deployment taxonomy in @sec-ch12-deployment synthesizes primary developments across non-parametric and compressed attention [@vaswani2017attention; @deepseek2024v2; @yuan2025nsa], selective state spaces and structured duality [@dao2024mamba2], error-correcting delta transitions and negative-eigenvalue state tracking [@yang2024deltanet; @yang2025gateddeltanet; @peng2025rwkv7; @merrill2024illusion; @grazzi2025negative; @arora2024zoology; @jelassi2024repeat], test-time online optimization and Kalman-equivalent recursive least squares [@kalman1960new; @sun2024ttt; @behrouz2025titans; @wang2025testtimeregression; @vonoswald2026mesanet], interleaved hybrid architectures [@lieber2024jamba; @ren2025samba], and roofline-guided accelerator execution [@williams2009roofline].
+
+**Open Problems.** Four genuine scientific questions remain unresolved at the boundary of continuous foundation models:
+
+1. *Non-stationary scaling laws with drifting entropy floors:* Existing scaling analyses treat $L_\infty$ as a stationary scalar constant. Developing predictive compute-allocation laws when both the irreducible floor $L_\infty(t)$ and the true conditional mechanism $p_t^*$ drift continuously over calendar time—creating an optimal finite historical lookback horizon $T_{\mathrm{phys}}^*$ beyond which older data increases risk—remains open.
+2. *Effective sample size for deep nonlinear representations:* The separable Kronecker formula in @prp-ch12-joint-neff characterizes linear score averages exactly, but estimating the effective independent degrees of freedom of non-stationary, heavy-tailed, multi-domain panels under nonlinear deep sequence models lacks a tight, computationally cheap estimator.
+3. *Hardware-efficient second-order online recurrences:* Bridging the hardware gap between the Tensor-Core throughput of chunkwise Mamba-2 and Gated DeltaNet and the superior ill-conditioned convergence of second-order Online RLS / MesaNet—without suffering numerical instability in low-precision arithmetic or quadratic state blowup—remains an active systems-algorithm frontier.
+4. *Continual test-time adaptation without outlier corruption:* Deploying inner-loop test-time optimizers (Titans, TTT, Online RLS) on live, non-stationary, heavy-tailed streams requires principled robustification so that genuine structural regime shifts trigger rapid memory adaptation while transient measurement spikes do not overwrite long-term state.

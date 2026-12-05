@@ -1,0 +1,156 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[font=\sffamily\small]
+
+  % =========================================================================
+  % LEFT PANEL: Block-Matrix Decomposition of Causal Sequence Operator (T x T)
+  % =========================================================================
+  \def\blk{1.35}
+  \def\ox{0.1}
+  \def\oy{0.4}
+
+  \node[dlcaption, anchor=south] at (\ox + 2*\blk, \oy + 4*\blk + 0.58)
+    {(a) Block-Matrix Partition ($T = N_c B_c,\; N_c = 4$)};
+
+  % Subtle background for full T x T matrix
+  \fill[dlSlateFill!45] (\ox, \oy) rectangle (\ox + 4*\blk, \oy + 4*\blk);
+
+  % Off-diagonal strictly lower blocks (Inter-chunk low-rank state history)
+  \foreach \m in {1,2,3} {
+    \foreach \j in {0,...,2} {
+      \ifnum\j<\m
+        \pgfmathsetmacro{\xA}{\ox + \j*\blk}
+        \pgfmathsetmacro{\yTop}{\oy + (4-\m)*\blk}
+        \pgfmathsetmacro{\yBot}{\oy + (3-\m)*\blk}
+        \fill[dlTealFill] (\xA, \yBot) rectangle (\xA + \blk, \yTop);
+        \draw[dlTeal!70, line width=0.55pt] (\xA, \yBot) rectangle (\xA + \blk, \yTop);
+      \fi
+    }
+  }
+
+  % Diagonal blocks (Intra-chunk lower-triangular parallel GEMM)
+  \foreach \m in {0,1,2,3} {
+    \pgfmathsetmacro{\xA}{\ox + \m*\blk}
+    \pgfmathsetmacro{\xB}{\ox + (\m+1)*\blk}
+    \pgfmathsetmacro{\yTop}{\oy + (4-\m)*\blk}
+    \pgfmathsetmacro{\yBot}{\oy + (3-\m)*\blk}
+    \fill[white] (\xA, \yTop) -- (\xB, \yTop) -- (\xB, \yBot) -- cycle;
+    \fill[dlBlueFill] (\xA, \yTop) -- (\xA, \yBot) -- (\xB, \yBot) -- cycle;
+    \draw[dlBlue, line width=0.9pt] (\xA, \yTop) -- (\xA, \yBot) -- (\xB, \yBot) -- cycle;
+    \draw[dlBlue!45, line width=0.5pt] (\xA, \yTop) rectangle (\xB, \yBot);
+    \node[font=\scriptsize\sffamily\bfseries, text=dlBlue]
+      at (\xA + 0.36*\blk, \yBot + 0.30*\blk) {$\mathbf{A}_{[\m]}$};
+  }
+
+  % Subtle grid lines for upper-triangular causal zero region
+  \foreach \i in {1,2,3} {
+    \pgfmathsetmacro{\gx}{\ox + \i*\blk}
+    \pgfmathsetmacro{\gy}{\oy + (4-\i)*\blk}
+    \pgfmathsetmacro{\gxMax}{\ox + 4*\blk}
+    \pgfmathsetmacro{\gyMax}{\oy + 4*\blk}
+    \draw[dlLightGray, dashed, line width=0.45pt] (\gx, \gy) -- (\gxMax, \gy);
+    \draw[dlLightGray, dashed, line width=0.45pt] (\gx, \gyMax) -- (\gx, \gy);
+  }
+
+  % Outer border of T x T matrix
+  \draw[dlSlate, line width=1.0pt] (\ox, \oy) rectangle (\ox + 4*\blk, \oy + 4*\blk);
+
+  % Cleanly centered region labels with white pill where helpful
+  \node[font=\footnotesize\sffamily, text=dlGray, align=center, fill=dlSlateFill!45, inner sep=3pt]
+    at (\ox + 2.85*\blk, \oy + 2.85*\blk) {Strictly Causal\\Zero Mask ($\mathbf{0}$)};
+  \node[font=\scriptsize\sffamily\bfseries, text=dlTeal, align=center,
+        fill=dlTealFill, rounded corners=2pt, inner sep=3pt]
+    at (\ox + 1.50*\blk, \oy + 0.50*\blk) {Compressed into $\mathbf{S}_{[m]} \in \mathbb{R}^{d_v \times d_k}$};
+
+  % Chunk index ticks along top and left
+  \foreach \m in {0,1,2,3} {
+    \pgfmathsetmacro{\xc}{\ox + (\m+0.5)*\blk}
+    \pgfmathsetmacro{\yc}{\oy + (3.5-\m)*\blk}
+    \node[font=\scriptsize\sffamily, text=dlSlate] at (\xc, \oy + 4*\blk + 0.24) {$j=\m$};
+    \node[font=\scriptsize\sffamily, text=dlSlate, anchor=east] at (\ox - 0.12, \yc) {$m=\m$};
+  }
+
+  % Brace for chunk width B_c at bottom of first column
+  \draw[decorate, decoration={brace, amplitude=4pt, mirror}, dlSlate, line width=0.7pt]
+    (\ox + 0.04, \oy - 0.12) -- (\ox + \blk - 0.04, \oy - 0.12)
+    node[midway, below=5pt, font=\scriptsize\sffamily, text=dlSlate] {width $B_c$};
+
+  % Legend under left panel
+  \fill[dlBlueFill] (\ox + 1.55, \oy - 0.56) rectangle (\ox + 1.85, \oy - 0.34);
+  \draw[dlBlue, line width=0.7pt] (\ox + 1.55, \oy - 0.56) rectangle (\ox + 1.85, \oy - 0.34);
+  \node[anchor=west, font=\scriptsize\sffamily, text=dlSlate] at (\ox + 1.92, \oy - 0.45) {Intra-chunk GEMM ($B_c \times B_c$)};
+
+  \fill[dlTealFill] (\ox + 1.55, \oy - 0.92) rectangle (\ox + 1.85, \oy - 0.70);
+  \draw[dlTeal, line width=0.7pt] (\ox + 1.55, \oy - 0.92) rectangle (\ox + 1.85, \oy - 0.70);
+  \node[anchor=west, font=\scriptsize\sffamily, text=dlSlate] at (\ox + 1.92, \oy - 0.81) {Inter-chunk state history (rank $\le d_k$)};
+
+  % =========================================================================
+  % RIGHT PANEL: Inter-Chunk State Chain & Parallel Dual Readout
+  % =========================================================================
+  \def\rx{7.2}
+  \node[dlcaption, anchor=south] at (\rx + 5.15, \oy + 4*\blk + 0.58)
+    {(b) Inter-Chunk State Recurrence and Parallel Readout};
+
+  % Column centers spaced by 3.70cm so vertical blue wires never touch state labels
+  \foreach \m in {0,1,2} {
+    \pgfmathsetmacro{\bx}{\rx + 0.95 + \m*3.70}
+    \pgfmathsetmacro{\wirex}{\bx + 1.48}
+    % Intra-chunk GEMM block (top row)
+    \node[dlblock, minimum width=2.48cm, minimum height=0.90cm, font=\scriptsize\sffamily]
+      (intra\m) at (\bx, 5.15) {\textbf{Intra-Chunk GEMM}\\$(\mathbf{L}_{[\m]} \odot \mathbf{Q}_{[\m]}\mathbf{K}_{[\m]}^\top)\mathbf{V}_{[\m]}$};
+    % State node (middle row)
+    \node[dlblockTeal, minimum width=1.45cm, minimum height=0.74cm, font=\footnotesize\sffamily]
+      (state\m) at (\bx, 3.05) {$\mathbf{S}_{[\m]}$};
+    % Inter-chunk projection block
+    \node[dlblockAmber, minimum width=2.25cm, minimum height=0.76cm, font=\scriptsize\sffamily]
+      (inter\m) at (\bx, 1.40) {\textbf{Inter-Chunk Proj.}\\$\widetilde{\mathbf{Q}}_{[\m]}\mathbf{S}_{[\m]}^\top$};
+    % Addition junction aligned directly under vertical blue wire
+    \node[dlop] (add\m) at (\wirex, 0.28) {$+$};
+    % Output node
+    \node[font=\footnotesize\sffamily\bfseries, text=dlSlate] (out\m) at (\wirex, -0.45) {$\mathbf{O}_{[\m]}$};
+
+    % Arrows: state -> inter-chunk
+    \draw[dlarrow, draw=dlTeal] (state\m.south) -- (inter\m.north);
+    % Arrows: inter -> add
+    \draw[dlarrow, draw=dlAmber] (inter\m.south) |- (add\m.west);
+    % Arrows: intra -> add (routed cleanly down the right gap between columns)
+    \draw[dlarrow, draw=dlBlue] (intra\m.east) -- (\wirex, 5.15) -- (add\m.north);
+    % Arrows: add -> out
+    \draw[dlarrow] (add\m.south) -- (out\m.north);
+  }
+
+  % Final state S_[3] on the far right (clear of wire2 at rx + 9.83)
+  \node[dlblockTeal, minimum width=1.35cm, minimum height=0.74cm, font=\footnotesize\sffamily]
+    (state3) at (\rx + 12.15, 3.05) {$\mathbf{S}_{[3]}$};
+
+  % Inter-chunk state recurrence arrows between S_[0] -> S_[1] -> S_[2] -> S_[3]
+  % Place +Delta S labels cleanly to the RIGHT of the blue drop-down wire
+  \foreach \m/\n in {0/1, 1/2} {
+    \draw[dlarrow, draw=dlTeal, line width=1.15pt] (state\m.east) -- (state\n.west)
+      node[pos=0.68, above=2pt, font=\scriptsize\sffamily, text=dlTeal, fill=white, inner sep=1pt]
+      {$+\Delta\mathbf{S}_{[\m]}$};
+  }
+  \draw[dlarrow, draw=dlTeal, line width=1.15pt] (state2.east) -- (state3.west)
+    node[pos=0.72, above=2pt, font=\scriptsize\sffamily, text=dlTeal, fill=white, inner sep=1pt]
+    {$+\Delta\mathbf{S}_{[2]}$};
+
+  % Clean tensor shape annotations in dedicated empty whitespace
+  \node[tensoredge, align=center] at (\rx + 12.15, 1.55) {State $\mathbf{S}_{[m]}$:\\[2pt][B, n\_h, d\_v, d\_k]};
+  \node[tensoredge] at (\rx + 5.95, -0.92) {Outputs $\mathbf{O}_{[m]}$: [B, n\_h, B\_c, d\_v]};
+
+  % Parallelism annotation bars (fit cleanly around boxes)
+  \begin{scope}[on background layer]
+    \node[draw=dlBlue, dashed, line width=0.65pt, rounded corners=4pt,
+          fit=(intra0)(intra1)(intra2), inner xsep=10pt, inner ysep=8pt] (parbox) {};
+    \node[draw=dlTeal, dashed, line width=0.65pt, rounded corners=4pt,
+          fit=(state0)(state3), inner xsep=10pt, inner ysep=16pt] (seqbox) {};
+  \end{scope}
+  \node[font=\scriptsize\sffamily\bfseries, text=dlBlue, fill=white, inner sep=2pt, anchor=east]
+    at ([xshift=-6pt]parbox.north east) {Parallel across $N_c$ chunks (Tensor Cores)};
+  \node[font=\scriptsize\sffamily\bfseries, text=dlTeal, fill=white, inner sep=2pt, anchor=east]
+    at ([xshift=-6pt]seqbox.north east) {Sequential over $N_c = T/B_c$ chunks ($B_c\times$ shorter)};
+
+\end{tikzpicture}
+\end{document}

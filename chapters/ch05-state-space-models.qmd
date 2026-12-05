@@ -1,0 +1,495 @@
+# State-Space Models {#sec-ch05}
+
+A linear time-invariant (LTI) state-space model evaluates a length-$T$ causal recurrence in $O(T \log T)$ time via fast Fourier transforms because its impulse response depends solely on the discrete lag $t - j$ [@gu2020hippo; @gu2022s4]. That exact shift-invariance is simultaneously its primary structural defect on non-stationary streams. A shift-invariant convolution applies the same fixed exponential kernel to every tick regardless of whether the incoming observation carries a regime transition, an informative shock, or redundant noise (@sec-ch01-nonstationarity). Making the continuous-time discretization step $\Delta_t$ and projection matrices input-dependent restores content-selective filtering and adaptive timescale warping [@gu2024mamba], yet breaks Toeplitz structure, invalidates static FFT diagonalization, and forces a choice between bandwidth-starved parallel prefix scans and further structural restriction. Restricting the continuous generator to a per-head scalar recovers an exact algebraic isomorphism—Structured State-Space Duality (SSD)—between recurrent state spaces and $1$-semiseparable masked linear attention [@dao2024mamba2], embedding the entire state-space family inside the unified matrix-state framework of @sec-ch04 while clarifying the exact expressivity price paid for Tensor-Core matrix-multiplication throughput.
+
+## Continuous Timescales and Discretization {#sec-ch05-timescales}
+
+Continuous-time state-space models begin from a linear ordinary differential equation mapping a scalar driving signal $u(\tau)$ to a latent trajectory $\mathbf{h}(\tau) \in \mathbb{R}^{N_s}$ and readout $y(\tau) \in \mathbb{R}$:
+$$
+\mathbf{h}'(\tau) = \mathbf{A}\mathbf{h}(\tau) + \mathbf{B} u(\tau), \qquad y(\tau) = \mathbf{C}\mathbf{h}(\tau) + D u(\tau),
+$$ {#eq-ch05-cont-ode}
+where $\mathbf{A} \in \mathbb{R}^{N_s \times N_s}$ governs autonomous memory decay, $\mathbf{B} \in \mathbb{R}^{N_s \times 1}$ injects the current input into the state basis, $\mathbf{C} \in \mathbb{R}^{1 \times N_s}$ projects the latent state to the output, and $D \in \mathbb{R}$ is an instantaneous skip coefficient. Classical structured state-space constructions choose $\mathbf{A}$ to project the input history onto orthogonal polynomial bases under exponentially or uniformly weighted measures via the HiPPO framework [@gu2020hippo], and evaluate the resulting LTI convolution efficiently by decomposing $\mathbf{A}$ into diagonal-plus-low-rank (DPLR) or purely diagonal Hurwitz-stable form $\mathbf{A} = \operatorname{diag}(a_1, \dots, a_{N_s})$ with $\operatorname{Re}(a_n) < 0$ [@gu2022s4].
+
+For modern sequence modeling over discrete streams $\mathbf{u}_{1:T}$, the decisive mathematical transition from classical S4 to selective state spaces occurs not in the choice of polynomial basis, but in how @eq-ch05-cont-ode is discretized when the sampling step $\Delta_t > 0$ varies with the input at every tick $t$.
+
+### Zero Order Hold Discretization {#sec-ch05-zoh}
+
+Let $0 = \tau_0 < \tau_1 < \dots < \tau_T$ be a monotone sequence of continuous clock times with increments $\Delta_t = \tau_t - \tau_{t-1} > 0$. Under a zero-order hold (ZOH), the continuous input is held piecewise constant over each interval: $u(\tau) \equiv u_t$ for $\tau \in (\tau_{t-1}, \tau_t]$. Integrating @eq-ch05-cont-ode via variation of constants over $[\tau_{t-1}, \tau_t]$ yields the exact discrete-time transition
+$$
+\mathbf{h}_t = \overline{\mathbf{A}}_t \mathbf{h}_{t-1} + \overline{\mathbf{B}}_t u_t,
+$$ {#eq-ch05-zoh-rec}
+where $\mathbf{h}_t = \mathbf{h}(\tau_t)$ and the discretized matrices are given by
+$$
+\begin{aligned}
+\overline{\mathbf{A}}_t &= \exp(\Delta_t \mathbf{A}), \\
+\overline{\mathbf{B}}_t &= \left(\int_0^{\Delta_t} \exp(s \mathbf{A})\,\mathrm{d}s\right) \mathbf{B}
+= \Delta_t \,\psi(\Delta_t \mathbf{A})\,\mathbf{B}.
+\end{aligned}
+$$ {#eq-ch05-zoh-mats}
+Here $\psi$ denotes the entire analytic function
+$$
+\psi(z) = \begin{cases}
+\dfrac{e^z - 1}{z}, & z \neq 0, \\[6pt]
+1, & z = 0,
+\end{cases}
+$$ {#eq-ch05-psi}
+which evaluates cleanly without matrix inversion even if $\mathbf{A}$ has near-zero eigenvalues. When $\mathbf{A}$ is invertible—in particular for strictly Hurwitz real diagonal generators $a_n < 0$—the integral simplifies to $\overline{\mathbf{B}}_t = \mathbf{A}^{-1}(\exp(\Delta_t \mathbf{A}) - \mathbf{I})\mathbf{B}$.
+
+Selective architectures frequently retain the exact matrix exponential for $\overline{\mathbf{A}}_t$ while replacing $\psi(\Delta_t \mathbf{A})$ with its zeroth-order Taylor approximation $\psi(\mathbf{0}) = \mathbf{I}$, yielding the mixed ZOH--Euler input map $\overline{\mathbf{B}}_t^{\mathrm{Euler}} = \Delta_t \mathbf{B}$ [@gu2024mamba; @dao2024mamba2]. That approximation is accurate in the small-step regime but diverges structurally from exact ZOH when $\Delta_t$ becomes large. For a real decay mode $a = -a_n > 0$ and dimensionless step $x = \Delta_t a > 0$,
+$$
+\begin{aligned}
+\psi(-x) &= \frac{1 - e^{-x}}{x} = 1 - \frac{x}{2} + \frac{x^2}{6} - O(x^3) && (x \to 0^+), \\
+\psi(-x) &\sim \frac{1}{x} && (x \to \infty).
+\end{aligned}
+$$ {#eq-ch05-psi-asymp}
+Consequently, exact ZOH produces an effective input weight $\overline{b}_t = \Delta_t \psi(-\Delta_t a) b = (1 - e^{-\Delta_t a}) b / a$, which saturates smoothly to the finite equilibrium gain $b / a$ as $\Delta_t \to \infty$. By contrast, the Euler approximation $\overline{b}_t^{\mathrm{Euler}} = \Delta_t b$ grows linearly without bound as $\Delta_t \to \infty$. While simplifying $\overline{\mathbf{B}}_t$ to $\Delta_t \mathbf{B}$ eliminates a division and preserves rank-$1$ key-value factorization in diagonal systems (@prp-ch05-mamba1-canonical), it introduces an uncompensated write-amplification hazard whenever an anomalous shock drives $\Delta_t \gg a^{-1}$: the incoming observation is multiplied by $\Delta_t$ even though the previous state has already been fully attenuated by $e^{-\Delta_t a} \approx 0$.
+
+### Warped Time and Regime Resetting {#sec-ch05-warped-time}
+
+Making $\Delta_t = \Delta(\mathbf{u}_t) > 0$ a learned positive function of the current input reinterprets the discrete sequence index $t \in \{1, \dots, T\}$ through a data-dependent cumulative warped clock $\tau_t = \sum_{s=1}^{t} \Delta_s$ (with $\tau_0 = 0$). Instead of advancing physical time uniformly at one tick per observation, the model dynamically stretches or compresses the elapsed time interval separating consecutive inputs.
+
+::: {#prp-ch05-adaptive-clock}
+### Adaptive Clock Modulation Under ZOH Discretization
+Let $a > 0$ be a real continuous decay rate, let $\Delta_1, \dots, \Delta_T > 0$ be an input-dependent step sequence with warped clock $\tau_t = \sum_{s=1}^{t} \Delta_s$, and consider the scalar ZOH recurrence $h_t = \alpha_t h_{t-1} + \overline{b}_t u_t$ with $\alpha_t = \exp(-\Delta_t a)$ and $\overline{b}_t = \Delta_t \psi(-\Delta_t a) b_t$. Then:
+
+1. **Warped-time convolution kernel**: Unrolling from initial state $h_0$ gives
+   $$
+   \begin{aligned}
+   h_t &= \exp\bigl(-a(\tau_t - \tau_0)\bigr) h_0 + \sum_{j=1}^{t} L_{tj} \,\overline{b}_j u_j, \\
+   L_{tj} &= \exp\bigl(-a(\tau_t - \tau_j)\bigr) = \prod_{s=j+1}^{t} \alpha_s,
+   \end{aligned}
+   $$ {#eq-ch05-warped-sol}
+   with the empty product $L_{tt} = 1$.
+2. **Quiet-interval time compression**: As $\Delta_t \to 0^+$, $\alpha_t = 1 - a \Delta_t + O(\Delta_t^2) \to 1$ and $\overline{b}_t = \Delta_t b_t + O(\Delta_t^2) \to 0$, so $h_t = h_{t-1} + O(\Delta_t)$.
+3. **Regime-shift state flushing**: As $\Delta_t \to \infty$, $\alpha_t = \exp(-\Delta_t a) \to 0$ exponentially while $\overline{b}_t \to b_t / a$, so $h_t \to (b_t / a) u_t$.
+4. **Leaky-integrator equivalence**: Defining the continuous-time update gate $g_t = 1 - \alpha_t = 1 - \exp(-\Delta_t a) \in (0, 1)$ reduces exact ZOH to the convex-style gated update
+   $$
+   h_t = (1 - g_t) h_{t-1} + g_t \left(\frac{b_t}{a} u_t\right).
+   $$ {#eq-ch05-leaky-gate}
+:::
+
+::: {.proof}
+Claim (1) follows by induction on $t$. At $t = 1$, $h_1 = \alpha_1 h_0 + \overline{b}_1 u_1 = \exp(-a \Delta_1) h_0 + L_{11} \overline{b}_1 u_1$. Assuming @eq-ch05-warped-sol holds at $t - 1$, multiplying by $\alpha_t = \exp(-a \Delta_t)$ shifts the exponent from $-a(\tau_{t-1} - \tau_j)$ to $-a(\tau_{t-1} + \Delta_t - \tau_j) = -a(\tau_t - \tau_j)$ for all $0 \le j \le t - 1$, and adding $\overline{b}_t u_t = L_{tt} \overline{b}_t u_t$ completes the induction.
+
+For Claim (2), expanding $\exp(-\Delta_t a) = 1 - a \Delta_t + O(\Delta_t^2)$ and $\Delta_t \psi(-\Delta_t a) = \Delta_t (1 - \frac{1}{2}a \Delta_t + O(\Delta_t^2))$ directly gives $h_t - h_{t-1} = \Delta_t (b_t u_t - a h_{t-1}) + O(\Delta_t^2) = O(\Delta_t)$. For Claim (3), $a > 0$ implies $\lim_{\Delta_t \to \infty} e^{-\Delta_t a} = 0$, whence $\overline{b}_t = a^{-1}(1 - e^{-\Delta_t a}) b_t \to b_t / a$ and $h_t \to (b_t / a) u_t$. Finally, substituting $\alpha_t = 1 - g_t$ and $\Delta_t \psi(-\Delta_t a) = a^{-1}(1 - \alpha_t) = g_t / a$ into $h_t = \alpha_t h_{t-1} + \overline{b}_t u_t$ yields @eq-ch05-leaky-gate immediately.
+:::
+
+@prp-ch05-adaptive-clock unifies two historically separate lineages of sequence modeling: neural ordinary differential equations for irregularly sampled continuous streams [@rubanova2019latent] and classical gated recurrent networks (GRU/LSTM forget gates). In an irregularly sampled physical process with elapsed clock gaps $\Delta \tau_t$ (@sec-ch02-time-encodings), setting $\Delta_t$ proportional to $\Delta \tau_t$ implements exact continuous-time exponential decay between asynchronous arrivals. On regularly sampled streams whose statistical dynamics alternate between low-activity plateaus and abrupt volatility bursts (@sec-ch01-nonstationarity), learning $\Delta_t = \operatorname{softplus}(\mathbf{w}_\Delta^\top \mathbf{u}_t + b_\Delta)$ allows the state to warp *information time* rather than physical clock time.
+
+![Modulation of the ZOH exponential retention kernel $L_{t,j} = \exp(-a \sum_{s=j+1}^{t} \Delta_s)$ by an input-dependent step size $\Delta_t$ compared against a static LTI filter matched to the identical mean step $\bar{\Delta} = T^{-1}\sum_{t=1}^{T} \Delta_t$. During quiet intervals ($\Delta_t \to 0$), warped time stalls and preserves earlier state; during regime shifts ($\Delta_t \gg 0$), stale pre-shift state flushes sharply while fresh post-shift state is retained.](../figures/ch05/fig05_01_adaptive_timescale){#fig-ch05-adaptive-timescale width="95%"}
+
+@fig-ch05-adaptive-timescale illustrates this allocation of decay budget under matched total warped time $\tau_T = T \bar{\Delta}$. Because both the static LTI filter and the selective filter share the exact same average step $\bar{\Delta} = 0.168$ and decay pole $a = 0.5$, they reach the same terminal attenuation $L_{60,0} = 0.0066$ at $t = 60$. Yet their intermediate trajectories diverge sharply. Across the quiet regime $t \in [0, 20]$, static LTI decays rigidly to $L_{20,0}^{\mathrm{LTI}} = 0.187$, eroding informative earlier context before any structural break occurs; selective $\Delta_t$ holds $L_{20,0} = 0.779$, preserving more than four times the signal amplitude. When the regime shift strikes over $t \in [23, 27]$, the selective step spikes to $\Delta_{25} = 2.025$ and collapses $L_{t,0}$ from $0.738$ down to $0.043$ within six ticks, flushing obsolete pre-shift state while the static filter still leaks $L_{28,0}^{\mathrm{LTI}} = 0.096$—more than double the stale contamination. Meanwhile, a new state written immediately after the shift ($L_{t,29}$) remains above $0.84$ across the ensuing quiet plateau until the secondary burst at $t = 46$.
+
+::: {#exm-ch05-irregular-stream}
+### Regime-Switching Filter Versus Transient Outlier Fragility
+Consider a piecewise-stationary scalar process $x_t = \mu_{r(t)} + \varepsilon_t$ whose latent mean $\mu_{r(t)}$ jumps at random changepoints separated by quiet intervals of mean length $L_{\mathrm{reg}} = 50$, with innovation noise $\varepsilon_t \sim \mathcal{N}(0, \sigma^2)$. For an LTI exponential smoother with fixed retention $\gamma = \exp(-a \bar{\Delta})$, steady-state estimation variance within a regime scales as $\sigma^2 (1 - \gamma)/(1 + \gamma) \approx \sigma^2 a \bar{\Delta} / 2$, demanding small $\bar{\Delta}$ for low variance; yet post-changepoint bias decays as $\gamma^k = \exp(-a \bar{\Delta} k)$, demanding large $\bar{\Delta}$ for rapid adaptation. No single static $\bar{\Delta}$ resolves this bias--variance dilemma.
+
+An input-dependent step $\Delta_t$ resolves the changepoint conflict by keeping $\Delta_t \approx \Delta_{\mathrm{low}} \ll 1$ within stationary regimes and spiking $\Delta_t \approx \Delta_{\mathrm{high}} \gg 1$ when detecting a structural break. However, this mechanism introduces a distinct failure mode under heavy-tailed additive outliers: if an isolated single-tick measurement spike $x_{t^*} = \mu + \eta$ ($\eta \gg \sigma$) erroneously triggers $\Delta_{t^*} \gg 0$ without an actual underlying regime shift, @eq-ch05-leaky-gate simultaneously wipes the accumulated low-variance estimate $h_{t^*-1}$ and overwrites it with the corrupted spike $x_{t^*}$—an error that then persists across the entire subsequent quiet interval because $\Delta_t$ returns to $\Delta_{\mathrm{low}}$ on tick $t^* + 1$.
+:::
+
+This failure mode has an exact parallel in @sec-ch01-kalman: the optimal Kalman gain $\mathbf{K}_t^{\mathrm{kal}}$ scales the innovation by the ratio of latent process drift variance to observation noise variance, whereas a purely feed-forward $\Delta(\mathbf{u}_t)$ map cannot distinguish a persistent state jump from a transient observation glitch without either local multi-step context (provided empirically by a short causal convolution preceding the SSM) or explicit state-prediction residual feedback (@sec-ch06-derivation).
+
+## Selective State Spaces {#sec-ch05-mamba1}
+
+Enabling $\Delta_t$ alone to depend on the input governs *when* the state updates, but still forces every tick to project through static input and readout vectors $\mathbf{B}$ and $\mathbf{C}$. A selective state-space layer (S6, introduced in Mamba [@gu2024mamba]) lifts all three parameters $(\Delta_t, \mathbf{B}_t, \mathbf{C}_t)$ to input-dependent functions while keeping the continuous generator $\mathbf{A}$ static and strictly diagonal.
+
+### Input Dependent State Parameterization {#sec-ch05-s6-param}
+
+Inside a Mamba-1 block, the residual stream $\mathbf{u}_t \in \mathbb{R}^d$ is first linearly projected to an expanded inner width $d_{\mathrm{in}} = E d$ (typically $E = 2$) along two branches: a gated bypass $\mathbf{z}_t \in \mathbb{R}^{d_{\mathrm{in}}}$ and a main stream passed through a short causal depthwise 1D convolution of kernel width $k = 4$ followed by $\operatorname{SiLU}$ activation, yielding $\mathbf{x}_t \in \mathbb{R}^{d_{\mathrm{in}}}$. Across the $d_{\mathrm{in}}$ channels, the S6 layer maintains independent $N_s$-dimensional real states $\mathbf{h}_t^{(i)} \in \mathbb{R}^{N_s}$ ($i = 1, \dots, d_{\mathrm{in}}$, typically $N_s = 16$).
+
+Translating the original Mamba notation ($\mathbf{x}_t \in \mathbb{R}^D$, $\bar{\mathbf{A}}_t$, $\bar{\mathbf{B}}_t$, $\mathbf{C}_t$, $\Delta_t$) into our canonical symbols, S6 ties the input and readout projections across all $d_{\mathrm{in}}$ channels while keeping the continuous decay rates and step sizes channel-specific:
+$$
+\begin{aligned}
+\mathbf{b}_t &= \mathbf{W}_B \mathbf{x}_t \in \mathbb{R}^{N_s}, \qquad
+\mathbf{c}_t = \mathbf{W}_C \mathbf{x}_t \in \mathbb{R}^{N_s}, \\
+\boldsymbol{\Delta}_t &= \operatorname{softplus}\bigl(\mathbf{W}_{\Delta,2} \mathbf{W}_{\Delta,1} \mathbf{x}_t + \mathbf{b}_\Delta\bigr) \in \mathbb{R}_{>0}^{d_{\mathrm{in}}},
+\end{aligned}
+$$ {#eq-ch05-s6-proj}
+where $\mathbf{W}_B, \mathbf{W}_C \in \mathbb{R}^{N_s \times d_{\mathrm{in}}}$ are dense linear projections, and $\boldsymbol{\Delta}_t$ is parameterized through a low-rank bottleneck $\mathbf{W}_{\Delta,1} \in \mathbb{R}^{r_\Delta \times d_{\mathrm{in}}}$ ($r_\Delta = \lceil d / 16 \rceil$) followed by broadcast expansion $\mathbf{W}_{\Delta,2} \in \mathbb{R}^{d_{\mathrm{in}} \times r_\Delta}$. The bias $\mathbf{b}_\Delta$ is initialized so that $\operatorname{softplus}(b_{\Delta,i})$ spans a log-uniform range $[\Delta_{\min}, \Delta_{\max}]$ (conventionally $[10^{-3}, 10^{-1}]$), ensuring diverse initial effective context horizons across channels.
+
+The static continuous-time decay parameter matrix $\mathbf{A} \in \mathbb{R}_{<0}^{d_{\mathrm{in}} \times N_s}$ is stored in log-magnitude form $A_{i,n} = -\exp(\widetilde{A}_{i,n})$ so that strict Hurwitz stability ($A_{i,n} < 0$) is preserved identically across gradient updates without projection. Standard initialization uses the real-diagonal S4D-Real spectrum $A_{i,n} = -n$ for $n = 1, \dots, N_s$, furnishing every channel $i$ with a harmonic ladder of decay timescales $\{1, 1/2, \dots, 1/N_s\}$. Using exact ZOH for the state transition and the first-order Euler approximation for the input map, channel $i$ evolves as
+$$
+\begin{aligned}
+\mathbf{h}_t^{(i)} &= \exp\bigl(\Delta_t^{(i)} \mathbf{a}^{(i)}\bigr) \odot \mathbf{h}_{t-1}^{(i)} + \bigl(\Delta_t^{(i)} x_t^{(i)}\bigr) \mathbf{b}_t, \\
+o_t^{(i)} &= \mathbf{c}_t^\top \mathbf{h}_t^{(i)} + d_{\mathrm{skip}}^{(i)} x_t^{(i)},
+\end{aligned}
+$$ {#eq-ch05-s6-channel}
+where $\mathbf{a}^{(i)} = (A_{i,1}, \dots, A_{i,N_s})^\top \in \mathbb{R}_{<0}^{N_s}$ and $d_{\mathrm{skip}}^{(i)} \in \mathbb{R}$ is a learned scalar skip weight. The block output is then modulated by $\operatorname{SiLU}(\mathbf{z}_t)$ and projected back to $\mathbb{R}^d$.
+
+The placement of the short causal depthwise convolution *before* @eq-ch05-s6-proj is structurally load-bearing rather than decorative. Because @eq-ch05-s6-channel updates each channel $i$ through a purely diagonal transition without direct cross-channel mixing inside the recurrence, a single S6 layer without local convolution cannot construct lag-1 key shifts needed for two-layer induction heads unless it sacrifices recurrent state coordinates to build finite-impulse delay lines. Prepending a $k = 4$ causal depthwise convolution supplies local $n$-gram features directly inside $\mathbf{x}_t$ so that $(\mathbf{b}_t, \mathbf{c}_t, \boldsymbol{\Delta}_t)$ respond to short temporal motifs—such as sudden differences $x_t - x_{t-1}$ distinguishing a true regime break from a level baseline—at $O(T d_{\mathrm{in}} k)$ cost without consuming state rank (@sec-ch08-short-conv).
+
+### Canonical Matrix State Translation {#sec-ch05-mamba1-matrix}
+
+At first glance, the channel-wise differential-equation formulation in @eq-ch05-s6-channel looks distinct from the associative matrix-state recurrences analyzed in @sec-ch04. Stacking all $d_{\mathrm{in}}$ channel states into a single matrix reveals that S6 is an exact member of the Hadamard-gated matrix-state family, with a specific structural constraint that governs both its expressivity and its hardware bottleneck.
+
+::: {#prp-ch05-mamba1-canonical}
+### Matrix-State Embedding of Mamba-1
+Identify $d_v = d_{\mathrm{in}}$ and $d_k = N_s$, and stack the channel states $\mathbf{h}_t^{(i)} \in \mathbb{R}^{N_s}$ row-wise into $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ with entries $S_{t,i,n} = h_{t,n}^{(i)}$. Define the value, key, and query vectors
+$$
+\mathbf{v}_t = \boldsymbol{\Delta}_t \odot \mathbf{x}_t \in \mathbb{R}^{d_v}, \qquad
+\mathbf{k}_t = \mathbf{b}_t \in \mathbb{R}^{d_k}, \qquad
+\mathbf{q}_t = \mathbf{c}_t \in \mathbb{R}^{d_k},
+$$ {#eq-ch05-mamba1-kvq}
+and the elementwise decay gate matrix $\mathbf{G}_t \in (0, 1)^{d_v \times d_k}$ with entries $G_{t,i,n} = \exp(\Delta_t^{(i)} A_{i,n})$. Then the mixed ZOH--Euler S6 recurrence @eq-ch05-s6-channel (omitting the additive skip term $\mathbf{d}_{\mathrm{skip}} \odot \mathbf{x}_t$) is algebraically identical to the canonical matrix-state update
+$$
+\mathbf{S}_t = \mathbf{G}_t \odot \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top, \qquad
+\mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t.
+$$ {#eq-ch05-mamba1-canonical}
+Furthermore, replacing the Euler input map $\Delta_t^{(i)} \mathbf{b}_t$ with exact ZOH $\Delta_t^{(i)} \psi(\Delta_t^{(i)} \mathbf{a}^{(i)}) \odot \mathbf{b}_t$ changes the write term to $\boldsymbol{\Psi}_t \odot (\mathbf{v}_t \mathbf{k}_t^\top)$ with $\Psi_{t,i,n} = \psi(\Delta_t^{(i)} A_{i,n})$, which has matrix rank greater than $1$ whenever $\Delta_t^{(i)} A_{i,n}$ varies non-trivially across $i$ and $n$.
+:::
+
+::: {.proof}
+Inspect entry $(i, n)$ of @eq-ch05-mamba1-canonical:
+$$
+\begin{aligned}
+S_{t,i,n} &= G_{t,i,n} S_{t-1,i,n} + v_{t,i} k_{t,n} \\
+&= \exp\bigl(\Delta_t^{(i)} A_{i,n}\bigr) h_{t-1,n}^{(i)} + \bigl(\Delta_t^{(i)} x_t^{(i)}\bigr) b_{t,n},
+\end{aligned}
+$$
+which matches component $n$ of @eq-ch05-s6-channel verbatim. For the readout, component $i$ of $\mathbf{S}_t \mathbf{q}_t$ is $\sum_{n=1}^{d_k} S_{t,i,n} q_{t,n} = \sum_{n=1}^{N_s} h_{t,n}^{(i)} c_{t,n} = \mathbf{c}_t^\top \mathbf{h}_t^{(i)}$, matching $o_t^{(i)}$ up to the skip term. Under exact ZOH, entry $(i, n)$ of the input update is $\psi(\Delta_t^{(i)} A_{i,n}) (\Delta_t^{(i)} x_t^{(i)}) b_{t,n} = \Psi_{t,i,n} v_{t,i} k_{t,n}$. Since $\psi(-x) = (1 - e^{-x})/x$ is non-multiplicative in its argument ($\psi(-xy) \neq f(x) g(y)$), the matrix $\boldsymbol{\Psi}_t$ has rank strictly exceeding $1$ for generic distinct $\{\Delta_t^{(i)}\}$ and $\{A_{i,n}\}$, so the write matrix $\boldsymbol{\Psi}_t \odot (\mathbf{v}_t \mathbf{k}_t^\top)$ cannot be factored as a single outer product $\widetilde{\mathbf{v}}_t \widetilde{\mathbf{k}}_t^\top$.
+:::
+
+@prp-ch05-mamba1-canonical exposes the exact algebraic chasm separating Mamba-1 from key-gated linear attention (GLA, [@yang2024gla]; @sec-ch04-gating). In key-gated GLA, the decay gate is tied across all value rows within a head: $\mathbf{G}_t = \mathbf{1}_{d_v} \boldsymbol{\alpha}_t^\top$, so every value channel $i \in \{1, \dots, d_v\}$ evolves under the same transition operator $\operatorname{diag}(\boldsymbol{\alpha}_t)$. Consequently, the $T \times T$ sequence mixing operator $\mathbf{M}$ is identical across all $d_v$ value dimensions, allowing batched matrix multiplication $\mathbf{O} = \mathbf{M}\mathbf{V}$.
+
+In Mamba-1, by contrast, $G_{t,i,n} = \exp(\Delta_t^{(i)} A_{i,n})$ depends simultaneously on the value channel $i$ and the state coordinate $n$. Unrolling @eq-ch05-mamba1-canonical for channel $i$ yields
+$$
+\begin{aligned}
+o_{t,i} &= \sum_{j=1}^{t} M_{tj}^{(i)} v_{j,i}, \\
+M_{tj}^{(i)} &= \sum_{n=1}^{N_s} q_{t,n} \left(\prod_{s=j+1}^{t} \exp\bigl(\Delta_s^{(i)} A_{i,n}\bigr)\right) k_{j,n}.
+\end{aligned}
+$$ {#eq-ch05-mamba1-perchannel}
+Every single value channel $i \in \{1, \dots, d_{\mathrm{in}}\}$ induces its own distinct $T \times T$ temporal operator $\mathbf{M}^{(i)}$. Viewed through the multi-head lens of @sec-ch04, Mamba-1 operates as $n_h = d_{\mathrm{in}}$ independent heads of value dimension $d_v = 1$ sharing a single key-query pair $(\mathbf{k}_t, \mathbf{q}_t)$ across all heads. Because $d_v = 1$, there is no value axis over which to batch matrix multiplications $\mathbf{M}\mathbf{V}$.
+
+### Loss of Convolution and Prefix Scans {#sec-ch05-prefix-scan}
+
+Because $\Delta_t^{(i)}$, $\mathbf{k}_t$, and $\mathbf{q}_t$ vary with $t$, the mixing entries $M_{tj}^{(i)}$ in @eq-ch05-mamba1-perchannel depend separately on both $t$ and $j$ rather than solely on the lag $t - j$. The matrix $\mathbf{M}^{(i)}$ ceases to be lower-triangular Toeplitz, immediately disqualifying frequency-domain FFT convolution. Evaluating @eq-ch05-mamba1-perchannel naively as a dense matrix-vector product costs $O(T^2 d_{\mathrm{in}} N_s)$, which is worse than quadratic attention.
+
+To preserve $O(T d_{\mathrm{in}} N_s)$ work with $O(\log T)$ parallel depth across the sequence dimension, Mamba-1 relies on the Blelloch parallel associative prefix scan [@blelloch1990prefix]. For each independent scalar coordinate $(i, n)$, let $g_t = G_{t,i,n}$ and $w_t = v_{t,i} k_{t,n}$, so $h_t = g_t h_{t-1} + w_t$ with $h_0 = 0$. Define the binary composition operator $\circ$ on affine-map pairs $(g, w) \in \mathbb{R} \times \mathbb{R}$ by
+$$
+(g_2, w_2) \circ (g_1, w_1) = (g_2 g_1,\; g_2 w_1 + w_2).
+$$ {#eq-ch05-scan-op}
+Because composition of affine functions $f_2(f_1(h)) = g_2(g_1 h + w_1) + w_2 = (g_2 g_1) h + (g_2 w_1 + w_2)$ is strictly associative,
+$$
+\begin{aligned}
+\bigl((g_3, w_3) \circ (g_2, w_2)\bigr) \circ (g_1, w_1)
+&= (g_3 g_2 g_1,\; g_3 g_2 w_1 + g_3 w_2 + w_3) \\
+&= (g_3, w_3) \circ \bigl((g_2, w_2) \circ (g_1, w_1)\bigr).
+\end{aligned}
+$$ {#eq-ch05-scan-assoc}
+Running an inclusive Blelloch scan over the sequence $\{(g_t, w_t)\}_{t=1}^T$ produces prefix pairs $(P_t, h_t)$ where $P_t = \prod_{s=1}^t g_s$ and $h_t$ is the exact hidden state at step $t$, using $2T$ operator evaluations in total work $O(T d_{\mathrm{in}} N_s)$ and parallel tree depth $2\lceil \log_2 T \rceil$.
+
+In hardware execution, however, this algorithm runs directly into a systems wall analyzed quantitatively via the roofline model in @sec-ch09-scan-bottleneck [@williams2009roofline]. Materializing the intermediate state tensor $[B, T, d_{\mathrm{in}}, N_s]$ in GPU high-bandwidth memory (HBM) would require $O(B T d_{\mathrm{in}} N_s)$ bytes of memory traffic—far exceeding the $O(B T d_{\mathrm{in}})$ I/O of inputs and outputs. Mamba-1 mitigates this through hardware-aware kernel fusion: the kernel loads $(\mathbf{x}, \boldsymbol{\Delta}, \mathbf{B}, \mathbf{C}, \mathbf{A})$ from HBM into on-chip SRAM, executes the discretization and associative scan entirely inside SRAM registers, writes only the contracted output $\mathbf{o}_{1:T}$ back to HBM, and recomputes states on the fly during backpropagation [@gu2024mamba].
+
+Even with SRAM fusion, two fundamental costs remain unresolved:
+
+1. **Zero Tensor-Core utilization**: The associative scan operator @eq-ch05-scan-op executes scalar elementwise multiply-adds on standard vector CUDA/ALU units rather than matrix-multiply-accumulate (MMA) Tensor Cores, whose peak throughput on modern accelerators exceeds vector FP32/BF16 units by more than an order of magnitude (@sec-ch09-scan-bottleneck).
+2. **Severe state-dimension ceiling**: Because all $N_s$ state coordinates per channel must fit simultaneously inside fast on-chip SRAM alongside intermediate prefix-tree buffers, Mamba-1 is practically capped at tiny state dimensions ($N_s = 16$). As established by the additive superposition capacity bound in @sec-ch04-capacity, associative recall error scales as $\Theta(K / d_k) = \Theta(K / N_s)$; capping $N_s = 16$ severely throttles multi-query associative recall and exact copying on long contexts [@arora2024zoology; @jelassi2024repeat].
+
+Resolving this hardware--capacity impasse requires modifying the state transition just enough to convert scalar scans into batched Tensor-Core matrix multiplications—which is precisely the mathematical content of Structured State-Space Duality.
+
+## Structured State Space Duality {#sec-ch05-ssd}
+
+Linear attention (@sec-ch04-linear-attn) and selective state spaces appear to exploit opposite computational mechanisms: masked attention multiplies dense $T \times T$ score matrices by values using Tensor Cores, whereas state-space models advance a compressed recurrence step by step. Both views are special cases of multiplying a vector by a *semiseparable matrix* [@dao2024mamba2].
+
+### Sequentially Semiseparable Matrices {#sec-ch05-sss-def}
+
+Structured linear algebra classifies causal sequence operators by the rank of all submatrices residing strictly or weakly below the main diagonal.
+
+::: {#def-ch05-semiseparable}
+### $r$-Semiseparable Lower-Triangular Matrix
+A lower-triangular matrix $\mathbf{M} \in \mathbb{R}^{T \times T}$ (satisfying $M_{tj} = 0$ for all $1 \le t < j \le T$) is **$r$-semiseparable**—equivalently **$r$-sequentially semiseparable** ($r$-SSS)—if every submatrix completely contained in its lower triangle has rank at most $r$. Equivalently, for every cut index $k \in \{1, \dots, T\}$, the maximal lower-left block $\mathbf{M}_{k:T, 1:k} \in \mathbb{R}^{(T - k + 1) \times k}$ satisfies
+$$
+\operatorname{rank}\bigl(\mathbf{M}_{k:T, 1:k}\bigr) \le r.
+$$ {#eq-ch05-sss-def}
+:::
+
+To verify why the maximal blocks $\mathbf{M}_{k:T, 1:k}$ suffice, observe that any submatrix $\mathbf{M}_{I, J}$ contained in the lower triangle satisfies $\min(I) \ge \max(J)$, so taking $k = \max(J)$ ensures $I \subseteq \{k, \dots, T\}$ and $J \subseteq \{1, \dots, k\}$; hence $\mathbf{M}_{I, J}$ is a submatrix of $\mathbf{M}_{k:T, 1:k}$ and inherits $\operatorname{rank}(\mathbf{M}_{I, J}) \le \operatorname{rank}(\mathbf{M}_{k:T, 1:k}) \le r$.
+
+Every causal linear state-space recurrence of state dimension $r$ produces an $r$-semiseparable transfer matrix, and every $r$-semiseparable lower-triangular matrix admits an $r$-state realization.
+
+::: {#lem-ch05-sss-equivalence}
+### Generator Characterization of $r$-Semiseparable Operators
+Let $\mathbf{A}_1, \dots, \mathbf{A}_T \in \mathbb{R}^{r \times r}$, $\mathbf{b}_1, \dots, \mathbf{b}_T \in \mathbb{R}^r$, and $\mathbf{c}_1, \dots, \mathbf{c}_T \in \mathbb{R}^r$ define a time-varying causal linear state-space map $\mathbf{h}_t = \mathbf{A}_t \mathbf{h}_{t-1} + \mathbf{b}_t u_t$, $y_t = \mathbf{c}_t^\top \mathbf{h}_t$ from $\mathbf{h}_0 = \mathbf{0}$. Define the ordered transition product $\mathbf{A}_{t:j}^{\times} = \mathbf{A}_t \mathbf{A}_{t-1} \cdots \mathbf{A}_{j+1}$ for $t > j$ and $\mathbf{A}_{t:t}^{\times} = \mathbf{I}_r$. Then the induced transfer matrix $\mathbf{M} \in \mathbb{R}^{T \times T}$ with entries
+$$
+M_{tj} = \mathbf{c}_t^\top \mathbf{A}_{t:j}^{\times} \mathbf{b}_j \cdot \mathbb{I}[t \ge j]
+$$ {#eq-ch05-sss-gen}
+is $r$-semiseparable. Conversely, any $r$-semiseparable lower-triangular matrix $\mathbf{M} \in \mathbb{R}^{T \times T}$ admits a sequential generator representation of the form @eq-ch05-sss-gen with state dimension at most $r$, allowing $\mathbf{y} = \mathbf{M}\mathbf{u}$ to be computed in $O(T r^2)$ operations (or $O(T r)$ when each $\mathbf{A}_t$ admits $O(r)$ matrix-vector multiplication).
+:::
+
+::: {.proof}
+For the forward direction, fix any cut index $k \in \{1, \dots, T\}$ and any indices $t \in \{k, \dots, T\}$ and $j \in \{1, \dots, k\}$. Since $j \le k \le t$, the ordered transition product splits cleanly at $k$ without requiring invertibility of any $\mathbf{A}_s$:
+$$
+\mathbf{A}_{t:j}^{\times} = \mathbf{A}_{t:k}^{\times} \mathbf{A}_{k:j}^{\times}.
+$$
+Substituting into @eq-ch05-sss-gen yields
+$$
+M_{tj} = \bigl((\mathbf{A}_{t:k}^{\times})^\top \mathbf{c}_t\bigr)^\top \bigl(\mathbf{A}_{k:j}^{\times} \mathbf{b}_j\bigr).
+$$
+Form the matrix $\mathbf{U}^{(k)} \in \mathbb{R}^{(T - k + 1) \times r}$ with rows $\mathbf{c}_t^\top \mathbf{A}_{t:k}^{\times}$ ($t = k, \dots, T$) and $\mathbf{W}^{(k)} \in \mathbb{R}^{k \times r}$ with rows $(\mathbf{A}_{k:j}^{\times} \mathbf{b}_j)^\top$ ($j = 1, \dots, k$). Then $\mathbf{M}_{k:T, 1:k} = \mathbf{U}^{(k)} (\mathbf{W}^{(k)})^\top$, which factors through $\mathbb{R}^r$ and therefore satisfies $\operatorname{rank}(\mathbf{M}_{k:T, 1:k}) \le r$ for every $k$.
+
+For the converse realization, let $r_k = \operatorname{rank}(\mathbf{M}_{k:T, 1:k}) \le r$ for $k = 1, \dots, T$, and compute a thin factorization $\mathbf{M}_{k:T, 1:k} = \mathbf{U}^{(k)} (\mathbf{W}^{(k)})^\top$ with $\mathbf{U}^{(k)} \in \mathbb{R}^{(T - k + 1) \times r_k}$ having linearly independent columns and $\mathbf{W}^{(k)} \in \mathbb{R}^{k \times r_k}$ (zero-padded to $r$ columns if $r_k < r$). Observe that removing the first row of $\mathbf{M}_{k-1:T, 1:k-1}$ yields the first $k - 1$ columns of $\mathbf{M}_{k:T, 1:k}$. Hence the column space of $\mathbf{U}_{2:, :}^{(k-1)}$ lies inside the column space of $\mathbf{U}^{(k)}$, which guarantees the existence of a transition matrix $\mathbf{A}_k \in \mathbb{R}^{r \times r}$ satisfying $\mathbf{U}_{2:, :}^{(k-1)} = \mathbf{U}^{(k)} \mathbf{A}_k$. Setting $\mathbf{c}_k^\top$ to the first row of $\mathbf{U}^{(k)}$ and $\mathbf{b}_k^\top$ to the last row of $\mathbf{W}^{(k)}$ recovers $M_{tj} = \mathbf{c}_t^\top \mathbf{A}_{t:j}^{\times} \mathbf{b}_j$ by induction on $t - j$, and the resulting recurrence computes $\mathbf{M}\mathbf{u}$ in $O(T r^2)$ operations.
+:::
+
+@lem-ch05-sss-equivalence is general: it holds for dense time-varying $\mathbf{A}_t$, diagonal $\mathbf{A}_t$, and even singular resets $\mathbf{A}_t = \mathbf{0}$. Yet arbitrary $r$-semiseparable matrices do not immediately accelerate on GPU Tensor Cores because non-commuting matrix products $\mathbf{A}_{t:j}^{\times}$ cannot be evaluated by a single $\mathbf{Q}\mathbf{K}^\top$ matrix multiplication. The exact bridge to attention emerges when $\mathbf{A}_t$ collapses to a scalar multiple of the identity within each head.
+
+### The Structured State Space Duality Theorem {#sec-ch05-ssd-theorem}
+
+In Mamba-2 [@dao2024mamba2], the single-head continuous-time generator is constrained to a scalar multiple of the identity, $\mathbf{A} = -a \mathbf{I}_{d_k}$ with $a > 0$, while the discretization step $\Delta_t > 0$ is shared across all $d_v$ value channels and all $d_k = N_s$ state coordinates within a head. (In the original paper's notation, the number of heads is $H$, head value dimension is $P$, state dimension is $N$, scalar decay is $a_t$, and input/output matrices are $\mathbf{B}_t, \mathbf{C}_t$; throughout this monograph we write $n_h, d_v, d_k, \alpha_t, \mathbf{k}_t, \mathbf{q}_t$ strictly per global notation.)
+
+Under $\mathbf{A} = -a \mathbf{I}_{d_k}$, every state coordinate in head $h$ shares the scalar retention factor
+$$
+\alpha_t = \exp(-\Delta_t a) \in (0, 1).
+$$ {#eq-ch05-ssd-alpha}
+An immediate algebraic simplification occurs in the input discretization as well: even under *exact* ZOH, $\psi(\Delta_t \mathbf{A}) = \psi(-\Delta_t a) \mathbf{I}_{d_k}$ is a scalar multiple of the identity, so both exact ZOH ($\mathbf{v}_t = a^{-1}(1 - \alpha_t) \mathbf{x}_t$) and Euler discretization ($\mathbf{v}_t = \Delta_t \mathbf{x}_t$) preserve an exact rank-$1$ outer-product update $\mathbf{v}_t \mathbf{k}_t^\top$ with $\mathbf{k}_t = \mathbf{b}_t \in \mathbb{R}^{d_k}$ and $\mathbf{q}_t = \mathbf{c}_t \in \mathbb{R}^{d_k}$. The resulting per-head recurrence is identical to scalar-gated linear attention, giving rise to the central duality theorem of modern state-space modeling.
+
+::: {#thm-ch05-ssd}
+### Structured State-Space Duality
+Fix a single head with stacked query, key, and value matrices $\mathbf{Q}, \mathbf{K} \in \mathbb{R}^{T \times d_k}$ and $\mathbf{V} \in \mathbb{R}^{T \times d_v}$ (whose $t$-th rows are $\mathbf{q}_t^\top, \mathbf{k}_t^\top, \mathbf{v}_t^\top$, respectively), and let $\boldsymbol{\alpha} = (\alpha_1, \dots, \alpha_T)^\top \in \mathbb{R}^T$ be any scalar decay sequence (in particular $\alpha_t = \exp(-\Delta_t a) \in (0, 1)$). Define:
+
+1. **The recurrent state-space map** $\mathbf{O}^{\mathrm{rec}} \in \mathbb{R}^{T \times d_v}$ with rows $(\mathbf{o}_t^{\mathrm{rec}})^\top$, initialized at $\mathbf{S}_0 = \mathbf{0}_{d_v \times d_k}$ and updated for $t = 1, \dots, T$ by
+   $$
+   \begin{aligned}
+   \mathbf{S}_t &= \alpha_t \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top \in \mathbb{R}^{d_v \times d_k}, \\
+   \mathbf{o}_t^{\mathrm{rec}} &= \mathbf{S}_t \mathbf{q}_t \in \mathbb{R}^{d_v}.
+   \end{aligned}
+   $$ {#eq-ch05-ssd-rec}
+2. **The masked linear-attention map** $\mathbf{O}^{\mathrm{attn}} \in \mathbb{R}^{T \times d_v}$ given by
+   $$
+   \mathbf{O}^{\mathrm{attn}} = \bigl(\mathbf{L} \odot (\mathbf{Q}\mathbf{K}^\top)\bigr)\mathbf{V},
+   $$ {#eq-ch05-ssd-dual}
+   where $\mathbf{L} \in \mathbb{R}^{T \times T}$ is the lower-triangular cumulative decay mask
+   $$
+   L_{tj} = \begin{cases}
+   \displaystyle\prod_{s=j+1}^{t} \alpha_s, & t > j, \\[8pt]
+   1, & t = j, \\[4pt]
+   0, & t < j.
+   \end{cases}
+   $$ {#eq-ch05-ssd-mask}
+
+Then:
+
+- **(a) Exact Algebraic Equivalence**: $\mathbf{O}^{\mathrm{rec}} = \mathbf{O}^{\mathrm{attn}}$ identically for all $\mathbf{Q}, \mathbf{K}, \mathbf{V}$ and all $\boldsymbol{\alpha} \in \mathbb{R}^T$ (including exact zero resets $\alpha_t = 0$).
+- **(b) Semiseparable Rank Structure**: The decay mask $\mathbf{L}$ is $1$-semiseparable, and the composite mixing matrix $\mathbf{M} = \mathbf{L} \odot (\mathbf{Q}\mathbf{K}^\top)$ is $d_k$-semiseparable.
+- **(c) Complexity Duality**: Computing $\mathbf{O}^{\mathrm{rec}}$ directly requires $\Theta(T d_v d_k)$ FLOPs and $O(d_v d_k)$ recurrent state memory ($O(1)$ per autoregressive decoding step), whereas computing $\mathbf{O}^{\mathrm{attn}}$ directly requires $\Theta(T^2 (d_k + d_v))$ FLOPs executed via two dense matrix multiplications and one Hadamard mask.
+:::
+
+::: {.proof}
+We first establish by induction on $t \in \{1, \dots, T\}$ that the state matrix generated by @eq-ch05-ssd-rec equals
+$$
+\mathbf{S}_t = \sum_{j=1}^{t} L_{tj} \,\mathbf{v}_j \mathbf{k}_j^\top.
+$$ {#eq-ch05-ssd-unroll}
+For the base case $t = 1$, $\mathbf{S}_1 = \alpha_1 \mathbf{S}_0 + \mathbf{v}_1 \mathbf{k}_1^\top = \mathbf{v}_1 \mathbf{k}_1^\top = L_{11} \mathbf{v}_1 \mathbf{k}_1^\top$ since $\mathbf{S}_0 = \mathbf{0}$ and $L_{11} = 1$. Assume @eq-ch05-ssd-unroll holds at step $t - 1$. Substituting into @eq-ch05-ssd-rec gives
+$$
+\begin{aligned}
+\mathbf{S}_t
+&= \alpha_t \sum_{j=1}^{t-1} L_{t-1, j} \,\mathbf{v}_j \mathbf{k}_j^\top + \mathbf{v}_t \mathbf{k}_t^\top \\
+&= \sum_{j=1}^{t-1} \left(\alpha_t \prod_{s=j+1}^{t-1} \alpha_s\right) \mathbf{v}_j \mathbf{k}_j^\top + L_{tt} \,\mathbf{v}_t \mathbf{k}_t^\top \\
+&= \sum_{j=1}^{t} L_{tj} \,\mathbf{v}_j \mathbf{k}_j^\top,
+\end{aligned}
+$$
+where the identity $\alpha_t \cdot 1 = \prod_{s=t}^{t} \alpha_s = L_{t, t-1}$ covers the $j = t - 1$ term and no division by $\alpha_s$ is ever performed, so the induction holds unconditionally even when $\alpha_s = 0$ for one or more indices.
+
+Next, right-multiplying @eq-ch05-ssd-unroll by the query vector $\mathbf{q}_t \in \mathbb{R}^{d_k}$ yields the column output
+$$
+\begin{aligned}
+\mathbf{o}_t^{\mathrm{rec}} = \mathbf{S}_t \mathbf{q}_t
+&= \sum_{j=1}^{t} L_{tj} \,\mathbf{v}_j (\mathbf{k}_j^\top \mathbf{q}_t) \\
+&= \sum_{j=1}^{t} L_{tj} (\mathbf{q}_t^\top \mathbf{k}_j) \,\mathbf{v}_j,
+\end{aligned}
+$$
+using the scalar symmetry $\mathbf{k}_j^\top \mathbf{q}_t = \mathbf{q}_t^\top \mathbf{k}_j \in \mathbb{R}$. Extending the upper limit to $T$ using $L_{tj} = 0$ for $j > t$ and transposing into a row vector gives row $t$ of $\mathbf{O}^{\mathrm{rec}}$:
+$$
+\begin{aligned}
+(\mathbf{o}_t^{\mathrm{rec}})^\top
+&= \sum_{j=1}^{T} \bigl(L_{tj} (\mathbf{q}_t^\top \mathbf{k}_j)\bigr) \mathbf{v}_j^\top \\
+&= \sum_{j=1}^{T} \bigl(\mathbf{L} \odot (\mathbf{Q}\mathbf{K}^\top)\bigr)_{tj} \mathbf{V}_{j,:}
+= \mathbf{O}_{t,:}^{\mathrm{attn}}.
+\end{aligned}
+$$
+Since this holds for every $t = 1, \dots, T$, $\mathbf{O}^{\mathrm{rec}} = \mathbf{O}^{\mathrm{attn}}$, proving (a).
+
+For (b), fix any cut index $k \in \{1, \dots, T\}$. For all $t \in \{k, \dots, T\}$ and $j \in \{1, \dots, k\}$, we have $j \le k \le t$, so @eq-ch05-ssd-mask splits cleanly at $k$:
+$$
+\begin{aligned}
+L_{tj} = \prod_{s=j+1}^{t} \alpha_s
+&= \left(\prod_{s=k+1}^{t} \alpha_s\right) \left(\prod_{s=j+1}^{k} \alpha_s\right) \\
+&= u_t^{(k)} w_j^{(k)},
+\end{aligned}
+$$ {#eq-ch05-L-rank1}
+with $u_k^{(k)} = 1$ and $w_k^{(k)} = 1$. Therefore $\mathbf{L}_{k:T, 1:k} = \mathbf{u}^{(k)} (\mathbf{w}^{(k)})^\top$ has rank at most $1$ for every $k$, establishing that $\mathbf{L}$ is $1$-semiseparable. For the composite matrix $\mathbf{M} = \mathbf{L} \odot (\mathbf{Q}\mathbf{K}^\top)$, entry $(t, j)$ inside $\mathbf{M}_{k:T, 1:k}$ satisfies
+$$
+M_{tj} = u_t^{(k)} w_j^{(k)} \mathbf{q}_t^\top \mathbf{k}_j
+= \bigl(u_t^{(k)} \mathbf{q}_t\bigr)^\top \bigl(w_j^{(k)} \mathbf{k}_j\bigr).
+$$
+Stacking $u_t^{(k)} \mathbf{q}_t^\top$ for $t \in \{k, \dots, T\}$ into $\widetilde{\mathbf{Q}}^{(k)} \in \mathbb{R}^{(T - k + 1) \times d_k}$ and $w_j^{(k)} \mathbf{k}_j^\top$ for $j \in \{1, \dots, k\}$ into $\widetilde{\mathbf{K}}^{(k)} \in \mathbb{R}^{k \times d_k}$ gives $\mathbf{M}_{k:T, 1:k} = \widetilde{\mathbf{Q}}^{(k)} (\widetilde{\mathbf{K}}^{(k)})^\top$, whence $\operatorname{rank}(\mathbf{M}_{k:T, 1:k}) \le d_k$ and $\mathbf{M}$ is $d_k$-semiseparable.
+
+For (c), each step of @eq-ch05-ssd-rec performs one scalar scaling of $\mathbf{S}_{t-1}$ ($d_v d_k$ multiplications), one outer product and addition ($2 d_v d_k$ FLOPs), and one matrix-vector readout $\mathbf{S}_t \mathbf{q}_t$ ($2 d_v d_k$ FLOPs), totaling $5 T d_v d_k = \Theta(T d_v d_k)$ FLOPs and holding only $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ in memory ($O(1)$ work and memory per streaming step). Conversely, evaluating @eq-ch05-ssd-dual explicitly computes the Gram matrix $\mathbf{Q}\mathbf{K}^\top$ ($2 T^2 d_k$ FLOPs), applies the $T \times T$ elementwise mask $\mathbf{L}$ ($T^2$ FLOPs), and multiplies by $\mathbf{V}$ ($2 T^2 d_v$ FLOPs), totaling $\Theta(T^2 (d_k + d_v))$ FLOPs.
+:::
+
+![Structured State-Space Duality (SSD) between the $O(T d_v d_k)$ scalar-decay linear recurrence (left) and the $O(T^2 d_k)$ masked linear-attention contraction $\mathbf{O} = (\mathbf{L} \odot (\mathbf{Q}\mathbf{K}^\top))\mathbf{V}$ (right). Every submatrix contained in the lower triangle of $\mathbf{L}$ has rank at most $1$ (dashed red block), enabling exact block-chunked Tensor-Core execution.](../figures/ch05/fig05_02_ssd_matrix_duality){#fig-ch05-ssd-duality width="98%"}
+
+@fig-ch05-ssd-duality contrasts the two dual views established by @thm-ch05-ssd. Notice why the scalar decay assumption $\mathbf{A}_t = \alpha_t \mathbf{I}_{d_k}$ is mathematically decisive. Because $\alpha_t$ does not depend on the key coordinate $n \in \{1, \dots, d_k\}$, the cumulative decay factor $L_{tj}$ factors completely *outside* the inner product $\mathbf{q}_t^\top \mathbf{k}_j = \sum_{n=1}^{d_k} q_{t,n} k_{j,n}$. That single factorization separates the sequence contraction into:
+
+1. An unconstrained Gram matrix multiplication $\mathbf{Q}\mathbf{K}^\top$ (pure GEMM on Tensor Cores, completely decoupled from the decay dynamics);
+2. An elementwise multiplication by a single scalar $1$-semiseparable mask $\mathbf{L} \in [0, 1]^{T \times T}$; and
+3. A second pure GEMM multiplying the masked scores by $\mathbf{V}$.
+
+In key-gated GLA, where $\mathbf{A}_t = \operatorname{diag}(\boldsymbol{\alpha}_t)$ carries a separate decay rate per key coordinate, the $n$-th term carries its own mask $L_{tj}^{(n)}$, yielding $\mathbf{M} = \sum_{n=1}^{d_k} \mathbf{L}^{(n)} \odot (\mathbf{q}_{:,n} \mathbf{k}_{:,n}^\top)$. That expression cannot be factored as $\mathbf{L} \odot (\mathbf{Q}\mathbf{K}^\top)$ with a single scalar mask; computing it via matrix multiplications inside a chunk requires absorbing cumulative products $\exp(\pm \sum \log \alpha_{s,n})$ directly into $\mathbf{Q}$ and $\mathbf{K}$—a rescaling that overflows or underflows rapidly if cumulative decay across a chunk spans more than a few orders of magnitude unless stabilized via secondary sub-chunking [@yang2024gla]. In SSD, by contrast, $\mathbf{L}$ is always formed from *non-positive* log-differences $c_t - c_j = \sum_{s=j+1}^{t} \log \alpha_s \le 0$, so every lower-triangular entry satisfies $L_{tj} = \exp(c_t - c_j) \in (0, 1]$ and never overflows even under extreme reset spikes ($\Delta_t \to \infty$, $\alpha_t \to 0$).
+
+### Parallel Projection and Block Structure {#sec-ch05-mamba2-block}
+
+Neither pure endpoint of @thm-ch05-ssd is optimal across all sequence lengths during training: the sequential recurrence @eq-ch05-ssd-rec underutilizes Tensor Cores, whereas the global quadratic contraction @eq-ch05-ssd-dual incurs prohibitive $O(T^2)$ FLOPs and memory when $T \gg d_k$. The practical power of SSD arises from partitioning the length-$T$ sequence into $N_c = T / B_c$ contiguous chunks of length $B_c$ (typically $B_c \in \{64, 128\}$). On the block $B_c \times B_c$ diagonal of $\mathbf{M} = \mathbf{L} \odot (\mathbf{Q}\mathbf{K}^\top)$, the model applies the quadratic masked-attention GEMM view; across all strictly lower-triangular off-diagonal blocks, $d_k$-semiseparability guarantees that every past chunk communicates with every future chunk exclusively through a compressed chunk boundary state $\mathbf{S}_{[m]} \in \mathbb{R}^{d_v \times d_k}$, propagated via an $O(N_c d_v d_k)$ inter-chunk scalar recurrence. As derived in full hardware detail in @sec-ch09-chunk-dual, this hybrid decomposition cuts total training complexity to $O\bigl(T d_v (B_c + d_k)\bigr)$ while raising arithmetic intensity from $\Theta(1)$ (parallel scan) to $\Theta\bigl(\min(B_c, d_k, d_v)\bigr)$ on Tensor Cores.
+
+Translating the SSD core into a scalable multi-layer backbone also motivates three macro-architectural modifications in the Mamba-2 block relative to Mamba-1 [@dao2024mamba2], shown with exact canonical tensor shapes in @fig-ch05-mamba2-block:
+
+1. **Parallel input projection**: Mamba-1 computed $(\boldsymbol{\Delta}_t, \mathbf{b}_t, \mathbf{c}_t)$ *sequentially* from the post-convolution activation $\mathbf{x}_t$. Under multi-GPU tensor parallelism, that sequential dependency prevented sharding channels cleanly before the linear projections without inserting an extra communication barrier. Mamba-2 instead produces $(\mathbf{z}, \mathbf{x}, \mathbf{K}, \mathbf{Q}, \tilde{\boldsymbol{\Delta}})$ in a single fused parallel GEMM directly from the normalized residual input $\mathbf{u}$, matching the parallel $(\mathbf{Q}, \mathbf{K}, \mathbf{V})$ projection layout of multi-head attention and requiring only a single All-Reduce after the output projection.
+2. **Multi-value head grouping**: Values $\mathbf{x}$ and scalar timescales $\Delta$ are allocated per head ($n_h$ heads of value width $d_v$, with $n_h d_v = d_{\mathrm{in}} = E d$), whereas keys $\mathbf{K}$ and queries $\mathbf{Q}$ are shared across $n_g \le n_h$ groups (analogous to Grouped-Query Attention [@ainslie2023gqa], often $n_g = 1$ or $n_g = 8$). Keeping $n_g \ll n_h$ cuts projection parameter count and activation memory while preserving an independent $[d_v, d_k]$ state matrix for each of the $n_h$ heads.
+3. **Gated RMSNorm before output projection**: Because multiplicative gating $\mathbf{o}_t \odot \operatorname{SiLU}(\mathbf{z}_t)$ and expanding state dimensions $d_k \in \{64, 128\}$ can amplify output activation variance in deep stacks, Mamba-2 inserts a group/RMS normalization layer $\operatorname{RMSNorm}(\mathbf{o}_t \odot \operatorname{SiLU}(\mathbf{z}_t))$ immediately prior to the output linear projection. Computing this normalization independently within each tensor-parallel head shard preserves single-All-Reduce scalability while stabilizing deep-network gradient norms (@sec-ch08-stability).
+
+![Mamba-2 parallel projection block with exact canonical tensor shapes. All five branches $(\mathbf{z}, \mathbf{x}, \mathbf{K}, \mathbf{Q}, \tilde{\boldsymbol{\Delta}})$ are emitted by a single parallel input projection, short causal depthwise convolution acts on $(\mathbf{x}, \mathbf{K}, \mathbf{Q})$, the SSD core executes either as chunkwise GEMMs during training or $O(1)$-step recurrence during streaming, and Gated RMSNorm stabilizes the output prior to the single tensor-parallel All-Reduce boundary.](../figures/ch05/fig05_03_mamba2_block_shapes){#fig-ch05-mamba2-block width="92%"}
+
+The following PyTorch listing verifies @thm-ch05-ssd directly, contrasting the exact log-stabilized quadratic SSD contraction against its step-by-step recurrent dual and highlighting the strict lower-triangular masking discipline required to avoid `0 * inf = NaN` overflow in floating-point arithmetic.
+
+```python
+import torch
+
+def ssd_quadratic_dual(
+    Q: torch.Tensor,      # [B, n_h, T, d_k]  (Mamba-2: C)
+    K: torch.Tensor,      # [B, n_h, T, d_k]  (Mamba-2: B)
+    x: torch.Tensor,      # [B, n_h, T, d_v]  (head input values)
+    delta: torch.Tensor,  # [B, n_h, T]       (> 0, step size Delta_t)
+    a: torch.Tensor,      # [n_h]             (> 0, decay pole a^(h))
+) -> torch.Tensor:        # [B, n_h, T, d_v]
+    """Exact O(T^2) SSD masked attention dual with overflow-free 1-SSS mask."""
+    T = Q.shape[2]
+    # 1. Log-decay increments log(alpha_t) = -Delta_t * a <= 0 in FP32
+    log_alpha = -(delta.float() * a.float().view(1, -1, 1))   # [B, n_h, T]
+    c = torch.cumsum(log_alpha, dim=-1)                       # [B, n_h, T]
+
+    # 2. Form 1-SSS mask L_{t,j} = exp(c_t - c_j) * I[t >= j] safely
+    #    Mask strict upper triangle BEFORE exp() so c_t - c_j > 0 never overflows.
+    causal = torch.tril(torch.ones(T, T, device=Q.device, dtype=torch.bool))
+    log_L = c.unsqueeze(-1) - c.unsqueeze(-2)                 # [B, n_h, T, T]
+    L = torch.exp(log_L.masked_fill(~causal, float("-inf")))  # [B, n_h, T, T]
+
+    # 3. Euler-discretized values V_t = Delta_t * x_t and masked GEMM readout
+    V = x * delta.unsqueeze(-1)                               # [B, n_h, T, d_v]
+    scores = torch.matmul(Q, K.transpose(-1, -2))             # [B, n_h, T, T]
+    M = scores * L.to(scores.dtype)                           # [B, n_h, T, T]
+    return torch.matmul(M, V)                                 # [B, n_h, T, d_v]
+
+
+def ssd_recurrent_dual(
+    Q: torch.Tensor,      # [B, n_h, T, d_k]
+    K: torch.Tensor,      # [B, n_h, T, d_k]
+    x: torch.Tensor,      # [B, n_h, T, d_v]
+    delta: torch.Tensor,  # [B, n_h, T]
+    a: torch.Tensor,      # [n_h]
+) -> torch.Tensor:        # [B, n_h, T, d_v]
+    """Exact O(T) streaming recurrence matching ssd_quadratic_dual identically."""
+    B, n_h, T, d_k = Q.shape
+    d_v = x.shape[-1]
+    alpha = torch.exp(-(delta.float() * a.float().view(1, -1, 1)))  # [B, n_h, T]
+    V = x * delta.unsqueeze(-1)                                     # [B, n_h, T, d_v]
+
+    S = torch.zeros(B, n_h, d_v, d_k, device=Q.device, dtype=torch.float32)
+    outputs = []
+    for t in range(T):
+        # S_t = alpha_t * S_{t-1} + v_t k_t^T   (shape: [B, n_h, d_v, d_k])
+        S = alpha[:, :, t].view(B, n_h, 1, 1) * S + torch.einsum(
+            "bhv,bhk->bhvk", V[:, :, t].float(), K[:, :, t].float()
+        )
+        # o_t = S_t q_t                         (shape: [B, n_h, d_v])
+        o_t = torch.einsum("bhvk,bhk->bhv", S, Q[:, :, t].float())
+        outputs.append(o_t.to(Q.dtype))
+    return torch.stack(outputs, dim=2)                              # [B, n_h, T, d_v]
+```
+
+Two numerical details in this listing warrant explicit emphasis. First, in `ssd_quadratic_dual`, masking the strict upper triangle of `log_L` to $-\infty$ *before* calling `torch.exp` is essential: on the strict upper triangle ($t < j$), $c_t - c_j = +\sum_{s=t+1}^{j} \Delta_s a > 0$ grows linearly with $j - t$, so taking `exp` prior to zeroing the upper triangle produces `inf`, and multiplying `inf * 0` yields `NaN` in both forward outputs and backward gradients. Second, in `ssd_recurrent_dual`, accumulating `S` in `float32` prevents low-precision BF16 rounding drift over long streaming horizons (@sec-ch09-streaming). During large-scale training, `ssd_quadratic_dual` is invoked strictly inside length-$B_c$ chunks while `ssd_recurrent_dual` propagates only the $N_c = T / B_c$ boundary states (@sec-ch09-chunk-dual).
+
+## The Semiseparable Hierarchy {#sec-ch05-hierarchy}
+
+Viewing causal sequence models through the rank and structure of their lower-triangular mixing operators places every linear-time architecture from Chapters 4 through 6 into a single mathematical hierarchy. Rather than distinct algorithmic tribes, RetNet, GLA, Mamba-1, Mamba-2, LTI S4, and delta-rule networks occupy strictly nested—or orthogonally branching—subsets of sequentially semiseparable matrices.
+
+### Structural Taxonomy of Linear Operators {#sec-ch05-taxonomy}
+
+@tbl-ch05-hierarchy compiles these operators in the unified canonical notation of this monograph, specifying for each model its matrix-state transition, decay structure, sequence-level operator form, semiseparable rank, whether value channels share a common $T \times T$ mixing matrix $\mathbf{M}$ (a prerequisite for batched $\mathbf{M}\mathbf{V}$ matrix multiplications), and its primary parallel training kernel.
+
+| Operator | Canonical State Update ($\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$) | Decay Structure | Mixing Operator $\mathbf{M}$ (SSS Rank) | Shared $\mathbf{M}\mathbf{V}$ and Kernel |
+|---|---|---|---|---|
+| Linear Attention [@katharopoulos2020transformers] | $\mathbf{S}_t = \mathbf{S}_{t-1} + \mathbf{v}_t \phi(\mathbf{k}_t)^\top$ | Identity $\mathbf{I}_{d_k}$ | $\mathbf{1}_{\mathrm{tril}} \odot (\phi(\mathbf{Q})\phi(\mathbf{K})^\top)$ ($d_k$-SSS) | Yes; chunkwise GEMM |
+| RetNet [@sun2023retnet] | $\mathbf{S}_t = \gamma \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$ | Fixed scalar $\gamma \mathbf{I}_{d_k}$ | $\mathbf{L}_{\mathrm{Toep}} \odot (\mathbf{Q}\mathbf{K}^\top)$, $L_{tj}=\gamma^{t-j}$ ($d_k$-SSS) | Yes; chunkwise GEMM |
+| Mamba-2 / SSD [@dao2024mamba2] | $\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$ | Scalar $\alpha_t \mathbf{I}_{d_k}$ | $\mathbf{L} \odot (\mathbf{Q}\mathbf{K}^\top)$, $1$-SSS mask $\mathbf{L}$ ($d_k$-SSS) | Yes; chunkwise SSD GEMM |
+| Key-Gated GLA [@yang2024gla]; RWKV-6 [@peng2024eagle] | $\mathbf{S}_t = \mathbf{S}_{t-1}\operatorname{diag}(\boldsymbol{\alpha}_t) + \mathbf{v}_t \mathbf{k}_t^\top$ | Diagonal $\operatorname{diag}(\boldsymbol{\alpha}_t)$ | $\sum_{n=1}^{d_k} \mathbf{L}^{(n)} \odot (\mathbf{q}_{:,n}\mathbf{k}_{:,n}^\top)$ ($d_k$-SSS) | Yes; sub-chunked GLA GEMM |
+| Mamba-1 / S6 [@gu2024mamba] | $\mathbf{S}_t = \mathbf{G}_t \odot \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$ | Full gate $G_{t,i,n}=e^{\Delta_t^{(i)}A_{i,n}}$ | Per-channel $\mathbf{M}^{(i)}$ ($d_k$-SSS per channel) | No ($d_v{=}1$ eff.); SRAM scan |
+| LTI S4 / HiPPO [@gu2020hippo; @gu2022s4] | $\mathbf{h}_t^{(i)} = \overline{\mathbf{A}}\mathbf{h}_{t-1}^{(i)} + \overline{\mathbf{B}} u_t^{(i)}$ | Static DPLR or complex diag. | Lower-triangular Toeplitz $\mathbf{M}_{\mathrm{LTI}}$ ($N_s$-SSS) | Per channel; static FFT |
+| Gated DeltaNet [@yang2025gateddeltanet] (@sec-ch06) | $\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1}(\mathbf{I} - \beta_t \mathbf{k}_t\mathbf{k}_t^\top) + \beta_t \mathbf{v}_t\mathbf{k}_t^\top$ | Scalar + rank-$1$ reflection | Non-commutative $\mathbf{A}_{t:j}^\times$ ($d_k$-SSS) | Yes; chunkwise WY/UT (@sec-ch09) |
+
+: Canonical semiseparable matrix hierarchy uniting additive linear recurrences, selective state spaces, and non-diagonal rank-$r$ transitions. {#tbl-ch05-hierarchy tbl-colwidths="[16, 29, 17, 22, 16]"}
+
+Examining @tbl-ch05-hierarchy reveals a strict algebraic nesting along the positive-decay diagonal axis:
+$$
+\text{Linear Attention} \;\subset\; \text{RetNet} \;\subset\; \text{Mamba-2 (SSD)} \;\subset\; \text{Key-Gated GLA} \;\subset\; \text{Mamba-1 (S6)},
+$$ {#eq-ch05-nesting}
+where every inclusion corresponds to releasing one structural tying constraint on the decay matrix $\mathbf{G}_t \in (0, 1)^{d_v \times d_k}$:
+
+1. **Linear Attention $\to$ RetNet**: Releases $\alpha_t \equiv 1$ to a static per-head scalar $\gamma \in (0, 1)$, fixing unbounded state saturation (@sec-ch04-linear-attn) at the cost of a rigid, input-blind exponential window that cannot adapt to regime shifts.
+2. **RetNet $\to$ Mamba-2 (SSD)**: Releases static $\gamma$ to input-dependent $\alpha_t = \exp(-\Delta_t a) \in (0, 1)$, resolving regime-shift rigidity while preserving the exact single-mask $1$-SSS factorization $\mathbf{L} \odot (\mathbf{Q}\mathbf{K}^\top)$.
+3. **Mamba-2 (SSD) $\to$ Key-Gated GLA**: Releases scalar per-head decay $\alpha_t \mathbf{1}_{d_k}$ to a $d_k$-dimensional vector $\boldsymbol{\alpha}_t \in (0, 1)^{d_k}$, allowing independent decay timescales across state coordinates within each head at the cost of forfeiting the single scalar mask $\mathbf{L}$ and requiring log-space stabilization across sub-chunks during Tensor-Core execution.
+4. **Key-Gated GLA $\to$ Mamba-1 (S6)**: Releases value-axis tying $\mathbf{G}_t = \mathbf{1}_{d_v}\boldsymbol{\alpha}_t^\top$ to a channel-specific matrix $G_{t,i,n} = \exp(\Delta_t^{(i)} A_{i,n})$, allowing distinct step sizes $\Delta_t^{(i)}$ for every value channel at the cost of breaking shared $\mathbf{M}\mathbf{V}$ matrix multiplication entirely and reverting to memory-bound parallel scans.
+
+Off this diagonal chain sits the orthogonal axis of **non-diagonal $r$-semiseparable operators**. Both LTI S4 (with dense DPLR transitions) and DeltaNet / Gated DeltaNet / RWKV-7 (with data-dependent rank-$1$ Householder or diagonal-plus-low-rank transitions $\mathbf{A}_t \in \mathbb{R}^{d_k \times d_k}$) remain $d_k$-semiseparable by @lem-ch05-sss-equivalence. Unlike the diagonal chain, however, their transitions do not commute across time ($\mathbf{A}_t \mathbf{A}_s \neq \mathbf{A}_s \mathbf{A}_t$), meaning their lower-triangular mixing matrices cannot be expressed as a Hadamard product with scalar or coordinate-wise $1$-SSS masks. Parallelizing non-diagonal $d_k$-semiseparable operators on Tensor Cores therefore requires the block-triangular WY/UT factorization developed in @sec-ch09-wy-transform.
+
+### Expressivity Cost of Scalar Decay {#sec-ch05-scalar-tradeoff}
+
+Moving leftward along @eq-ch05-nesting from Mamba-1 or GLA to Mamba-2 trades parameter expressivity inside the decay transition for hardware-aligned GEMM execution. Quantifying the exact mathematical cost of collapsing diagonal decay $\operatorname{diag}(\boldsymbol{\alpha}_t)$ (or full Hadamard decay $\mathbf{G}_t$) to per-head scalar decay $\alpha_t \mathbf{I}_{d_k}$ clarifies when Mamba-2 succeeds and when it degrades.
+
+::: {#prp-ch05-spectral-collapse}
+### Single-Head Spectral Collapse Under Scalar Decay
+Consider a single Mamba-2 head of state dimension $d_k$ with scalar decay sequence $\alpha_t = \exp(-\Delta_t a)$ and warped clock $\tau_t = \sum_{s=1}^t \Delta_s$. Suppose the keys and queries are stationary ($\mathbf{k}_t \equiv \mathbf{k}$, $\mathbf{q}_t \equiv \mathbf{q}$ with $\mathbf{q}^\top \mathbf{k} = 1$). Then the head's impulse response over warped lag $\tau_t - \tau_j$ is strictly single-exponential:
+$$
+M_{tj} = \exp\bigl(-a(\tau_t - \tau_j)\bigr),
+$$ {#eq-ch05-single-exp}
+regardless of how large $d_k$ is chosen. By contrast, a single key-gated GLA or Mamba-1 channel of state dimension $d_k$ with distinct poles $a_1, \dots, a_{d_k} > 0$ realizes an arbitrary $d_k$-term sum of exponentials (a Laplace-domain rational filter of order $d_k$):
+$$
+M_{tj}^{\mathrm{diag}} = \sum_{n=1}^{d_k} (q_n k_n) \exp\bigl(-a_n (\tau_t - \tau_j)\bigr).
+$$ {#eq-ch05-multi-exp}
+Moreover, for arbitrary time-varying queries and keys, applying a regime-reset spike $\Delta_t \gg a^{-1}$ inside a Mamba-2 head scales the entire state matrix uniformly by $\alpha_t = \exp(-\Delta_t a)$:
+$$
+\|\alpha_t \mathbf{S}_{t-1} \mathbf{u}\|_2 = \alpha_t \|\mathbf{S}_{t-1} \mathbf{u}\|_2 \qquad \forall\,\mathbf{u} \in \mathbb{R}^{d_k},
+$$ {#eq-ch05-uniform-flush}
+rendering coordinate-selective preservation within a single head mathematically impossible.
+:::
+
+::: {.proof}
+Setting $\mathbf{k}_j \equiv \mathbf{k}$ and $\mathbf{q}_t \equiv \mathbf{q}$ with $\mathbf{q}^\top \mathbf{k} = 1$ in @thm-ch05-ssd gives $M_{tj} = L_{tj}(\mathbf{q}^\top \mathbf{k}) = L_{tj} = \exp(-a(\tau_t - \tau_j))$, independent of $d_k$. Under diagonal decay $\alpha_{s,n} = \exp(-\Delta_s a_n)$ with the same stationary vectors, @eq-ch05-mamba1-perchannel reduces directly to @eq-ch05-multi-exp. Finally, since $\alpha_t \mathbf{I}_{d_k}$ is a scalar operator, for every vector $\mathbf{u} \in \mathbb{R}^{d_k}$, $(\alpha_t \mathbf{S}_{t-1})\mathbf{u} = \alpha_t (\mathbf{S}_{t-1}\mathbf{u})$, proving @eq-ch05-uniform-flush.
+:::
+
+@prp-ch05-spectral-collapse isolates two distinct expressivity losses incurred by scalar decay:
+
+1. **Loss of intra-head multi-timescale filtering**: In continuous signal processing, power-law memory kernels, band-pass filters, and multi-horizon trend/volatility decompositions require superposing fast and slow exponential poles simultaneously. A single Mamba-1 channel (with $A_{i,n} = -n$) or a single GLA head maintains $d_k$ distinct continuous decay rates in parallel. A single Mamba-2 head collapses all $d_k$ coordinates onto one pole $a^{(h)}$; multi-scale temporal dynamics must instead be distributed *across* the $n_h$ heads, each initialized with a distinct continuous decay rate $a^{(h)} > 0$. If a stream exhibits $m$ coupled timescales that must interact within a single associative key-value lookup, a scalar-decay head cannot isolate those timescales without splitting them across separate heads and recombining them in a downstream layer.
+2. **All-or-nothing head flushing**: Suppose a continuous process contains both a slowly drifting structural baseline (relevant over thousands of steps) and a fast mean-reverting transient that resets every few dozen steps. In GLA, coordinate $n_1$ can keep $\alpha_{t,n_1} \approx 0.999$ while coordinate $n_2$ executes a hard reset $\alpha_{t,n_2} \approx 0.05$ on the same tick inside the same head. Under @eq-ch05-uniform-flush, a Mamba-2 head must choose one scalar $\alpha_t^{(h)}$ for all $d_k$ slots: either it flushes the transient and simultaneously destroys its own long-horizon memory, or it preserves the baseline and absorbs transient contamination. Again, the architecture relies on head-level specialization—dedicating some heads to slow persistent poles and others to fast resetting poles—rather than coordinate-level specialization within a head.
+
+Why, then, does Mamba-2 consistently outperform Mamba-1 on long-context associative recall and match or surpass it on language and time-series benchmarks at matched FLOPs and wall-clock budgets [@dao2024mamba2]? The resolution lies in the interaction between hardware throughput and @sec-ch04-capacity's superposition capacity bound. By sacrificing per-coordinate decay to unlock Tensor-Core chunkwise GEMMs, Mamba-2 expands the per-head state dimension $d_k = N_s$ by $4\times$ to $16\times$—from Mamba-1's $N_s = 16$ up to $N_s \in \{64, 128, 256\}$—while still training $2\times$ to $8\times$ faster on GPU accelerators. For additive associative memory holding $K$ non-orthogonal key-value pairs, retrieval MSE scales as $\Theta(K / d_k)$ (@sec-ch04-capacity). An $8\times$ expansion in $d_k$ slashes superposition interference by an order of magnitude, while allocating $n_h \in \{32, \dots, 128\}$ heads with log-uniformly spaced poles $a^{(h)}$ recovers multi-scale spectral coverage at the multi-head level.
+
+Conversely, this exact analysis identifies the regime where Mamba-2's trade-off turns unfavorable: **narrow, parameter-constrained or few-head continuous models** (for instance, compact streaming filters with $n_h \le 4$ heads operating on multi-frequency physical sensors) where head-level timescale diversity is too sparse to compensate for the collapse of intra-head spectral poles, or tasks requiring fine-grained coordinate-wise selective retention within a shared key space where GLA retains an advantage [@yang2024gla].
+
+### Spectral and Capacity Limits {#sec-ch05-limits}
+
+Beyond the intra-head trade-off between Mamba-1, GLA, and Mamba-2, the entire positive-decay selective state-space family shares three fundamental mathematical limitations that cannot be removed merely by increasing state dimension $N_s$ or tuning discretization step sizes $\Delta_t$.
+
+First, **additive superposition without targeted erasure** remains intact. Both @eq-ch05-mamba1-canonical and @eq-ch05-ssd-rec update memory via an outer-product addition $+\mathbf{v}_t \mathbf{k}_t^\top$ with zero dependence on the current state's prediction $\mathbf{S}_{t-1} \mathbf{k}_t$. If a key $\mathbf{k}$ previously bound to $\mathbf{v}_{\mathrm{old}}$ reappears with an updated value $\mathbf{v}_{\mathrm{new}}$, scalar decay $\alpha_t$ can only shrink *every* stored binding uniformly by $\alpha_t$, never subtract the obsolete component $(\mathbf{S}_{t-1} \mathbf{k}) \mathbf{k}^\top$ selectively along direction $\mathbf{k}$ (@sec-ch04-erasure). On multi-query associative recall and exact in-context copying benchmarks, this forces fixed-state SSMs to either retain stale overwrites or shrink $L_{tj}$ aggressively enough to lose older bindings [@arora2024zoology; @jelassi2024repeat]. Resolving this defect requires closed-loop prediction-error feedback—the delta rule derived in @sec-ch06-derivation.
+
+Second, **strictly positive real transition eigenvalues restrict formal state-tracking expressivity**. Because $G_{t,i,n} = \exp(\Delta_t^{(i)} A_{i,n}) \in (0, 1)$ in Mamba-1 and $\alpha_t = \exp(-\Delta_t a) \in (0, 1)$ in Mamba-2, every eigenvalue of every discrete state transition matrix lies strictly inside $(0, 1) \subset \mathbb{R}_{>0}$. Transitions are therefore both commutative and sign-preserving: no product of strictly positive scalars can change sign or implement a non-trivial group permutation. Formal circuit-complexity analysis proves that constant-depth selective SSMs with positive real diagonal transitions are confined to the uniform circuit class $\mathsf{TC}^0$ [@merrill2024illusion]. Consequently, neither Mamba-1 nor Mamba-2 of fixed depth $L$ can reliably track even modular parity ($\mathbb{Z}_2$) or non-solvable finite-state automaton transitions ($S_5$ word composition) as sequence length $T$ extrapolates beyond training horizons [@grazzi2025negative]. Breaking out of $\mathsf{TC}^0$ requires allowing transition eigenvalues to cross zero into $[-1, 0)$ (sign flips and Householder reflections) and making transitions non-commutative across time—precisely the spectral geometry established in @sec-ch06-spectral and @sec-ch06-state-tracking.
+
+Third, **real negative generators omit native phase-coherent oscillations**. In classical LTI S4 [@gu2022s4], complex diagonal eigenvalues $a_n = -\lambda_n + i \omega_n$ ($\lambda_n > 0$) generate damped sinusoidal impulse responses $e^{-\lambda_n \tau} \cos(\omega_n \tau + \phi_n)$ directly inside a single two-dimensional real state pair, capturing periodic seasonality and resonant physical oscillations with minimal state dimension. Mamba-1 and Mamba-2 restrict $A_{i,n} \in \mathbb{R}_{<0}$ exclusively to the negative real axis because real-valued kernels simplify fused SRAM scans and allow real-valued log-cumsum SSD masks $\mathbf{L} \in (0, 1]^{T \times T}$. While monotonic real exponentials form a complete basis in $L^2(\mathbb{R}_{\ge 0})$ (via Müntz--Szász / Laplace approximation), approximating a high-$Q$ lightly damped oscillation of frequency $\omega$ solely as a linear combination of real decaying exponentials requires extreme coefficient cancellation and rapidly degrades under phase extrapolation. Complex-valued selective SSMs restore damped oscillatory modes via phase rotation $\alpha_t = \exp((-\lambda + i\omega)\Delta_t) \in \mathbb{C}$ with $|\alpha_t| < 1$ (connecting directly to rotary phase evolution in @sec-ch03-position), yet complex diagonal matrices remain commutative and therefore still cannot resolve non-abelian state tracking without non-diagonal state transitions.
+
+## Bibliographic Notes {.unnumbered}
+
+Continuous-time polynomial memory projection was formalized in HiPPO [@gu2020hippo], which derived the canonical state matrices $\mathbf{A}$ for optimal online projection onto Legendre and Laguerre measures, and made practically scalable to long sequences via diagonal-plus-low-rank Cauchy-kernel evaluation in S4 [@gu2022s4]. Classical foundations of continuous-to-discrete ZOH discretization and linear state-space filtering appear in @kalman1960new and @durbin2012time, while neural ordinary differential equations for irregularly sampled continuous time series were developed in @rubanova2019latent.
+
+Selective state spaces (S6 / Mamba-1) were introduced by @gu2024mamba, who identified time-invariance as the root cause of LTI SSM failure on selective copying and induction tasks, proposed the input-dependent $(\Delta_t, \mathbf{B}_t, \mathbf{C}_t)$ parameterization with a preceding short causal convolution, and engineered hardware-aware SRAM-fused parallel scans building on @blelloch1990prefix. Structured State-Space Duality (SSD) and the Mamba-2 block were established by @dao2024mamba2, unifying scalar-decay selective SSMs with $1$-semiseparable masked linear attention and demonstrating that parallel input projections and gated RMSNorm enable multi-GPU tensor parallelism and $4\times$--$16\times$ larger state dimensions on Tensor Cores.
+
+Terminology and tensor layout vary substantially across primary sources. In @gu2024mamba and @dao2024mamba2, head count is denoted $H$, head value dimension $P$, state dimension $N$, input-to-state map $\mathbf{B}$, state-to-output map $\mathbf{C}$, scalar transition $a_t$, and input values $\mathbf{x}_t$. In the linear-attention literature—including @katharopoulos2020transformers, RetNet [@sun2023retnet], GLA [@yang2024gla], HGRN2 [@qin2024hgrn2], and RWKV-6 [@peng2024eagle]—the same objects appear as $(n_h, d_v, d_k, \mathbf{K}, \mathbf{Q}, \alpha_t, \mathbf{V})$ with transposed state layouts across papers. The canonical mapping used throughout this chapter translates every SSM and linear recurrence into the single row-key, column-value state $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ with readout $\mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t$.
+
+Critical evaluations of selective state-space limitations span three complementary literatures: empirical recall and copying diagnostics showing the $O(d_k)$ capacity ceiling relative to growing-cache attention [@arora2024zoology; @jelassi2024repeat]; formal circuit-complexity proofs placing positive-eigenvalue diagonal SSMs inside $\mathsf{TC}^0$ [@merrill2024illusion] and demonstrating how negative eigenvalues restore state tracking [@grazzi2025negative]; and algorithmic extensions replacing scalar/diagonal decay with error-correcting non-diagonal delta rules [@schlag2021linear; @yang2024deltanet; @yang2025gateddeltanet; @peng2025rwkv7] or interleaving SSM layers with sparse or full attention in hybrid backbones [@lieber2024jamba; @ren2025samba]. Open research problems include reconciling intra-head multi-timescale selectivity with overflow-free Tensor-Core GEMM factoring, controlling write-amplification instability in Euler-approximated $\overline{\mathbf{B}}_t$ under heavy-tailed continuous shocks without sacrificing rank-$1$ structure, and automating per-head continuous timescale initialization across heterogeneous sampling frequencies.

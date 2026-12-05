@@ -1,0 +1,211 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[
+  cell/.style={line width=0.3pt, draw=dlLightGray!85},
+  paneltitle/.style={font=\small\sffamily\bfseries, text=dlSlate},
+  subnote/.style={font=\scriptsize\sffamily, text=dlGray, align=center},
+  axlab/.style={font=\scriptsize\sffamily, text=dlSlate},
+  cmpnode/.style={
+    rectangle, rounded corners=1.8pt,
+    draw=dlAmber, fill=dlAmberFill, line width=0.65pt,
+    minimum width=0.84cm, minimum height=0.34cm,
+    inner sep=1pt, font=\scriptsize\sffamily\bfseries, text=dlAmber
+  }
+]
+
+\def\N{12}
+\def\cs{0.34} % cell size in cm (12 * 0.34 = 4.08 cm)
+\pgfmathsetmacro{\matsize}{\N * \cs}
+
+% Horizontal offsets for the three panels
+\def\xa{0.0}
+\def\xb{5.55}
+\def\xc{11.10}
+
+% ============================================================
+% PANEL (a): Full Causal Attention
+% ============================================================
+\begin{scope}[shift={(\xa, 0)}]
+  \node[paneltitle] at (\matsize/2, 1.08) {(a) Full Causal Attention};
+  \node[subnote] at (\matsize/2, 0.42) {Unbounded history $\mathcal{M}_t = \{(\mathbf{k}_j, \mathbf{v}_j)\}_{j \le t}$};
+
+  % Draw grid cells
+  \foreach \t in {1,...,\N} {
+    \foreach \j in {1,...,\N} {
+      \pgfmathsetmacro{\xleft}{(\j-1)*\cs}
+      \pgfmathsetmacro{\ytop}{-(\t-1)*\cs}
+      \ifnum\j>\t
+        \fill[white] (\xleft, \ytop) rectangle ++(\cs, -\cs);
+      \else
+        \fill[dlBlue!62] (\xleft, \ytop) rectangle ++(\cs, -\cs);
+      \fi
+      \draw[cell] (\xleft, \ytop) rectangle ++(\cs, -\cs);
+    }
+  }
+  % Outer frame
+  \draw[draw=dlSlate, line width=0.75pt] (0, 0) rectangle (\matsize, -\matsize);
+
+  % Axes labels (shared query axis on left of Panel a)
+  \draw[->, draw=dlSlate, line width=0.7pt] (-0.36, -0.15) -- (-0.36, -\matsize+0.15)
+    node[midway, left=2pt, rotate=90, anchor=south, axlab] {Query step $t$};
+  \node[axlab] at (\matsize/2, -\matsize - 0.32) {Key step $j$};
+
+  % Complexity summary
+  \node[subnote] at (\matsize/2, -\matsize - 0.80) {Active keys / step: $t$\\KV cache: $O(T n_h d_k)$};
+\end{scope}
+
+% ============================================================
+% PANEL (b): Sliding Window with Attention Sinks
+% ============================================================
+\begin{scope}[shift={(\xb, 0)}]
+  \node[paneltitle] at (\matsize/2, 1.08) {(b) Sliding Window with Sinks};
+
+  % Sink brace above columns 1..2
+  \draw[decorate, decoration={brace, amplitude=3pt}, draw=dlCoral, line width=0.75pt]
+    (0.03, 0.12) -- (2*\cs - 0.03, 0.12)
+    node[midway, above=3pt, font=\scriptsize\sffamily\bfseries, text=dlCoral] {Sinks ($s\!=\!2$)};
+
+  % Window callout at top right
+  \node[font=\scriptsize\sffamily\bfseries, text=dlTeal] at (7.5*\cs, 0.42) {Local band ($w\!=\!4$)};
+
+  % Draw grid cells: s=2 sinks (j<=2), w=4 local window (t-3 <= j <= t)
+  \foreach \t in {1,...,\N} {
+    \foreach \j in {1,...,\N} {
+      \pgfmathsetmacro{\xleft}{(\j-1)*\cs}
+      \pgfmathsetmacro{\ytop}{-(\t-1)*\cs}
+      \pgfmathtruncatemacro{\wstart}{\t - 3}
+      \ifnum\j>\t
+        \fill[white] (\xleft, \ytop) rectangle ++(\cs, -\cs);
+      \else
+        \ifnum\j<3
+          \fill[dlCoral!72] (\xleft, \ytop) rectangle ++(\cs, -\cs);
+        \else
+          \ifnum\j<\wstart
+            \fill[dlLightGray!42] (\xleft, \ytop) rectangle ++(\cs, -\cs);
+          \else
+            \fill[dlTeal!68] (\xleft, \ytop) rectangle ++(\cs, -\cs);
+          \fi
+        \fi
+      \fi
+      \draw[cell] (\xleft, \ytop) rectangle ++(\cs, -\cs);
+    }
+  }
+  \draw[draw=dlSlate, line width=0.75pt] (0, 0) rectangle (\matsize, -\matsize);
+
+  \node[axlab] at (\matsize/2, -\matsize - 0.32) {Key step $j$ ($s\!=\!2,\; w\!=\!4$)};
+  \node[subnote] at (\matsize/2, -\matsize - 0.80) {Active keys / step: $\min(t,\, s + w)$\\KV cache: $O((s+w) n_h d_k)$};
+\end{scope}
+
+% ============================================================
+% PANEL (c): Native Sparse Attention (NSA)
+% ============================================================
+\begin{scope}[shift={(\xc, 0)}]
+  \node[paneltitle] at (\matsize/2, 1.08) {(c) Native Sparse Attention (NSA)};
+
+  % Four compressed coarse-block tokens above blocks B1..B4
+  \foreach \b in {1,2,3,4} {
+    \pgfmathsetmacro{\bx}{((\b-1)*3 + 1.5)*\cs}
+    \node[cmpnode] (c\b) at (\bx, 0.44) {$\widetilde{\mathbf{k}}_{\b}$};
+    \draw[draw=dlAmber, line width=0.55pt] (c\b.south) -- (\bx, 0.04);
+  }
+
+  % Draw grid cells:
+  % - Coarse completed blocks (3*b <= t): dlAmber!30
+  % - Selected fine blocks:
+  %     t=7,8 -> B1 (j=1..3)
+  %     t=9,10 -> B2 (j=4..6)
+  %     t=11,12 -> B1 (j=1..3)
+  % - Local sliding window (w=3: t-2 <= j <= t): dlTeal!68
+  \foreach \t in {1,...,\N} {
+    \foreach \j in {1,...,\N} {
+      \pgfmathsetmacro{\xleft}{(\j-1)*\cs}
+      \pgfmathsetmacro{\ytop}{-(\t-1)*\cs}
+      \pgfmathtruncatemacro{\wstart}{\t - 2}
+      % Determine block end for column j: 3 * ceil(j/3)
+      \pgfmathtruncatemacro{\bend}{3 * int((\j + 2) / 3)}
+      \ifnum\j>\t
+        \fill[white] (\xleft, \ytop) rectangle ++(\cs, -\cs);
+      \else
+        % Default causal cell inside current incomplete block
+        \fill[dlSlateFill!40] (\xleft, \ytop) rectangle ++(\cs, -\cs);
+        % Coarse completed block coverage
+        \ifnum\bend>\t
+        \else
+          \fill[dlAmber!32] (\xleft, \ytop) rectangle ++(\cs, -\cs);
+        \fi
+        % Dynamically selected fine blocks (purple)
+        \ifnum\t>6\ifnum\t<9\ifnum\j<4
+          \fill[dlPurple!66] (\xleft, \ytop) rectangle ++(\cs, -\cs);
+        \fi\fi\fi
+        \ifnum\t>8\ifnum\t<11\ifnum\j>3\ifnum\j<7
+          \fill[dlPurple!66] (\xleft, \ytop) rectangle ++(\cs, -\cs);
+        \fi\fi\fi\fi
+        \ifnum\t>10\ifnum\j<4
+          \fill[dlPurple!66] (\xleft, \ytop) rectangle ++(\cs, -\cs);
+        \fi\fi
+        % Local sliding window branch (teal)
+        \ifnum\j<\wstart
+        \else
+          \fill[dlTeal!68] (\xleft, \ytop) rectangle ++(\cs, -\cs);
+        \fi
+      \fi
+      \draw[cell] (\xleft, \ytop) rectangle ++(\cs, -\cs);
+    }
+  }
+
+  % Block divider lines (every 3 columns) to show hardware-aligned KV blocks
+  \foreach \div in {3, 6, 9} {
+    \draw[draw=dlSlate!65, line width=0.65pt, dashed] (\div*\cs, 0) -- (\div*\cs, -\matsize);
+  }
+  % Highlight selected block frames subtly in purple
+  \draw[draw=dlPurple, line width=0.95pt] (0, -6*\cs) rectangle (3*\cs, -8*\cs);
+  \draw[draw=dlPurple, line width=0.95pt] (3*\cs, -8*\cs) rectangle (6*\cs, -10*\cs);
+  \draw[draw=dlPurple, line width=0.95pt] (0, -10*\cs) rectangle (3*\cs, -12*\cs);
+
+  \draw[draw=dlSlate, line width=0.75pt] (0, 0) rectangle (\matsize, -\matsize);
+
+  \node[axlab] at (\matsize/2, -\matsize - 0.32) {Key step $j$ (block size $l\!=\!3$)};
+  \node[subnote] at (\matsize/2, -\matsize - 0.80) {Three gated branches: coarse + top-$k$ + local\\Active keys: $\lfloor t/l \rfloor + k l' + w$};
+\end{scope}
+
+% ============================================================
+% SHARED LEGEND (2 neat rows below the three panels)
+% ============================================================
+\pgfmathsetmacro{\midx}{(\xc + \matsize)/2}
+\pgfmathsetmacro{\legy}{-\matsize - 1.62}
+
+\begin{scope}[shift={(\midx, \legy)}]
+  \draw[rounded corners=3pt, draw=dlLightGray, fill=white, line width=0.7pt]
+    (-7.25, 0.38) rectangle (7.25, -0.78);
+
+  % Row 1
+  \fill[dlBlue!62] (-6.85, 0.04) rectangle ++(0.32, 0.22);
+  \draw[dlSlate!70, line width=0.4pt] (-6.85, 0.04) rectangle ++(0.32, 0.22);
+  \node[anchor=west, font=\scriptsize\sffamily, text=dlSlate] at (-6.42, 0.15) {Full causal history};
+
+  \fill[dlCoral!72] (-2.15, 0.04) rectangle ++(0.32, 0.22);
+  \draw[dlSlate!70, line width=0.4pt] (-2.15, 0.04) rectangle ++(0.32, 0.22);
+  \node[anchor=west, font=\scriptsize\sffamily, text=dlSlate] at (-1.72, 0.15) {Retained attention sinks};
+
+  \fill[dlTeal!68] (2.65, 0.04) rectangle ++(0.32, 0.22);
+  \draw[dlSlate!70, line width=0.4pt] (2.65, 0.04) rectangle ++(0.32, 0.22);
+  \node[anchor=west, font=\scriptsize\sffamily, text=dlSlate] at (3.08, 0.15) {Local sliding window};
+
+  % Row 2
+  \fill[dlAmber!32] (-6.85, -0.52) rectangle ++(0.32, 0.22);
+  \draw[dlAmber, line width=0.6pt] (-6.85, -0.52) rectangle ++(0.32, 0.22);
+  \node[anchor=west, font=\scriptsize\sffamily, text=dlSlate] at (-6.42, -0.41) {Coarse block summary ($\widetilde{\mathbf{k}}_b$)};
+
+  \fill[dlPurple!66] (-2.15, -0.52) rectangle ++(0.32, 0.22);
+  \draw[dlPurple, line width=0.6pt] (-2.15, -0.52) rectangle ++(0.32, 0.22);
+  \node[anchor=west, font=\scriptsize\sffamily, text=dlSlate] at (-1.72, -0.41) {Selected fine block (top-$k$)};
+
+  \fill[dlLightGray!42] (2.65, -0.52) rectangle ++(0.32, 0.22);
+  \draw[dlSlate!55, line width=0.5pt] (2.65, -0.52) rectangle ++(0.32, 0.22);
+  \node[anchor=west, font=\scriptsize\sffamily, text=dlSlate] at (3.08, -0.41) {Evicted / unattended causal};
+\end{scope}
+
+\end{tikzpicture}
+\end{document}

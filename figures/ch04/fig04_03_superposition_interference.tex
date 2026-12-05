@@ -1,0 +1,143 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}
+
+  % --- Panel (a): Retrieval SNR vs. Memory Load Ratio K / d_k ---
+  \begin{axis}[
+    dlplot,
+    name=leftplot,
+    width=7.8cm,
+    height=5.9cm,
+    title={\small\bfseries (a) SNR Ceilings vs.\ Load Ratio $K / d_k$},
+    title style={yshift=2pt, text=dlSlate},
+    xlabel={Memory load ratio $\rho = K / d_k$},
+    ylabel={Retrieval SNR (dB)},
+    xmin=0.1, xmax=4.0,
+    ymin=-8, ymax=33,
+    xtick={0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0},
+    ytick={-5, 0, 5, 10, 15, 20, 25, 30},
+    clip=true,
+    legend to name=ch04fig3legendA,
+    legend columns=3,
+    legend style={
+      font=\scriptsize\sffamily,
+      draw=dlLightGray,
+      fill=white,
+      rounded corners=2pt,
+      inner sep=4pt,
+      column sep=10pt,
+      row sep=1pt,
+      /tikz/every even column/.append style={column sep=12pt}
+    }
+  ]
+
+    % Shaded orthogonal zero-error feasible region (K <= d_k)
+    \fill[dlTealFill, opacity=0.65] (axis cs:0.1, -8) rectangle (axis cs:1.0, 33);
+    \draw[dlTeal, dashed, line width=0.8pt] (axis cs:1.0, -8) -- (axis cs:1.0, 33);
+
+    % 0 dB reference line
+    \draw[dlGray, dotted, line width=0.85pt] (axis cs:0.1, 0) -- (axis cs:4.0, 0);
+
+    % Welch worst-case pairwise SNR ceiling: 10*log10((rho*d_k - 1)/(rho - 1))
+    \addplot[dlBlue, solid, domain=1.12:4.0, samples=120]
+      {10*ln((x*256 - 1)/(x - 1))/ln(10)};
+    \addlegendentry{$d_k = 256$ (Welch / agg.)}
+
+    \addplot[dlTeal, solid, domain=1.06:4.0, samples=120]
+      {10*ln((x*128 - 1)/(x - 1))/ln(10)};
+    \addlegendentry{$d_k = 128$ (Welch / agg.)}
+
+    \addplot[dlAmber, solid, domain=1.04:4.0, samples=120]
+      {10*ln((x*64 - 1)/(x - 1))/ln(10)};
+    \addlegendentry{$d_k = 64$ (Welch / agg.)}
+
+    \addplot[dlPurple, solid, domain=1.03:4.0, samples=120]
+      {10*ln((x*32 - 1)/(x - 1))/ln(10)};
+    \addlegendentry{$d_k = 32$ (Welch / agg.)}
+
+    % Optimal tight-frame aggregate SNR ceiling: 10*log10(1/(rho - 1))
+    \addplot[dlCoral, densely dashed, line width=1.35pt, domain=1.05:4.0, samples=120]
+      {10*ln(1/(x - 1))/ln(10)};
+    \addlegendentry{Tight-frame agg.\ $(\rho - 1)^{-1}$}
+
+    % Isotropic random keys aggregate SNR: 10*log10(1/rho)
+    \addplot[dlSlate, dashdotted, line width=1.4pt, domain=0.1:4.0, samples=120]
+      {10*ln(1/x)/ln(10)};
+    \addlegendentry{Random keys agg.\ $\approx \rho^{-1}$}
+
+    % Non-overlapping in-plot annotations
+    \node[font=\tiny\sffamily, text=dlTeal, align=center] at (axis cs:0.53, 24.5)
+      {{\bfseries Orthogonal}\\[-0.5pt]exact recall\\[-0.5pt]$K \le d_k$};
+    \node[font=\scriptsize, text=dlSlate, align=left] at (axis cs:2.65, 11.2)
+      {Pairwise Welch ceilings\\[-1pt]$(\rho d_k - 1)/(\rho - 1)$};
+    \draw[->, dlGray, line width=0.65pt] (axis cs:2.65, 13.6) -- (axis cs:2.65, 16.5);
+    \node[font=\scriptsize, text=dlGray, anchor=north west] at (axis cs:0.14, -0.5) {$0\text{ dB}$};
+
+  \end{axis}
+
+  % --- Panel (b): Random-Key Aggregate Retrieval SNR vs. Stored Pairs K ---
+  \begin{axis}[
+    dlplot,
+    name=rightplot,
+    at={(leftplot.east)},
+    anchor=west,
+    xshift=1.65cm,
+    width=7.8cm,
+    height=5.9cm,
+    title={\small\bfseries (b) Isotropic-Key Recall SNR vs.\ Stored Pairs $K$},
+    title style={yshift=2pt, text=dlSlate},
+    xlabel={Stored key-value pairs $K$ (log scale)},
+    ylabel={Aggregate retrieval SNR (dB)},
+    xmode=log,
+    log basis x=2,
+    xmin=4, xmax=512,
+    ymin=-13, ymax=22,
+    xtick={4, 8, 16, 32, 64, 128, 256, 512},
+    xticklabels={4, 8, 16, 32, 64, 128, 256, 512},
+    ytick={-10, -5, 0, 5, 10, 15, 20},
+    clip=true
+  ]
+
+    % Shaded interference-dominated half-plane (SNR < 0 dB)
+    \fill[dlCoralFill, opacity=0.45] (axis cs:4, -13) rectangle (axis cs:512, 0);
+
+    % 0 dB capacity threshold line (SNR = 1)
+    \draw[dlSlate, dashed, line width=0.85pt] (axis cs:4, 0) -- (axis cs:512, 0);
+
+    % Exact random-key SNR: 10*log10(d_k / (K - 1))
+    \addplot[dlBlue, solid, domain=4:512, samples=120]
+      {10*ln(256/(x - 1))/ln(10)};
+
+    \addplot[dlTeal, solid, domain=4:512, samples=120]
+      {10*ln(128/(x - 1))/ln(10)};
+
+    \addplot[dlAmber, solid, domain=4:512, samples=120]
+      {10*ln(64/(x - 1))/ln(10)};
+
+    \addplot[dlPurple, solid, domain=4:512, samples=120]
+      {10*ln(32/(x - 1))/ln(10)};
+
+    % Threshold crossing markers at K = d_k + 1 (SNR = 0 dB)
+    \addplot[only marks, mark=*, mark size=2.2pt, dlPurple] coordinates {(33, 0)};
+    \addplot[only marks, mark=*, mark size=2.2pt, dlAmber] coordinates {(65, 0)};
+    \addplot[only marks, mark=*, mark size=2.2pt, dlTeal] coordinates {(129, 0)};
+    \addplot[only marks, mark=*, mark size=2.2pt, dlBlue] coordinates {(257, 0)};
+
+    % Clean non-overlapping annotations placed in empty whitespace corners
+    \node[font=\scriptsize, text=dlSlate, align=right, anchor=north east] at (axis cs:470, 20.5)
+      {$\operatorname{SNR} = 1$ ($0\text{ dB}$) at\\[-1pt]$K = d_k + 1$};
+    \draw[->, dlSlate, line width=0.65pt] (axis cs:320, 14.3) -- (axis cs:262, 1.3);
+
+    \node[font=\scriptsize, text=dlCoral, align=left, anchor=south west] at (axis cs:4.6, -11.6)
+      {Interference-dominated\\[-1pt]regime ($\operatorname{SNR} < 1$, $K > d_k$)};
+
+  \end{axis}
+
+  % --- Shared clean horizontal legend centered below both panels ---
+  \node[anchor=north] at ($(leftplot.south)!0.5!(rightplot.south) + (0, -1.15cm)$)
+    {\pgfplotslegendfromname{ch04fig3legendA}};
+
+\end{tikzpicture}
+\end{document}

@@ -1,0 +1,165 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[>=Stealth]
+
+  % =========================================================================
+  % PANEL (a): Value-space correction along key k_t
+  % =========================================================================
+  \begin{scope}[shift={(0,0)}]
+    \node[dlcaption, anchor=west] at (-0.4, 5.55)
+      {(a) Value-space correction along $\mathbf{k}_t$};
+
+    % Outer panel frame
+    \draw[rounded corners=4pt, draw=dlLightGray, fill=white, line width=0.8pt]
+      (-0.4, -0.55) rectangle (7.4, 5.20);
+
+    % Origin and key points (generous margin from all walls)
+    \coordinate (O)     at (0.45, 0.72);
+    \coordinate (Vold)  at (3.30, 1.25);   % S_{t-1} k_t
+    \coordinate (Vt)    at (2.25, 2.75);   % v_t
+    \coordinate (Vhalf) at ($(Vold)!0.5!(Vt)$);
+    \coordinate (Vtwo)  at ($(Vold)!2.0!(Vt)$); % 2 v_t - S_{t-1} k_t
+    \coordinate (Vadd)  at ($(Vold)+(Vt)-(O)$); % (5.10, 3.28)
+
+    % Additive parallelogram (faint dashed) to contrast with delta update
+    \draw[dashed, dlGray!65, line width=0.7pt] (Vold) -- (Vadd);
+    \draw[dashed, dlGray!65, line width=0.7pt] (Vt) -- (Vadd);
+    \draw[->, dlAmber, dashed, line width=1.05pt] (O) -- (Vadd);
+    \fill[dlAmber] (Vadd) circle (2.3pt);
+    \node[font=\footnotesize, text=dlAmber, align=left, anchor=west]
+      at ($(Vadd)+(0.14, 0.00)$) {Additive\\[-1pt]$\mathbf{S}_{t-1}\mathbf{k}_t + \mathbf{v}_t$};
+
+    % Delta update trajectory line (beta from 0 to 2)
+    \draw[dlTeal, line width=1.15pt, dashed] (Vold) -- (Vtwo);
+
+    % Vector S_{t-1} k_t (old retrieval)
+    \draw[->, dlSlate, line width=1.25pt] (O) -- (Vold);
+    \fill[dlSlate] (Vold) circle (2.2pt);
+    \node[font=\footnotesize, text=dlSlate, anchor=north west]
+      at ($(Vold)+(0.04, -0.06)$) {$\hat{\mathbf{v}}_t = \mathbf{S}_{t-1}\mathbf{k}_t$ ($\beta_t = 0$)};
+
+    % Target vector v_t (exact overwrite, beta = 1)
+    \draw[->, dlBlue, line width=1.45pt] (O) -- (Vt);
+    \fill[dlBlue] (Vt) circle (2.6pt);
+    \node[font=\footnotesize, text=dlBlue, align=left, anchor=south west,
+      fill=white, fill opacity=0.90, text opacity=1, inner sep=1.5pt]
+      at ($(Vt)+(0.14, 0.22)$) {$\mathbf{v}_t$ ($\beta_t = 1$, exact)};
+
+    % Residual / innovation vector e_t = v_t - S_{t-1} k_t
+    \draw[->, dlTeal, line width=1.35pt] (Vold) -- (Vt);
+    \node[font=\footnotesize, text=dlTeal, fill=white, fill opacity=0.9, text opacity=1,
+      inner sep=1.5pt, anchor=west]
+      at ($(Vhalf)+(0.20, 0.04)$) {$\mathbf{e}_t = \mathbf{v}_t - \mathbf{S}_{t-1}\mathbf{k}_t$};
+
+    % Intermediate point beta = 0.5
+    \fill[dlTeal] (Vhalf) circle (2.1pt);
+    \node[font=\scriptsize, text=dlGray, fill=white, fill opacity=0.85, text opacity=1,
+      inner sep=1pt, anchor=east]
+      at ($(Vhalf)+(-0.14, -0.10)$) {$\beta_t = \tfrac{1}{2}$};
+
+    % Reflection / overshoot point beta = 2
+    \draw[->, dlCoral, line width=1.25pt] (O) -- (Vtwo);
+    \fill[dlCoral] (Vtwo) circle (2.5pt);
+    \node[font=\footnotesize, text=dlCoral, align=left, anchor=west]
+      at ($(Vtwo)+(0.15, 0.04)$) {$2\mathbf{v}_t - \mathbf{S}_{t-1}\mathbf{k}_t$\\[-1pt]($\beta_t = 2$, sign-flip)};
+
+    % Origin dot
+    \fill[dlSlate] (O) circle (1.8pt);
+    \node[font=\footnotesize, text=dlSlate, anchor=north east] at ($(O)+(-0.04, -0.02)$) {$\mathbf{0}$};
+
+    % Bottom annotation bar (centered neatly inside panel)
+    \node[font=\scriptsize\sffamily, text=dlSlate, fill=dlBlueFill, draw=dlBlue!40,
+      rounded corners=2pt, inner sep=3.5pt, anchor=south]
+      at (3.50, -0.36)
+      {Residual contraction: $\mathbf{S}_t \mathbf{k}_t - \mathbf{v}_t = (1-\beta_t)(\mathbf{S}_{t-1}\mathbf{k}_t - \mathbf{v}_t)$};
+  \end{scope}
+
+  % =========================================================================
+  % PANEL (b): Key-space transition geometry H_t(beta) = I - beta k_t k_t^T
+  % =========================================================================
+  \begin{scope}[shift={(8.15,0)}]
+    \node[dlcaption, anchor=west] at (-0.4, 5.55)
+      {(b) Key-space operator $\mathbf{H}_t(\beta_t) = \mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top$};
+
+    % Outer panel frame
+    \draw[rounded corners=4pt, draw=dlLightGray, fill=white, line width=0.8pt]
+      (-0.4, -0.55) rectangle (7.4, 5.20);
+
+    % Origin on the hyperplane k_t^\perp
+    \coordinate (O2)     at (0.55, 2.55);
+    \coordinate (Hleft)  at (-0.10, 2.55);
+    \coordinate (Hright) at (7.10, 2.55);
+
+    % Shaded hyperplane band
+    \fill[dlSlateFill, opacity=0.75]
+      (Hleft) -- (Hright) -- ($(Hright)+(0,-0.22)$) -- ($(Hleft)+(0,-0.22)$) -- cycle;
+    \draw[dlSlate, line width=1.0pt] (Hleft) -- (Hright);
+    \node[font=\footnotesize, text=dlSlate, anchor=north east]
+      at (7.02, 2.48) {Hyperplane $\mathbf{k}_t^\perp$};
+
+    % Unit key vector k_t (vertical)
+    \coordinate (Ktip) at (0.55, 4.35);
+    \draw[->, dlPurple, line width=1.45pt] (O2) -- (Ktip);
+    \node[font=\footnotesize, text=dlPurple, anchor=west]
+      at (0.65, 4.18) {$\mathbf{k}_t$ ($\|\mathbf{k}_t\|_2 = 1$)};
+
+    % Right-angle marker at origin
+    \draw[dlSlate, line width=0.65pt] (0.55, 2.78) -- (0.78, 2.78) -- (0.78, 2.55);
+
+    % Arbitrary row vector x (above hyperplane), placed comfortably left for labels
+    \coordinate (Xtip)  at (3.55, 4.45);
+    \coordinate (Xperp) at (3.55, 2.55);
+    \coordinate (Xhalf) at (3.55, 3.50);
+    \coordinate (Xrefl) at (3.55, 0.65);
+
+    % Vertical projection/reflection line
+    \draw[dashed, dlGray, line width=0.95pt] (Xtip) -- (Xrefl);
+
+    % Right-angle marker at Xperp
+    \draw[dlSlate, line width=0.65pt] (3.32, 2.55) -- (3.32, 2.78) -- (3.55, 2.78);
+
+    % Vector x (beta = 0)
+    \draw[->, dlBlue, line width=1.4pt] (O2) -- (Xtip);
+    \fill[dlBlue] (Xtip) circle (2.4pt);
+    \node[font=\footnotesize, text=dlBlue, anchor=west]
+      at ($(Xtip)+(0.16, 0.04)$) {$\mathbf{x} = \mathbf{x}_\perp + \mathbf{x}_\parallel$ ($\beta_t = 0$)};
+
+    % Component arrows for +x_parallel and -x_parallel
+    \draw[->, dlPurple!80, line width=0.9pt] ($(Xperp)+(-0.18, 0.06)$) -- ($(Xtip)+(-0.18, -0.06)$);
+    \node[font=\scriptsize, text=dlPurple, anchor=east] at (3.28, 3.60) {$+\mathbf{x}_\parallel$};
+
+    \draw[->, dlCoral!85, line width=0.9pt] ($(Xperp)+(-0.18, -0.06)$) -- ($(Xrefl)+(-0.18, 0.06)$);
+    \node[font=\scriptsize, text=dlCoral, anchor=east] at (3.28, 1.50) {$-\mathbf{x}_\parallel$};
+
+    % Orthogonal projection (beta = 1)
+    \draw[->, dlTeal, line width=1.45pt] (O2) -- (Xperp);
+    \fill[dlTeal] (Xperp) circle (2.6pt);
+    \node[font=\footnotesize, text=dlTeal, align=left, anchor=west]
+      at ($(Xperp)+(0.16, 0.36)$) {$\mathbf{H}_t(1)\mathbf{x} = \mathbf{x}_\perp$\\[-1pt]($\beta_t = 1$, erasure)};
+
+    % Partial contraction point beta = 0.5
+    \fill[dlAmber] (Xhalf) circle (2.1pt);
+    \node[font=\scriptsize, text=dlAmber, anchor=west]
+      at ($(Xhalf)+(0.16, 0.04)$) {$\beta_t = \tfrac{1}{2}$ (partial decay)};
+
+    % Householder reflection (beta = 2)
+    \draw[->, dlCoral, line width=1.4pt] (O2) -- (Xrefl);
+    \fill[dlCoral] (Xrefl) circle (2.6pt);
+    \node[font=\footnotesize, text=dlCoral, align=left, anchor=west]
+      at ($(Xrefl)+(0.16, 0.12)$) {$\mathbf{H}_t(2)\mathbf{x} = \mathbf{x}_\perp - \mathbf{x}_\parallel$\\[-1pt]($\beta_t = 2$, reflection)};
+
+    % Origin dot
+    \fill[dlSlate] (O2) circle (1.8pt);
+    \node[font=\footnotesize, text=dlSlate, anchor=north east] at ($(O2)+(-0.04, -0.04)$) {$\mathbf{0}$};
+
+    % Bottom annotation bar (centered neatly inside panel)
+    \node[font=\scriptsize\sffamily, text=dlSlate, fill=dlTealFill, draw=dlTeal!40,
+      rounded corners=2pt, inner sep=3.5pt, anchor=south]
+      at (3.50, -0.36)
+      {Isometry at $\beta_t = 2$: $\|\mathbf{H}_t(2)\mathbf{x}\|_2 = \|\mathbf{x}\|_2$, \; $\det \mathbf{H}_t(2) = -1$};
+  \end{scope}
+
+\end{tikzpicture}
+\end{document}

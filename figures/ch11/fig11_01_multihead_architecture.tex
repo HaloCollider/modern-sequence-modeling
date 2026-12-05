@@ -1,0 +1,134 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[
+  headbox/.style={
+    rectangle,
+    rounded corners=3pt,
+    line width=0.85pt,
+    minimum width=3.55cm,
+    minimum height=0.96cm,
+    align=center,
+    inner sep=4pt,
+    font=\sffamily\footnotesize,
+    text=dlSlate
+  },
+  lossbox/.style={
+    rectangle,
+    rounded corners=3pt,
+    line width=0.8pt,
+    minimum width=2.6cm,
+    minimum height=0.82cm,
+    align=center,
+    inner sep=4pt,
+    font=\sffamily\footnotesize,
+    text=dlSlate
+  },
+  shapeedge/.style={
+    font=\scriptsize\ttfamily,
+    text=dlGray,
+    fill=white,
+    inner sep=1.5pt
+  }
+]
+
+% --- Left Column: Front-End & Shared Causal Backbone ---
+\node[dlblockNeutral, minimum width=2.2cm, minimum height=1.05cm] (input) at (0, 0)
+  {\textbf{Raw Stream}\\ $\mathbf{x}_{1:T}$};
+
+\node[dlblockNeutral, minimum width=2.5cm, minimum height=1.12cm] (frontend) at (4.15, 0)
+  {\textbf{Causal Front-End}\\ RevIN + Patching};
+
+\node[dlblock, minimum width=2.95cm, minimum height=1.55cm, line width=1.05pt] (backbone) at (8.95, 0)
+  {\textbf{Shared Causal}\\ \textbf{Backbone} ($L$ layers)\\ {\scriptsize Attention / SSM / Delta}};
+
+% Shared representation junction node
+\node[dlblockNeutral, draw=dlBlue, fill=white, line width=0.95pt,
+      minimum width=1.65cm, minimum height=0.98cm] (rep) at (13.35, 0)
+  {\textbf{State} $\mathbf{h}_t$\\ {\scriptsize $\in \mathbb{R}^d$}};
+
+% Arrows in left pipeline with generous spacing
+\draw[dlarrow] (input.east) -- node[above, shapeedge, yshift=3pt] {[B, T, C]} (frontend.west);
+\draw[dlarrow] (frontend.east) -- node[above, shapeedge, yshift=3pt] {[B, N\_p, d]} (backbone.west);
+\draw[dlarrow] (backbone.east) -- node[above, shapeedge, yshift=3pt] {[B, N\_p, d]} (rep.west);
+
+% --- Middle-Right Column: Four Heterogeneous Readout Heads ---
+\node[headbox, draw=dlBlue, fill=dlBlueFill] (h0) at (17.25, 2.85)
+  {\textbf{Primary Parametric Head}\\ Student-$t$: $(\hat{\mu}, \hat{\sigma}, \hat{\nu})$};
+
+\node[headbox, draw=dlPurple, fill=dlPurpleFill] (h1) at (17.25, 0.95)
+  {\textbf{Distributional / Flow Head}\\ Quantiles $\hat{q}_\tau$ or $v_\psi(\mathbf{z}_s, s, \mathbf{h}_t)$};
+
+\node[headbox, draw=dlTeal, fill=dlTealFill] (h2) at (17.25, -0.95)
+  {\textbf{Dispersion Auxiliary Head}\\ Log-Volatility / Range};
+
+\node[headbox, draw=dlAmber, fill=dlAmberFill] (h3) at (17.25, -2.85)
+  {\textbf{Structural Auxiliary Head}\\ Signed Flow / Tail Event};
+
+% Fan-out coordinates from rep
+\coordinate (fan) at (14.75, 0);
+\draw[dlarrow, -] (rep.east) -- (fan);
+\draw[dlarrow] (fan) |- (h0.west);
+\draw[dlarrow] (fan) |- (h1.west);
+\draw[dlarrow] (fan) |- (h2.west);
+\draw[dlarrow] (fan) |- (h3.west);
+
+% --- Right Column: Proper Scoring Rules & Auxiliary Losses ---
+\node[lossbox, draw=dlBlue, fill=dlBlueFill!60] (l0) at (22.95, 2.85)
+  {$\mathcal{L}_0$: Student-$t$ NLL\\ {\scriptsize low SNR}};
+
+\node[lossbox, draw=dlPurple, fill=dlPurpleFill!60] (l1) at (22.95, 0.95)
+  {$\mathcal{L}_1$: Pinball / CFM\\ {\scriptsize joint / tails}};
+
+\node[lossbox, draw=dlTeal, fill=dlTealFill!60] (l2) at (22.95, -0.95)
+  {$\mathcal{L}_2$: Huber / MSE\\ {\scriptsize high SNR}};
+
+\node[lossbox, draw=dlAmber, fill=dlAmberFill!60] (l3) at (22.95, -2.85)
+  {$\mathcal{L}_3$: MSE / BCE\\ {\scriptsize high SNR}};
+
+% Tensor shape arrows from heads to losses (plenty of horizontal room: 2.6cm gap)
+\draw[dlarrow] (h0.east) -- node[above, shapeedge, yshift=3pt] {[B, N\_p, H, 3]} (l0.west);
+\draw[dlarrow] (h1.east) -- node[above, shapeedge, yshift=3pt] {[B, N\_p, H, K\_q]} (l1.west);
+\draw[dlarrow] (h2.east) -- node[above, shapeedge, yshift=3pt] {[B, N\_p, 1]} (l2.west);
+\draw[dlarrow] (h3.east) -- node[above, shapeedge, yshift=3pt] {[B, N\_p, 2]} (l3.west);
+
+% --- Bottom Right: Loss Balancing & Gradient Surgery ---
+\node[dlblockCoral, minimum width=7.2cm, minimum height=1.08cm] (balancer) at (19.65, -4.85)
+  {\textbf{Loss Balancer and Gradient Surgery}\\ {\scriptsize $\sum_k \big(\frac{1}{2} e^{-s_k}\mathcal{L}_k + \frac{1}{2}s_k\big)$ \;/\; GradNorm \;/\; PCGrad}};
+
+\coordinate (mergeTop) at (24.9, 2.85);
+\coordinate (mergeBot) at (24.9, -4.85);
+\draw[dlarrow, -] (l0.east) -- (mergeTop) -- (mergeBot);
+\draw[dlarrow, -] (l1.east) -- (24.9, 0.95);
+\draw[dlarrow, -] (l2.east) -- (24.9, -0.95);
+\draw[dlarrow, -] (l3.east) -- (24.9, -2.85);
+\draw[dlarrow] (mergeBot) -- (balancer.east);
+
+% Dashed gradient feedback arrow cleanly routed below rep & backbone
+\draw[dlbackarrow, line width=1.05pt]
+  (balancer.west) -| (rep.south);
+\draw[dlbackarrow, line width=1.05pt]
+  (13.35, -3.15) -| (backbone.south);
+
+\node[font=\footnotesize\sffamily, text=dlCoral, align=center] at (11.15, -4.55)
+  {Balanced, conflict-free gradient\\[-1pt]
+   $\mathbf{g}_{\mathrm{sh}} = \nabla_{\mathbf{h}}\mathcal{L}_{\mathrm{total}}$};
+
+% Grouping boxes in background
+\begin{scope}[on background layer]
+  \node[dlgroup, draw=dlBlue!70, fill=dlBlueFill, fill opacity=0.35,
+        fit=(h0)(l0)(h1)(l1), inner sep=9pt,
+        label={[font=\footnotesize\sffamily\bfseries, text=dlBlue]above:Primary Forecast Heads}] {};
+  \node[dlgroup, draw=dlTeal!70, fill=dlTealFill, fill opacity=0.35,
+        fit=(h2)(l2)(h3)(l3), inner sep=9pt,
+        label={[font=\footnotesize\sffamily\bfseries, text=dlTeal]below:Structural Auxiliary Heads (Subspace Alignment)}] {};
+\end{scope}
+
+% Top note on subspace alignment
+\node[font=\footnotesize\sffamily, text=dlGray, align=center] at (8.95, 1.55)
+  {Shared parameters $\theta_{\mathrm{sh}}$\\[-1pt]
+   aligned by high-SNR heads};
+
+\end{tikzpicture}
+\end{document}

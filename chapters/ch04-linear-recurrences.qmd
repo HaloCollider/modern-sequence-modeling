@@ -1,0 +1,551 @@
+# Linear Recurrences {#sec-ch04}
+
+Causal softmax attention attains exact content-addressed retrieval by retaining every past key-value pair in an explicit history cache of size $\Theta(n_h T (d_k + d_v))$ and evaluating pairwise similarities across all $j \le t$ at total cost $\Theta(n_h T^2 (d_k + d_v))$ (@sec-ch03-kernel). Replacing that non-parametric cache with a fixed-size matrix state $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ collapses per-step inference memory from $O(T)$ to $O(1)$ and reduces sequence evaluation to $O(n_h T d_k d_v)$, yet replaces exact lookup with linear superposition inside a fixed $d_k$-dimensional key subspace (@sec-ch01-tradeoff). Factorizing the attention kernel into finite-dimensional feature maps exposes a single recurrent equation whose behavior on long, non-stationary streams is governed by three mathematical mechanisms: forgetting selectivity, subspace interference capacity, and directional erasure.
+
+## Kernelized Linear Attention {#sec-ch04-linear-attn}
+
+Standard multi-head causal attention [@vaswani2017attention] maps an embedded sequence $\mathbf{u}_{1:T}$ ($\mathbf{u}_t \in \mathbb{R}^d$) through per-head projections $\mathbf{q}_t, \mathbf{k}_t \in \mathbb{R}^{d_k}$ and $\mathbf{v}_t \in \mathbb{R}^{d_v}$ to the normalized kernel average
+$$
+\mathbf{o}_t = \frac{\sum_{j=1}^{t} \kappa(\mathbf{q}_t, \mathbf{k}_j)\, \mathbf{v}_j}{\sum_{j=1}^{t} \kappa(\mathbf{q}_t, \mathbf{k}_j)}, \qquad \kappa_{\mathrm{exp}}(\mathbf{q}, \mathbf{k}) = \exp\left(\frac{\mathbf{q}^\top \mathbf{k}}{\sqrt{d_k}}\right).
+$$ {#eq-ch04-softmax-kernel}
+The quadratic bottleneck of @eq-ch04-softmax-kernel arises because the exponential similarity kernel $\kappa_{\mathrm{exp}}(\mathbf{q}_t, \mathbf{k}_j)$ has an infinite-dimensional reproducing kernel Hilbert space (RKHS) and therefore cannot be separated into a finite inner product of $\mathbf{q}_t$ and $\mathbf{k}_j$. Evaluating the sum at step $t$ forces the query $\mathbf{q}_t$ to interact individually with every past key $\mathbf{k}_1, \dots, \mathbf{k}_t$ before multiplying by $\mathbf{v}_1, \dots, \mathbf{v}_t$.
+
+### Associative Fast Weight Formulation {#sec-ch04-fwp}
+
+Replacing $\kappa_{\mathrm{exp}}$ with any finite-dimensional positive kernel $\kappa(\mathbf{q}, \mathbf{k}) = \phi(\mathbf{q})^\top \phi(\mathbf{k})$, where $\phi : \mathbb{R}^{d_k} \to \mathbb{R}_+^{d_k}$ is a non-negative feature map (if the feature map expands dimension to $d_\phi \neq d_k$, we absorb $d_\phi$ into the effective key-state width $d_k$), allows matrix multiplication to be re-associated across time [@katharopoulos2020transformers].
+
+::: {#def-ch04-linear-attn}
+## Kernelized Linear Attention
+Let $\phi : \mathbb{R}^{d_k} \to \mathbb{R}_+^{d_k}$ be a feature map and initialize $\mathbf{S}_0 = \mathbf{0} \in \mathbb{R}^{d_v \times d_k}$ and $\mathbf{z}_0 = \mathbf{0} \in \mathbb{R}^{d_k}$. Causal kernelized linear attention evolves an associative matrix state $\mathbf{S}_t$ and normalizer vector $\mathbf{z}_t$ via
+$$
+\mathbf{S}_t = \mathbf{S}_{t-1} + \mathbf{v}_t \phi(\mathbf{k}_t)^\top, \qquad \mathbf{z}_t = \mathbf{z}_{t-1} + \phi(\mathbf{k}_t),
+$$ {#eq-ch04-linattn-rec}
+with normalized linear readout (original symbols $\mathbf{s}_i, \mathbf{z}_i, \phi(\mathbf{K}_i)$ in @katharopoulos2020transformers)
+$$
+\mathbf{o}_t = \frac{\mathbf{S}_t \phi(\mathbf{q}_t)}{\mathbf{z}_t^\top \phi(\mathbf{q}_t) + \varepsilon}, \qquad \varepsilon > 0.
+$$ {#eq-ch04-linattn-readout}
+:::
+
+Expanding the telescoping sums in @eq-ch04-linattn-rec confirms algebraic equivalence to @eq-ch04-softmax-kernel with $\kappa(\mathbf{q}, \mathbf{k}) = \phi(\mathbf{q})^\top \phi(\mathbf{k})$:
+$$
+\begin{aligned}
+\frac{\sum_{j=1}^{t} \left(\phi(\mathbf{q}_t)^\top \phi(\mathbf{k}_j)\right) \mathbf{v}_j}{\sum_{j=1}^{t} \phi(\mathbf{q}_t)^\top \phi(\mathbf{k}_j)}
+&= \frac{\left(\sum_{j=1}^{t} \mathbf{v}_j \phi(\mathbf{k}_j)^\top\right) \phi(\mathbf{q}_t)}{\left(\sum_{j=1}^{t} \phi(\mathbf{k}_j)\right)^\top \phi(\mathbf{q}_t)} \\
+&= \frac{\mathbf{S}_t \phi(\mathbf{q}_t)}{\mathbf{z}_t^\top \phi(\mathbf{q}_t)}.
+\end{aligned}
+$$ {#eq-ch04-associativity}
+For a full sequence stacked row-wise into $\mathbf{Q}, \mathbf{K} \in \mathbb{R}^{T \times d_k}$ and $\mathbf{V} \in \mathbb{R}^{T \times d_v}$ with causal mask $\mathbf{M} \in \{0, 1\}^{T \times T}$ ($M_{tj} = \mathbb{I}[t \ge j]$), the unnormalized output admits two exact views: a *parallel quadratic form*
+$$
+\widetilde{\mathbf{O}} = \left(\mathbf{M} \odot \left(\phi(\mathbf{Q}) \phi(\mathbf{K})^\top\right)\right) \mathbf{V} \in \mathbb{R}^{T \times d_v},
+$$ {#eq-ch04-linattn-parallel}
+requiring $O(T^2 (d_k + d_v))$ arithmetic operations, and the *recurrent linear form* in @eq-ch04-linattn-rec, requiring $O(T d_k d_v)$ operations and $O(d_k d_v)$ memory per head regardless of sequence length $T$. For streaming inference at step $t$, updating $\mathbf{S}_t$ and reading out $\mathbf{o}_t$ costs $O(d_k d_v)$ operations and reads $O(d_k d_v)$ bytes of state, independent of elapsed history.
+
+Dropping the explicit denominator $\mathbf{z}_t^\top \phi(\mathbf{q}_t)$ (or replacing it with post-readout layer normalization such as $\operatorname{RMSNorm}(\mathbf{S}_t \mathbf{q}_t)$) exposes an exact equivalence to **Fast Weight Programmers** (FWPs) [@schmidhuber1992learning; @schlag2021linear]. Under the FWP perspective, the projection matrices $(\mathbf{W}_q, \mathbf{W}_k, \mathbf{W}_v)$ constitute *slow weights* learned by outer-loop gradient descent over a corpus, whereas the recurrent matrix $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ constitutes a table of *fast weights* programmed online during a single forward pass by outer-product Hebbian updates $\Delta \mathbf{S}_t = \mathbf{v}_t \phi(\mathbf{k}_t)^\top$. Reading out $\mathbf{o}_t = \mathbf{S}_t \phi(\mathbf{q}_t)$ evaluates a dynamically synthesized linear associative memory $\mathbf{x} \mapsto \mathbf{S}_t \mathbf{x}$ at the current query. This equivalence explains both the appeal and the structural weakness of kernelized linear attention: every sequence-modeling failure of @eq-ch04-linattn-rec is a linear-algebraic property of Hebbian outer-product storage inside $\mathbb{R}^{d_v \times d_k}$.
+
+### Positive Random Feature Maps {#sec-ch04-feature-maps}
+
+Early linear-attention designs attempted to match softmax attention closely by selecting $\phi$ either as a simple elementwise non-negativity map or as a Monte Carlo estimator of $\kappa_{\mathrm{exp}}$. The deterministic map $\phi_{\mathrm{elu}}(\mathbf{x}) = \operatorname{elu}(\mathbf{x}) + 1$ [@katharopoulos2020transformers] guarantees strict positivity and unit gradient at the origin, but its inner product $\phi_{\mathrm{elu}}(\mathbf{q})^\top \phi_{\mathrm{elu}}(\mathbf{k})$ grows only linearly with positive alignment rather than exponentially, flattening the attention distribution relative to softmax.
+
+To approximate $\exp(\mathbf{q}^\top \mathbf{k})$ directly without bias, Random Feature Attention (RFA) [@peng2021rfa] applies Bochner's theorem to the Gaussian kernel factorization
+$$
+\exp(\mathbf{q}^\top \mathbf{k}) = \exp\left(\frac{\|\mathbf{q}\|_2^2 + \|\mathbf{k}\|_2^2}{2}\right) \exp\left(-\frac{\|\mathbf{q} - \mathbf{k}\|_2^2}{2}\right),
+$$ {#eq-ch04-bochner}
+approximating the radial factor with trigonometric features
+$$
+\phi_{\mathrm{trig}}(\mathbf{x}) = \frac{1}{\sqrt{m}} \left[\cos(\boldsymbol{\omega}_1^\top \mathbf{x}), \dots, \cos(\boldsymbol{\omega}_m^\top \mathbf{x}),\, \sin(\boldsymbol{\omega}_1^\top \mathbf{x}), \dots, \sin(\boldsymbol{\omega}_m^\top \mathbf{x})\right]^\top
+$$
+for $\boldsymbol{\omega}_r \sim \mathcal{N}(\mathbf{0}, \mathbf{I}_{d_k})$ after $L_2$-normalizing queries and keys. That construction resolves the kernel-mismatch defect of $\phi_{\mathrm{elu}}$, yet introduces a severe numerical instability: because $\cos(\boldsymbol{\omega}_r^\top (\mathbf{q} - \mathbf{k}))$ takes negative values, the estimated kernel $\phi_{\mathrm{trig}}(\mathbf{q}_t)^\top \phi_{\mathrm{trig}}(\mathbf{k}_j)$ is not guaranteed to be non-negative. When negative estimates accumulate in the denominator $\mathbf{z}_t^\top \phi_{\mathrm{trig}}(\mathbf{q}_t)$, the denominator can approach zero or flip sign, causing unbounded readout spikes and gradient divergence during training.
+
+Positive random feature maps (FAVOR+ / Performer) [@choromanski2021performer] eliminate negative weights by drawing random projections $\boldsymbol{\omega}_1, \dots, \boldsymbol{\omega}_m \sim \mathcal{N}(\mathbf{0}, \mathbf{I}_{d_k})$ (optionally orthogonalized in blocks to reduce variance) and defining
+$$
+\phi_{\mathrm{pos}}(\mathbf{x}) = \frac{1}{\sqrt{m}} \exp\left(-\frac{\|\mathbf{x}\|_2^2}{2}\right)
+\begin{bmatrix}
+\exp(\boldsymbol{\omega}_1^\top \mathbf{x}) & \cdots & \exp(\boldsymbol{\omega}_m^\top \mathbf{x})
+\end{bmatrix}^\top \in \mathbb{R}_+^m.
+$$ {#eq-ch04-favor}
+Because the moment-generating function of a standard Gaussian vector satisfies $\mathbb{E}[\exp(\boldsymbol{\omega}^\top \mathbf{a})] = \exp(\|\mathbf{a}\|_2^2 / 2)$, each component is strictly positive and yields an exact unbiased estimator of the exponential kernel.
+
+::: {#prp-ch04-favor-variance}
+## Exponential Variance of Positive Random Features
+For i.i.d. $\boldsymbol{\omega}_1, \dots, \boldsymbol{\omega}_m \sim \mathcal{N}(\mathbf{0}, \mathbf{I}_{d_k})$ and arbitrary $\mathbf{q}, \mathbf{k} \in \mathbb{R}^{d_k}$, the estimator $\hat{\kappa}_m(\mathbf{q}, \mathbf{k}) = \phi_{\mathrm{pos}}(\mathbf{q})^\top \phi_{\mathrm{pos}}(\mathbf{k})$ satisfies $\mathbb{E}[\hat{\kappa}_m(\mathbf{q}, \mathbf{k})] = \exp(\mathbf{q}^\top \mathbf{k})$ and exact relative variance
+$$
+\frac{\operatorname{Var}(\hat{\kappa}_m(\mathbf{q}, \mathbf{k}))}{\exp(2\mathbf{q}^\top \mathbf{k})} = \frac{1}{m}\left(\exp(\|\mathbf{q} + \mathbf{k}\|_2^2) - 1\right).
+$$ {#eq-ch04-favor-var}
+:::
+
+::: {.proof}
+Write $\hat{\kappa}_m(\mathbf{q}, \mathbf{k}) = \frac{1}{m} \sum_{r=1}^m Z_r$, where
+$$
+Z_r = \exp\left(-\frac{\|\mathbf{q}\|_2^2 + \|\mathbf{k}\|_2^2}{2} + \boldsymbol{\omega}_r^\top (\mathbf{q} + \mathbf{k})\right).
+$$
+Its first moment is
+$$
+\mathbb{E}[Z_r] = \exp\left(-\frac{\|\mathbf{q}\|_2^2 + \|\mathbf{k}\|_2^2}{2} + \frac{\|\mathbf{q} + \mathbf{k}\|_2^2}{2}\right) = \exp(\mathbf{q}^\top \mathbf{k}).
+$$
+Its second moment is
+$$
+\begin{aligned}
+\mathbb{E}[Z_r^2] &= \exp\left(-\|\mathbf{q}\|_2^2 - \|\mathbf{k}\|_2^2\right) \mathbb{E}\left[\exp\left(2\boldsymbol{\omega}_r^\top (\mathbf{q} + \mathbf{k})\right)\right] \\
+&= \exp\left(-\|\mathbf{q}\|_2^2 - \|\mathbf{k}\|_2^2 + 2\|\mathbf{q} + \mathbf{k}\|_2^2\right) \\
+&= \exp\left(\|\mathbf{q} + \mathbf{k}\|_2^2 + 2\mathbf{q}^\top \mathbf{k}\right).
+\end{aligned}
+$$
+Since $Z_1, \dots, Z_m$ are i.i.d., $\operatorname{Var}(\hat{\kappa}_m) = \frac{1}{m}(\mathbb{E}[Z_1^2] - \mathbb{E}[Z_1]^2)$, which after dividing by $\exp(2\mathbf{q}^\top \mathbf{k})$ gives @eq-ch04-favor-var.
+:::
+
+@prp-ch04-favor-variance isolates the exact trade-off and breakdown regime of positive random features. Softmax attention achieves sharp content-addressed retrieval by enlarging $\|\mathbf{q}\|_2$ and $\|\mathbf{k}\|_2$ so that a matching pair attains a high logit $s = \mathbf{q}^\top \mathbf{k} \gg 1$. When $\|\mathbf{q}\|_2 = \|\mathbf{k}\|_2 = \sqrt{s}$ and $\mathbf{q} = \mathbf{k}$, we have $\|\mathbf{q} + \mathbf{k}\|_2^2 = 4s$, so keeping the relative estimator variance bounded by a constant requires $m = \Omega(\exp(4s))$ random features — exponential in logit sharpness. Orthogonalizing blocks of $\boldsymbol{\omega}_r$ reduces the leading constant but leaves the $\exp(\|\mathbf{q}+\mathbf{k}\|_2^2)$ growth intact. Consequently, finite-width FAVOR+ states are confined to high-entropy, diffuse attention weights and degrade sharply whenever a continuous or discrete stream demands focused lookup of a sparse historical event.
+
+### Unbounded Accumulation and Saturation {#sec-ch04-saturation}
+
+Even with a numerically stable feature map, the additive recurrence $\mathbf{S}_t = \mathbf{S}_{t-1} + \mathbf{v}_t \phi(\mathbf{k}_t)^\top$ suffers from a deeper dynamical defect: its state transition operator is the identity $\mathbf{A}_t = \mathbf{I}_{d_k}$. Every historical write persists forever with weight $1$. On long sequences and non-stationary continuous streams (@sec-ch01-nonstationarity), this lack of forgetting induces three simultaneous pathologies: state norm divergence, linear-in-history recovery lag after regime shifts, and vanishing retrieval signal-to-noise ratio.
+
+::: {#prp-ch04-saturation}
+## Saturation and Regime Lag Under Unbounded Accumulation
+Consider the additive linear-attention recurrence @eq-ch04-linattn-rec with positive feature map $\phi : \mathbb{R}^{d_k} \to \mathbb{R}_+^{d_k}$ and stationary key feature distribution satisfying $\boldsymbol{\mu}_\phi = \mathbb{E}[\phi(\mathbf{k}_t)] \neq \mathbf{0}$ and $\mathbb{E}[\|\phi(\mathbf{k}_t)\|_2^2] = \sigma_\phi^2 < \infty$.
+
+1. *(State and normalizer growth)*: If $\{\mathbf{v}_t\}$ are independent zero-mean vectors with $\mathbb{E}[\|\mathbf{v}_t\|_2^2] = \sigma_v^2$ independent of keys, then $\mathbb{E}[\|\mathbf{S}_t\|_F^2] = t \sigma_v^2 \sigma_\phi^2$; if instead $\mathbb{E}[\mathbf{v}_t \phi(\mathbf{k}_t)^\top] = \mathbf{C} \neq \mathbf{0}$, then $\|\mathbb{E}[\mathbf{S}_t]\|_F = t \|\mathbf{C}\|_F$. In either case, for any query $\mathbf{q}$ with $c(\mathbf{q}) := \boldsymbol{\mu}_\phi^\top \phi(\mathbf{q}) > 0$, the denominator grows linearly: $t^{-1} \mathbf{z}_t^\top \phi(\mathbf{q}) \to c(\mathbf{q})$ almost surely as $t \to \infty$.
+2. *(Linear regime-shift lag)*: Suppose a non-stationary stream generates constant conditional targets $\mathbb{E}[\mathbf{v}_j \mid \mathbf{k}_j] = \mathbf{v}^{\mathrm{old}}$ for $1 \le j \le \tau$ and switches abruptly at time $\tau$ to $\mathbb{E}[\mathbf{v}_j \mid \mathbf{k}_j] = \mathbf{v}^{\mathrm{new}} \neq \mathbf{v}^{\mathrm{old}}$ for $j > \tau$, with identical key marginals before and after $\tau$. Let $\Delta t = t - \tau$ denote steps elapsed after the switch. Then the ratio of expected numerator to expected denominator satisfies
+$$
+\frac{\mathbb{E}[\mathbf{S}_{\tau + \Delta t} \phi(\mathbf{q})]}{\mathbb{E}[\mathbf{z}_{\tau + \Delta t}^\top \phi(\mathbf{q})]} = \frac{\tau}{\tau + \Delta t} \mathbf{v}^{\mathrm{old}} + \frac{\Delta t}{\tau + \Delta t} \mathbf{v}^{\mathrm{new}}.
+$$ {#eq-ch04-regime-lag}
+Reducing the obsolete-regime weight below $\delta \in (0, 1)$ requires $\Delta t \ge \frac{1 - \delta}{\delta} \tau$ post-shift observations.
+:::
+
+::: {.proof}
+For part (1), expand the Frobenius norm of $\mathbf{S}_t = \sum_{j=1}^t \mathbf{v}_j \phi(\mathbf{k}_j)^\top$:
+$$
+\begin{aligned}
+\mathbb{E}\left[\|\mathbf{S}_t\|_F^2\right]
+&= \sum_{j=1}^{t} \mathbb{E}\left[\|\mathbf{v}_j\|_2^2 \|\phi(\mathbf{k}_j)\|_2^2\right] \\
+&\quad {} + \sum_{i \neq j} \mathbb{E}\left[(\mathbf{v}_i^\top \mathbf{v}_j)(\phi(\mathbf{k}_i)^\top \phi(\mathbf{k}_j))\right].
+\end{aligned}
+$$
+When $\{\mathbf{v}_j\}$ are independent zero-mean and independent of keys, every cross-term vanishes and $\mathbb{E}[\|\mathbf{S}_t\|_F^2] = t \sigma_v^2 \sigma_\phi^2$. When $\mathbb{E}[\mathbf{v}_j \phi(\mathbf{k}_j)^\top] = \mathbf{C}$, linearity of expectation gives $\mathbb{E}[\mathbf{S}_t] = t \mathbf{C}$, so $\|\mathbb{E}[\mathbf{S}_t]\|_F = t \|\mathbf{C}\|_F$. By the strong law of large numbers, $t^{-1} \mathbf{z}_t^\top \phi(\mathbf{q}) = t^{-1} \sum_{j=1}^t \phi(\mathbf{k}_j)^\top \phi(\mathbf{q}) \to \boldsymbol{\mu}_\phi^\top \phi(\mathbf{q}) = c(\mathbf{q})$ almost surely.
+
+For part (2), conditioning on $\mathbf{k}_j$ inside the numerator sum gives
+$$
+\begin{aligned}
+\mathbb{E}\left[\mathbf{S}_{\tau + \Delta t} \phi(\mathbf{q})\right]
+&= \sum_{j=1}^{\tau} \mathbf{v}^{\mathrm{old}} \mathbb{E}\left[\phi(\mathbf{k}_j)^\top \phi(\mathbf{q})\right] \\
+&\quad {} + \sum_{j=\tau+1}^{\tau + \Delta t} \mathbf{v}^{\mathrm{new}} \mathbb{E}\left[\phi(\mathbf{k}_j)^\top \phi(\mathbf{q})\right] \\
+&= \tau c(\mathbf{q}) \mathbf{v}^{\mathrm{old}} + \Delta t \, c(\mathbf{q}) \mathbf{v}^{\mathrm{new}},
+\end{aligned}
+$$
+while $\mathbb{E}[\mathbf{z}_{\tau + \Delta t}^\top \phi(\mathbf{q})] = (\tau + \Delta t) c(\mathbf{q})$. Canceling $c(\mathbf{q}) > 0$ yields @eq-ch04-regime-lag. Solving $\frac{\tau}{\tau + \Delta t} \le \delta$ gives $\Delta t \ge \frac{1 - \delta}{\delta} \tau$.
+:::
+
+@prp-ch04-saturation exposes a structural failure that cannot be repaired by choosing a better kernel $\phi$. The longer a streaming model has run prior to a regime switch at $\tau$, the slower an unbounded accumulator adapts: after $\tau = 10^4$ steps, attenuating obsolete memory to $\delta = 0.05$ requires $\Delta t \ge 1.9 \times 10^5$ post-shift observations. Equally damaging in low-precision accelerator arithmetic (FP16 and BF16), the monotonic growth of $\|\mathbf{S}_t\|_F$ and $\mathbf{z}_t$ gradually exhausts mantissa dynamic range, causing new updates $\mathbf{v}_t \phi(\mathbf{k}_t)^\top$ to vanish under floating-point rounding once $\|\mathbf{S}_{t-1}\|_F$ exceeds the update scale by $2^8$ (BF16) or $2^{11}$ (FP16). Finally, explicit denominator normalization $\mathbf{S}_t \phi(\mathbf{q}_t) / (\mathbf{z}_t^\top \phi(\mathbf{q}_t) + \varepsilon)$ introduces unstable gradients whenever $\mathbf{z}_t^\top \phi(\mathbf{q}_t)$ fluctuates near zero under rare queries. For these reasons, modern linear-time sequence operators introduce explicit forgetting dynamics directly into the state transition and replace denominator division with bounded readout normalization such as per-head $\operatorname{RMSNorm}$.
+
+## Decay and Gated Transitions {#sec-ch04-gating}
+
+To prevent unbounded accumulation while preserving $O(T d_k d_v)$ complexity, every modern linear-time recurrence replaces the identity transition in @eq-ch04-linattn-rec with a contractive forgetting operator acting on $\mathbf{S}_{t-1}$. Across dozens of seemingly distinct architectures, the resulting dynamics collapse into a single canonical matrix-state equation:
+$$
+\mathbf{S}_t = \mathbf{G}_t \odot \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top, \qquad \mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t,
+$$ {#eq-ch04-canonical-hadamard}
+where $\mathbf{G}_t \in [0, 1]^{d_v \times d_k}$ is an elementwise Hadamard decay matrix (or, whenever decay acts purely on the key coordinates so $\mathbf{G}_t = \mathbf{1}_{d_v}\boldsymbol{\alpha}_t^\top$, an equivalent right-multiplying transition matrix $\mathbf{A}_t \in \mathbb{R}^{d_k \times d_k}$ yielding $\mathbf{S}_t = \mathbf{S}_{t-1}\mathbf{A}_t + \mathbf{v}_t \mathbf{k}_t^\top$). @fig-ch04-matrix-state diagrams this unified recurrence with explicit batch, head, key, and value tensor dimensions, highlighting the three loci where architectural variants enter: the forgetting gate ($\mathbf{G}_t$ or $\mathbf{A}_t$), write-side modulation ($\mathbf{k}_t$ or slot weights $\boldsymbol{\pi}_t$), and readout stabilization.
+
+![Canonical matrix-state recurrence mapping an input embedding $\mathbf{u}_t$ through parallel projections and a forgetting operator $\mathbf{G}_t \odot \mathbf{S}_{t-1}$ (equivalently $\mathbf{S}_{t-1}\mathbf{A}_t$) into the updated associative state $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ and readout $\mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t$. Edge annotations indicate tensor shapes across batch $B$, heads $n_h$, key width $d_k$, and value width $d_v$.](../figures/ch04/fig04_01_matrix_state_recurrence){#fig-ch04-matrix-state width="96%"}
+
+Rather than cataloging models chronologically, we organize the space of linear recurrences by the **algebraic structure of the forgetting operator**, moving strictly in order of increasing selectivity and degrees of freedom per step.
+
+### Fixed Scalar Exponential Decay {#sec-ch04-fixed-decay}
+
+The simplest contractive transition multiplies the entire previous state by a fixed, head-specific scalar $\gamma \in (0, 1)$, setting $\mathbf{A}_t = \gamma \mathbf{I}_{d_k}$ ($\mathbf{G}_t = \gamma \mathbf{1}_{d_v}\mathbf{1}_{d_k}^\top$):
+$$
+\mathbf{S}_t = \gamma \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top, \qquad \mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t.
+$$ {#eq-ch04-retnet}
+This operator forms the core of the Retentive Network (RetNet) [@sun2023retnet] (original notation $\mathbf{S}_n = \gamma \mathbf{S}_{n-1} + \mathbf{K}_n^\top \mathbf{V}_n$ in transposed layout, augmented with relative phase rotations $\mathbf{q}_t \mapsto \mathbf{R}_t \mathbf{q}_t$ and $\mathbf{k}_t \mapsto \mathbf{R}_t \mathbf{k}_t$ analogous to RoPE [@su2024roformer], and stabilized by head-wise GroupNorm rather than a $\mathbf{z}_t^\top \mathbf{q}_t$ denominator). Unrolling @eq-ch04-retnet from $\mathbf{S}_0 = \mathbf{0}$ yields $\mathbf{S}_t = \sum_{j=1}^t \gamma^{t-j} \mathbf{v}_j \mathbf{k}_j^\top$ and the exact parallel matrix representation
+$$
+\mathbf{O} = \left(\mathbf{D}_\gamma \odot \left(\mathbf{Q}\mathbf{K}^\top\right)\right)\mathbf{V}, \qquad (\mathbf{D}_\gamma)_{tj} = \gamma^{t-j} \mathbb{I}[t \ge j].
+$$ {#eq-ch04-retnet-parallel}
+
+Fixed scalar decay directly resolves both defects of @prp-ch04-saturation. If every outer-product write satisfies $\|\mathbf{v}_t \mathbf{k}_t^\top\|_F \le C$, then the triangle inequality bounds the state norm uniformly across all $t \ge 1$:
+$$
+\|\mathbf{S}_t\|_F \le \sum_{j=1}^{t} \gamma^{t-j} \|\mathbf{v}_j \mathbf{k}_j^\top\|_F \le \frac{C}{1 - \gamma}.
+$$ {#eq-ch04-fixed-bound}
+Under the abrupt regime switch of @prp-ch04-saturation, obsolete-regime mass decays as $\gamma^{\Delta t}$ independently of the pre-shift elapsed duration $\tau$; reducing obsolete bias below $\delta$ takes only $\Delta t = \lceil \log(\delta) / \log(\gamma) \rceil$ steps. Assigning distinct fixed decays $\gamma_h = 1 - 2^{-5 - h}$ across heads $h = 1, \dots, n_h$ creates a bank of multi-scale exponential filters whose effective time constants $\tau_h = (1 - \gamma_h)^{-1}$ span orders of magnitude.
+
+The exact cost of this simplicity is **data-independent temporal rigidity**. Because $\gamma$ is a static parameter, @eq-ch04-retnet implements a linear time-invariant (LTI) exponential filter along the sequence axis. A head with small $\gamma$ cannot retain an important early prompt or structural anchor across a long quiet stretch without losing it at rate $\gamma^{\Delta t}$, whereas a head with $\gamma$ close to $1$ cannot flush quickly when an abrupt regime break invalidates past context. In non-stationary continuous streams where volatility bursts and calm stretches arrive at irregular intervals, fixed $\gamma$ forces every event to decay on the same rigid clock regardless of content or surprise.
+
+### Data Dependent Scalar Gating {#sec-ch04-scalar-gating}
+
+Replacing the static constant $\gamma$ with a content-dependent scalar gate $\alpha_t = \sigma(\mathbf{w}_\alpha^\top \mathbf{u}_t + b_\alpha) \in (0, 1)$ yields an input-modulated isotropic transition $\mathbf{A}_t = \alpha_t \mathbf{I}_{d_k}$. Two distinct write conventions appear in the literature.
+
+The first convention, introduced in Gated Random Feature Attention (Gated RFA) [@peng2021rfa] (original scalar gate $g_t$), enforces a convex combination between old memory and the incoming write:
+$$
+\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1} + (1 - \alpha_t) \mathbf{v}_t \phi(\mathbf{k}_t)^\top, \qquad \mathbf{z}_t = \alpha_t \mathbf{z}_{t-1} + (1 - \alpha_t) \phi(\mathbf{k}_t).
+$$ {#eq-ch04-gated-rfa}
+The second convention decouples the write weight from the decay gate, writing directly with unit (or separately gated) input scaling:
+$$
+\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top, \qquad \mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t,
+$$ {#eq-ch04-scalar-ssd}
+which is identical in state structure to the scalar-decay Structured State Space Duality (SSD) layer of Mamba-2 [@dao2024mamba2] under $\alpha_t = \exp(-\Delta_t a)$ (@sec-ch05-ssd).
+
+Both scalar-gated variants unroll into a $1$-semiseparable lower-triangular decay matrix $\mathbf{L} \in \mathbb{R}^{T \times T}$ whose entries are cumulative products of the scalar gates:
+$$
+L_{tj} = \begin{cases} \prod_{s=j+1}^{t} \alpha_s & \text{if } t \ge j, \\ 0 & \text{if } t < j, \end{cases}
+\qquad
+\mathbf{O} = \left(\mathbf{L} \odot \left(\mathbf{Q}\mathbf{K}^\top\right)\right)\mathbf{V},
+$$ {#eq-ch04-scalar-parallel}
+where for @eq-ch04-gated-rfa the write factor $(1 - \alpha_j)$ is absorbed into $\tilde{\mathbf{k}}_j = (1 - \alpha_j)\phi(\mathbf{k}_j)$ and the output is divided by the corresponding normalizer. Defining the cumulative log-decay $c_t = \sum_{s=1}^t \log \alpha_s \le 0$ exposes the rank-1 ratio factorization $L_{tj} = \exp(c_t - c_j)$ for $t \ge j$, enabling $O(T)$ chunkwise matrix-multiplication parallelism without materializing the full $T \times T$ matrix (@sec-ch09-chunk-dual).
+
+Data-dependent scalar gating resolves the static-horizon defect of fixed decay: when a stream crosses a sharp structural break, the gate can emit $\alpha_t \approx 0$ to flush stale history within a single step; during uninformative noise or quiet intervals, it can emit $\alpha_t \approx 1$ to hold prior associations intact indefinitely. Yet this mechanism introduces two sharp trade-offs. First, in the convex update @eq-ch04-gated-rfa, retention and insertion are strictly coupled: setting $\alpha_t \to 1$ to preserve long-term context forces $(1 - \alpha_t) \to 0$, preventing the state from inserting a new association while keeping prior ones. Decoupling the write in @eq-ch04-scalar-ssd removes write-retention coupling at the expense of losing automatic convex-hull norm invariance (if $\alpha_t \approx 1$ persists across many large writes, $\|\mathbf{S}_t\|_F$ grows linearly until $\alpha_t$ drops). Second, and far more fundamental, $\mathbf{A}_t = \alpha_t \mathbf{I}_{d_k}$ acts **isotropically** across all $d_k$ key dimensions. A single scalar gate can only perform a global head-wide reset: flushing one obsolete fact stored inside $\mathbf{S}_{t-1}$ multiplies every unrelated association in that head by the exact same factor $\alpha_t$.
+
+### Bounded Slot Memory Control {#sec-ch04-slot-control}
+
+Both fixed and dynamic scalar decay compress all past keys directly into a $d_k$-dimensional linear readout space, inheriting the flat-kernel limitations of linear dot products. Attention with Bounded-Memory Control (ABC) [@peng2022abc] (original notation $\widetilde{\mathbf{V}}_t, \widetilde{\mathbf{K}}_t$ for memory matrices and $\boldsymbol{\alpha}_t$ for slot weights) instead decouples memory capacity from $d_k$ by maintaining $M \ll T$ explicit memory slots. At each step $t$, a learned router emits non-negative slot allocation weights $\boldsymbol{\pi}_t \in \mathbb{R}_+^M$ (either simplex-normalized $\boldsymbol{\pi}_t = \operatorname{softmax}(\mathbf{W}_\pi \mathbf{u}_t)$ or positive exponential weights) and updates paired value and key slot matrices via outer-product accumulation:
+$$
+\mathbf{S}_t = \mathbf{S}_{t-1} + \mathbf{v}_t \boldsymbol{\pi}_t^\top \in \mathbb{R}^{d_v \times M},
+\qquad
+\mathbf{Z}_t = \mathbf{Z}_{t-1} + \mathbf{k}_t \boldsymbol{\pi}_t^\top \in \mathbb{R}^{d_k \times M},
+$$ {#eq-ch04-abc-state}
+optionally incorporating per-slot forgetting $\mathbf{S}_t = \mathbf{S}_{t-1}\operatorname{diag}(\boldsymbol{\alpha}_t) + \mathbf{v}_t \boldsymbol{\pi}_t^\top$ and $\mathbf{Z}_t = \mathbf{Z}_{t-1}\operatorname{diag}(\boldsymbol{\alpha}_t) + \mathbf{k}_t \boldsymbol{\pi}_t^\top$ with $\boldsymbol{\alpha}_t \in (0, 1)^M$. Readout then applies **exact softmax attention** over the $M$ compressed slot centroids rather than linear readout:
+$$
+\mathbf{o}_t = \mathbf{S}_t \operatorname{softmax}\left(\frac{\mathbf{Z}_t^\top \mathbf{q}_t}{\sqrt{d_k}}\right) \in \mathbb{R}^{d_v}.
+$$ {#eq-ch04-abc-readout}
+
+@eq-ch04-abc-state fits directly inside our canonical outer-product recurrence with slot vectors $\boldsymbol{\pi}_t \in \mathbb{R}^M$ playing the role of keys during writing, while @eq-ch04-abc-readout restores sharp, low-entropy exponential retrieval across the $M$ slots without incurring the exponential Monte Carlo variance of @prp-ch04-favor-variance. The price of restoring nonlinear softmax readout over an evolving key bank $\mathbf{Z}_t$ is twofold. First, because slot keys $\mathbf{Z}_t$ are themselves additive sums of historical keys routed to the same slot, whenever more than $M$ distinct regimes or entities occupy the stream, multiple unrelated keys collide into a single slot centroid, blurring both the slot key and its bound value. Second, and decisive for large-scale training systems, @eq-ch04-abc-readout **destroys the parallel associative matrix form**: because $\operatorname{softmax}(\mathbf{Z}_t^\top \mathbf{q}_t / \sqrt{d_k})$ depends nonlinearly on the time-varying matrix $\mathbf{Z}_t$, the sequence output $\mathbf{O}$ cannot be written as $(\mathbf{M} \odot (\mathbf{Q}\mathbf{K}^\top))\mathbf{V}$ or computed via Tensor-Core-saturated chunkwise matrix multiplications (@sec-ch09-chunk-dual). Training ABC therefore requires materializing all intermediate slot states $\mathbf{Z}_{1:T}$ across time (costing $O(T M (d_k + d_v))$ activation memory) or recomputing recurrent scans during backpropagation.
+
+### Coordinate Wise Vector Gating {#sec-ch04-diagonal-gating}
+
+To achieve fine-grained forgetting selectivity without surrendering linear readout and parallel chunkwise structure, one replaces the isotropic scalar $\alpha_t \mathbf{I}_{d_k}$ with a data-dependent **diagonal** transition matrix $\mathbf{A}_t = \operatorname{diag}(\boldsymbol{\alpha}_t)$, where $\boldsymbol{\alpha}_t \in (0, 1)^{d_k}$ assigns an independent decay rate to each key coordinate:
+$$
+\mathbf{S}_t = \mathbf{S}_{t-1} \operatorname{diag}(\boldsymbol{\alpha}_t) + \mathbf{v}_t \mathbf{k}_t^\top, \qquad \mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t.
+$$ {#eq-ch04-diag-update}
+More generally, applying an outer-product Hadamard gate $\mathbf{G}_t = \boldsymbol{\gamma}_t \boldsymbol{\alpha}_t^\top \in (0, 1)^{d_v \times d_k}$ with both value-axis decay $\boldsymbol{\gamma}_t \in (0, 1)^{d_v}$ and key-axis decay $\boldsymbol{\alpha}_t \in (0, 1)^{d_k}$ yields the bilateral diagonal transition
+$$
+\begin{aligned}
+\mathbf{S}_t &= \left(\boldsymbol{\gamma}_t \boldsymbol{\alpha}_t^\top\right) \odot \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top \\
+&= \operatorname{diag}(\boldsymbol{\gamma}_t)\, \mathbf{S}_{t-1}\, \operatorname{diag}(\boldsymbol{\alpha}_t) + \mathbf{v}_t \mathbf{k}_t^\top.
+\end{aligned}
+$$ {#eq-ch04-hadamard-update}
+In vectorized channel form, the selective state-space update of Mamba-1 (S6) [@gu2024mamba] (@sec-ch05-mamba1) also lands inside @eq-ch04-hadamard-update with a general elementwise matrix $\mathbf{G}_t \in (0, 1)^{d_v \times d_k}$ whose entries vary across both value channels and state dimensions.
+
+Three widely deployed linear-recurrence architectures specialize @eq-ch04-diag-update through distinct gate parameterizations and write constraints:
+
+1. **Key-gated linear attention (GLA)** [@yang2024gla] (original gate $\mathbf{G}_t = \boldsymbol{\beta}_t \boldsymbol{\alpha}_t^\top$, typically simplified to $\boldsymbol{\beta}_t = \mathbf{1}_{d_v}$): adopts @eq-ch04-diag-update directly with a low-rank projection $\boldsymbol{\alpha}_t = \sigma((\mathbf{W}_2 \mathbf{W}_1 \mathbf{u}_t + \mathbf{b}) / \tau) \in (0, 1)^{d_k}$. The temperature divisor $\tau > 1$ (e.g., $\tau = 16$) biases pre-activations toward the linear region of the sigmoid and slows decay saturation, enabling long-range retention alongside per-coordinate resets. Unrolling @eq-ch04-diag-update produces the coordinate-weighted parallel readout
+$$
+\mathbf{o}_t = \sum_{j=1}^{t} \left(\mathbf{q}_t^\top \operatorname{diag}\left(\prod_{s=j+1}^{t} \boldsymbol{\alpha}_s\right) \mathbf{k}_j\right) \mathbf{v}_j.
+$$ {#eq-ch04-diag-parallel}
+Defining cumulative key-coordinate log-decays $\mathbf{c}_t = \sum_{s=1}^{t} \log \boldsymbol{\alpha}_s \in \mathbb{R}^{d_k}$ allows factoring $\prod_{s=j+1}^{t} \boldsymbol{\alpha}_s = \exp(\mathbf{c}_t - \mathbf{c}_j)$, which rewrites the inner product inside @eq-ch04-diag-parallel as $(\mathbf{q}_t \odot \exp(\mathbf{c}_t))^\top (\mathbf{k}_j \odot \exp(-\mathbf{c}_j))$ within numerically bounded chunks (@sec-ch09-chunk-dual).
+
+2. **State-expanded gated linear RNNs (HGRN2)** [@qin2024hgrn2] (original forget vector $\mathbf{f}_t$ and state $\mathbf{H}_t$): eliminate the separate key projection by tying the write key to the complement of the diagonal forget gate, setting $\mathbf{k}_t = \mathbf{1}_{d_k} - \boldsymbol{\alpha}_t$:
+$$
+\mathbf{S}_t = \mathbf{S}_{t-1} \operatorname{diag}(\boldsymbol{\alpha}_t) + \mathbf{v}_t (\mathbf{1}_{d_k} - \boldsymbol{\alpha}_t)^\top.
+$$ {#eq-ch04-hgrn2}
+This parameterization expands a $d$-dimensional vector gated RNN into a $d_v \times d_k$ matrix-state operator without adding key-projection parameters, and enforces a coordinate-wise convex moving average along every column of $\mathbf{S}_t$.
+
+3. **Matrix-state dynamic recurrences (RWKV-5 and RWKV-6)** [@peng2023rwkv; @peng2024eagle] (original symbols $\mathbf{r}_t$ for query/receptance, $\mathbf{w}_t$ for log-decay, and $\mathbf{u}$ for the in-context bonus): whereas RWKV-4 maintained only a scalar state per channel ($d_k = 1$, giving $d$ state entries in total), RWKV-5 (*Eagle*) expanded the state to multi-head matrices $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ with static per-head decay $\gamma_h$, and RWKV-6 (*Finch*) promoted the transition to data-dependent coordinate-wise exponential decay $\boldsymbol{\alpha}_t = \exp(-\exp(\mathbf{w}_t))$ driven by linear interpolation between $\mathbf{u}_t$ and $\mathbf{u}_{t-1}$ (token shift), paired with a direct current-step residual bonus $\boldsymbol{\rho} \in \mathbb{R}^{d_k}$ at readout:
+$$
+\mathbf{S}_t = \mathbf{S}_{t-1}\operatorname{diag}(\boldsymbol{\alpha}_t) + \mathbf{v}_t \mathbf{k}_t^\top,
+\qquad
+\mathbf{o}_t = \left(\mathbf{S}_{t-1} + \mathbf{v}_t (\boldsymbol{\rho} \odot \mathbf{k}_t)^\top\right) \mathbf{q}_t.
+$$ {#eq-ch04-rwkv6}
+
+@fig-ch04-decay-hierarchy summarizes this four-stage algebraic progression across right-acting transition matrices $\mathbf{A}_t \in \mathbb{R}^{d_k \times d_k}$.
+
+![Hierarchy of diagonal transition operators $\mathbf{A}_t \in \mathbb{R}^{d_k \times d_k}$ in $\mathbf{S}_t = \mathbf{S}_{t-1}\mathbf{A}_t + \mathbf{v}_t \mathbf{k}_t^\top$, progressing from identity accumulation to data-dependent coordinate-wise decay. Although gate degrees of freedom grow from $0$ to $d_k$, all four operators remain diagonal with strictly non-negative eigenvalues $0 \le \lambda \le 1$ and zero off-diagonal key coupling.](../figures/ch04/fig04_02_decay_operator_hierarchy){#fig-ch04-decay-hierarchy width="98%"}
+
+Coordinate-wise vector gating resolves the global-reset defect of scalar gating: a single head can hold persistent state coordinates ($\alpha_{t,r} \approx 1$) while simultaneously resetting fast-moving coordinates ($\alpha_{t,r} \approx 0$). Yet this added selectivity carries three measurable costs and failure regimes:
+
+- *Accelerator throughput and numerical range*: Scalar decay produces a single $T \times T$ scalar mask $\mathbf{L}$ in @eq-ch04-scalar-parallel, whereas diagonal decay requires $d_k$ distinct cumulative products $\exp(\mathbf{c}_t - \mathbf{c}_j)$. Over long chunks, naive global rescaling $\exp(\mathbf{c}_t)$ and $\exp(-\mathbf{c}_j)$ underflows or overflows in FP16/BF16, forcing chunk-local anchoring and secondary intra-chunk masking that reduce peak Tensor-Core utilization relative to scalar-decay SSD (@sec-ch05-hierarchy; @sec-ch09-chunk-dual).
+- *Write-retention coupling in tied variants*: Setting $\mathbf{k}_t = \mathbf{1}_{d_k} - \boldsymbol{\alpha}_t$ in @eq-ch04-hgrn2 re-introduces the coupled-gate defect of @eq-ch04-gated-rfa at the coordinate level: any coordinate maintaining long retention ($\alpha_{t,r} \approx 1$) necessarily receives vanishing write amplitude $1 - \alpha_{t,r} \approx 0$, impeding rapid writing of long-lived facts.
+- *Basis rigidity and non-negative spectrum*: Every matrix in @fig-ch04-decay-hierarchy is diagonal in the fixed standard coordinate basis $\{\mathbf{e}_1, \dots, \mathbf{e}_{d_k}\}$ with eigenvalues confined to $[0, 1]$. As proven in @sec-ch04-erasure, this precludes selective erasure along arbitrary non-axis-aligned keys and prevents oscillatory or sign-flipping state updates required for finite-state tracking (@sec-ch06-state-tracking).
+
+### Unified Matrix State Taxonomy {#sec-ch04-taxonomy}
+
+@tbl-ch04-taxonomy maps every additive and gated linear recurrence developed in this section into the single canonical notation of this monograph, exposing exact structural trade-offs in state footprint, transition degrees of freedom, and parallelizability.
+
+| Operator Class (Exemplars) | Canonical State Update | State / Head | Transition | Parallel Form |
+|------------------|------------------------|------------|--------------|--------------------|
+| Unbounded Kernel Attn [@katharopoulos2020transformers; @choromanski2021performer] | $\mathbf{S}_t = \mathbf{S}_{t-1} + \mathbf{v}_t \phi(\mathbf{k}_t)^\top$ | $d_v d_k + d_k$ | $\mathbf{I}_{d_k}$ | $(\mathbf{M} \odot \phi(\mathbf{Q})\phi(\mathbf{K})^\top)\mathbf{V}$ |
+| Fixed Scalar Decay (RetNet [@sun2023retnet]) | $\mathbf{S}_t = \gamma \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$ | $d_v d_k$ | $\gamma \mathbf{I}_{d_k}$ | $(\mathbf{D}_\gamma \odot \mathbf{Q}\mathbf{K}^\top)\mathbf{V}$ |
+| Dynamic Scalar Convex (Gated RFA [@peng2021rfa]) | $\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1} + (1-\alpha_t)\mathbf{v}_t \phi(\mathbf{k}_t)^\top$ | $d_v d_k + d_k$ | $\alpha_t \mathbf{I}_{d_k}$ | $(\mathbf{L} \odot \phi(\mathbf{Q})\widetilde{\mathbf{K}}^\top)\mathbf{V}$ |
+| Dynamic Scalar Additive (Mamba-2 SSD [@dao2024mamba2]) | $\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$ | $d_v d_k$ | $\alpha_t \mathbf{I}_{d_k}$ | $(\mathbf{L} \odot \mathbf{Q}\mathbf{K}^\top)\mathbf{V}$ |
+| Bounded-Slot Control (ABC [@peng2022abc]) | $\mathbf{S}_t = \mathbf{S}_{t-1} + \mathbf{v}_t \boldsymbol{\pi}_t^\top$, $\mathbf{Z}_t = \mathbf{Z}_{t-1} + \mathbf{k}_t \boldsymbol{\pi}_t^\top$ | $(d_v + d_k)M$ | $\boldsymbol{\pi}_t \in \Delta^{M-1}$ | None (slot softmax) |
+| Key-Diagonal Decay (GLA [@yang2024gla]; RWKV-6 [@peng2024eagle]) | $\mathbf{S}_t = \mathbf{S}_{t-1}\operatorname{diag}(\boldsymbol{\alpha}_t) + \mathbf{v}_t \mathbf{k}_t^\top$ | $d_v d_k$ | $\operatorname{diag}(\boldsymbol{\alpha}_t)$ | Chunk-scaled $(\mathbf{M} \odot \widetilde{\mathbf{Q}}\widetilde{\mathbf{K}}^\top)\mathbf{V}$ |
+| Coupled State Expansion (HGRN2 [@qin2024hgrn2]) | $\mathbf{S}_t = \mathbf{S}_{t-1}\operatorname{diag}(\boldsymbol{\alpha}_t) + \mathbf{v}_t(\mathbf{1}-\boldsymbol{\alpha}_t)^\top$ | $d_v d_k$ | $\operatorname{diag}(\boldsymbol{\alpha}_t)$ | Chunk-scaled $(\mathbf{M} \odot \widetilde{\mathbf{Q}}\widetilde{\mathbf{K}}^\top)\mathbf{V}$ |
+| Rank-1 Hadamard Gate (Full GLA [@yang2024gla]; S6 [@gu2024mamba]) | $\mathbf{S}_t = (\boldsymbol{\gamma}_t \boldsymbol{\alpha}_t^\top)\odot \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$ | $d_v d_k$ | $\boldsymbol{\gamma}_t \boldsymbol{\alpha}_t^\top$ | Scan / doubly-scaled |
+
+: Canonical linear-recurrence taxonomy unifying kernelized attention, fixed and dynamic scalar decay, bounded-slot control, and coordinate-wise diagonal gating into one state equation ($\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$, $\mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t$). {#tbl-ch04-taxonomy}
+
+Because every operator in @tbl-ch04-taxonomy except ABC shares the same bilinear outer-product write and linear matrix-vector readout, streaming inference across the entire family reduces to a single unified tensor contraction kernel:
+
+```python
+def canonical_linear_recurrence_step(
+    S_prev,   # [B, n_h, d_v, d_k]  previous matrix state
+    q_t,      # [B, n_h, d_k]       query vector
+    k_t,      # [B, n_h, d_k]       key (or feature-mapped key)
+    v_t,      # [B, n_h, d_v]       value vector
+    alpha_t,  # [B, n_h, 1] or [B, n_h, d_k]  scalar or key-diagonal decay
+    gamma_t=None,  # optional [B, n_h, d_v]   value-axis decay (Hadamard)
+    write_scale=None,  # optional [B, n_h, 1] e.g. (1 - alpha_t) for convex RFA
+):
+    # 1. Apply forgetting operator: G_t * S_{t-1}
+    if gamma_t is not None:
+        # Bilateral Hadamard decay: [B, n_h, d_v, 1] * [B, n_h, 1, d_k]
+        S_decayed = S_prev * (gamma_t.unsqueeze(-1) * alpha_t.unsqueeze(-2))
+    else:
+        # Scalar (broadcasted) or key-diagonal right multiplication
+        S_decayed = S_prev * alpha_t.unsqueeze(-2)  # [B, n_h, d_v, d_k]
+
+    # 2. Additive rank-1 outer-product write: v_t k_t^T
+    if write_scale is not None:
+        k_t = k_t * write_scale
+    write = torch.einsum("bhv,bhk->bhvk", v_t, k_t)  # [B, n_h, d_v, d_k]
+    S_t = S_decayed + write
+
+    # 3. Linear readout: o_t = S_t q_t
+    o_t = torch.einsum("bhvk,bhk->bhv", S_t, q_t)  # [B, n_h, d_v]
+    return o_t, S_t
+```
+
+Two operational consequences follow directly from this kernel. First, step-by-step decoding performs $O(B n_h d_v d_k)$ floating-point operations while reading and writing $O(B n_h d_v d_k)$ state elements — an arithmetic intensity of $\Theta(1)$ FLOPs per byte that is memory-bandwidth bound at small batch sizes but strictly independent of sequence length $T$. Second, during parallel training over long contexts $T$, running the loop sequentially forfeits GPU parallelism, whereas prefix scans [@blelloch1990prefix] remain memory-bound at the same $\Theta(1)$ intensity; unlocking Tensor-Core throughput requires the chunkwise dual algorithms derived in @sec-ch09-chunk-dual.
+
+## Associative Recall Capacity {#sec-ch04-capacity}
+
+Adding forgetting gates solves unbounded norm divergence and static horizons, yet leaves untouched a deeper algebraic ceiling shared by every additive outer-product recurrence in @tbl-ch04-taxonomy: the finite dimension $d_k$ of the key subspace in which associations are linearly superimposed [@schlag2021linear; @arora2024zoology]. Consider a memory matrix $\mathbf{S} \in \mathbb{R}^{d_v \times d_k}$ that has stored $K$ key-value associations $\{(\mathbf{k}_i, \mathbf{v}_i)\}_{i=1}^{K}$ via unweighted additive writes (the cleanest upper bound before decay distortion):
+$$
+\mathbf{S} = \sum_{i=1}^{K} \mathbf{v}_i \mathbf{k}_i^\top = \mathbf{V}^\top \mathbf{K},
+$$ {#eq-ch04-additive-memory}
+where row $i$ of $\mathbf{K} \in \mathbb{R}^{K \times d_k}$ is a unit-norm key $\mathbf{k}_i^\top$ ($\|\mathbf{k}_i\|_2 = 1$) and row $i$ of $\mathbf{V} \in \mathbb{R}^{K \times d_v}$ is the associated value $\mathbf{v}_i^\top$. Querying the memory with a previously stored key $\mathbf{q} = \mathbf{k}_m$ ($m \in \{1, \dots, K\}$) returns
+$$
+\mathbf{o}_m = \mathbf{S}\mathbf{k}_m = \|\mathbf{k}_m\|_2^2 \mathbf{v}_m + \sum_{i \neq m} (\mathbf{k}_i^\top \mathbf{k}_m)\mathbf{v}_i = \mathbf{v}_m + \mathbf{e}_m,
+$$ {#eq-ch04-recall-decomp}
+where $\mathbf{e}_m := \sum_{i \neq m} (\mathbf{k}_i^\top \mathbf{k}_m)\mathbf{v}_i$ is the **superposition cross-talk error** induced by all $K - 1$ co-stored keys.
+
+### Exact Retrieval and Orthogonality {#sec-ch04-orthogonality}
+
+Exact associative recall requires the cross-talk vector $\mathbf{e}_m$ to vanish across every stored index $m$ and every choice of values to be bound to those keys.
+
+::: {#thm-ch04-exact-recall}
+## Exact Additive Recall Condition
+Let $\mathbf{k}_1, \dots, \mathbf{k}_K \in \mathbb{R}^{d_k}$ satisfy $\|\mathbf{k}_i\|_2 = 1$ for all $i \in \{1, \dots, K\}$. The additive memory $\mathbf{S} = \sum_{i=1}^K \mathbf{v}_i \mathbf{k}_i^\top$ achieves zero retrieval error ($\mathbf{S}\mathbf{k}_m = \mathbf{v}_m$ for all $m = 1, \dots, K$) uniformly over all value assignments $\mathbf{v}_1, \dots, \mathbf{v}_K \in \mathbb{R}^{d_v}$ if and only if the keys are mutually orthonormal ($\mathbf{k}_i^\top \mathbf{k}_m = \delta_{im}$). Consequently, exact universal associative recall in $\mathbf{S} \in \mathbb{R}^{d_v \times d_k}$ is achievable if and only if $K \le d_k$.
+:::
+
+::: {.proof}
+If $\mathbf{k}_i^\top \mathbf{k}_m = \delta_{im}$, then @eq-ch04-recall-decomp immediately reduces to $\mathbf{S}\mathbf{k}_m = \mathbf{v}_m$ for arbitrary $\mathbf{v}_{1:K}$. Conversely, assume $\mathbf{S}\mathbf{k}_m = \mathbf{v}_m$ holds for all $\mathbf{v}_{1:K} \in (\mathbb{R}^{d_v})^K$. Fix any distinct pair $i \neq m$ and choose $\mathbf{v}_i = \mathbf{u}$ for an arbitrary nonzero vector $\mathbf{u} \in \mathbb{R}^{d_v}$ while setting $\mathbf{v}_j = \mathbf{0}$ for all $j \neq i$. Evaluating @eq-ch04-recall-decomp at $m$ yields
+$$
+\mathbf{0} = \mathbf{v}_m = \mathbf{S}\mathbf{k}_m = (\mathbf{k}_i^\top \mathbf{k}_m)\mathbf{u}.
+$$
+Since $\mathbf{u} \neq \mathbf{0}$, this forces $\mathbf{k}_i^\top \mathbf{k}_m = 0$. Because $i \neq m$ was arbitrary and $\|\mathbf{k}_i\|_2 = 1$, the set $\{\mathbf{k}_1, \dots, \mathbf{k}_K\}$ is orthonormal in $\mathbb{R}^{d_k}$. Orthonormal vectors are linearly independent, so $K \le \dim(\mathbb{R}^{d_k}) = d_k$.
+:::
+
+@thm-ch04-exact-recall explains the empirical recall gap documented on multi-query associative recall (MQAR) benchmarks [@arora2024zoology]. Softmax attention stores all $K$ keys explicitly in a growing cache; even when $K \gg d_k$, the exponential kernel separates non-orthogonal keys cleanly as long as $\mathbf{k}_i^\top \mathbf{k}_m < 1$ and the logit norm is sufficiently large. By contrast, an additive linear matrix state has rank at most $\min(d_v, d_k)$ and can hold at most $d_k$ interference-free bindings per head. Introducing scalar decay weights $w_i = \prod_{s=t_i+1}^T \alpha_s \in (0, 1]$ does not enlarge this subspace: writing $\mathbf{S} = \sum_{i=1}^K w_i \mathbf{v}_i \mathbf{k}_i^\top$ gives $\mathbf{S}\mathbf{k}_m = w_m \mathbf{v}_m + \sum_{i \neq m} w_i (\mathbf{k}_i^\top \mathbf{k}_m)\mathbf{v}_i$, which attenuates older signal amplitude by $w_m$ while amplifying interference from more recent distractors by the relative weight ratio $w_i / w_m$.
+
+### Expected Interference Under Isotropic Keys {#sec-ch04-isotropic-mse}
+
+In practice, streaming models cannot pre-assign mutually orthogonal keys to unseen inputs arriving online. Instead, learned projections map high-entropy streams to roughly isotropic unit vectors in $\mathbb{R}^{d_k}$, or — when positive kernel maps $\phi$ are used — to vectors confined to the positive orthant $\mathbb{R}_+^{d_k}$. The next theorem establishes exact expected retrieval error in both regimes.
+
+::: {#thm-ch04-random-mse}
+## Expected Retrieval Error Under Isotropic Keys
+Let $\mathbf{k}_1, \dots, \mathbf{k}_K \in \mathbb{R}^{d_k}$ be independent random unit vectors ($\|\mathbf{k}_i\|_2 = 1$) with zero mean $\mathbb{E}[\mathbf{k}_i] = \mathbf{0}$ and isotropic covariance $\mathbb{E}[\mathbf{k}_i \mathbf{k}_i^\top] = \frac{1}{d_k}\mathbf{I}_{d_k}$. For any deterministic values $\mathbf{v}_1, \dots, \mathbf{v}_K \in \mathbb{R}^{d_v}$ with constant energy $\|\mathbf{v}_i\|_2^2 = \sigma_v^2 > 0$ (or independent of keys with $\mathbb{E}[\|\mathbf{v}_i\|_2^2] = \sigma_v^2$), every query $m \in \{1, \dots, K\}$ satisfies
+$$
+\mathbb{E}\left[\|\mathbf{S}\mathbf{k}_m - \mathbf{v}_m\|_2^2\right] = \frac{K - 1}{d_k} \sigma_v^2,
+\qquad
+\operatorname{SNR}_{\mathrm{rand}}(K, d_k) := \frac{\|\mathbf{v}_m\|_2^2}{\mathbb{E}\left[\|\mathbf{S}\mathbf{k}_m - \mathbf{v}_m\|_2^2\right]} = \frac{d_k}{K - 1}.
+$$ {#eq-ch04-random-mse}
+:::
+
+::: {.proof}
+Condition on $\mathbf{k}_m$ and expand the squared Euclidean norm of $\mathbf{e}_m = \sum_{i \neq m} (\mathbf{k}_i^\top \mathbf{k}_m)\mathbf{v}_i$:
+$$
+\begin{aligned}
+\mathbb{E}\left[\|\mathbf{e}_m\|_2^2 \mid \mathbf{k}_m\right]
+&= \sum_{i \neq m} \mathbb{E}\left[(\mathbf{k}_i^\top \mathbf{k}_m)^2 \mid \mathbf{k}_m\right] \|\mathbf{v}_i\|_2^2 \\
+&\quad {} + \sum_{\substack{i \neq j \\ i, j \neq m}} \mathbb{E}\left[(\mathbf{k}_i^\top \mathbf{k}_m)(\mathbf{k}_j^\top \mathbf{k}_m) \mid \mathbf{k}_m\right] \mathbf{v}_i^\top \mathbf{v}_j.
+\end{aligned}
+$$
+For every pair $i \neq j$ distinct from $m$, independence of $\mathbf{k}_i$ and $\mathbf{k}_j$ given $\mathbf{k}_m$ yields
+$$
+\mathbb{E}\left[(\mathbf{k}_i^\top \mathbf{k}_m)(\mathbf{k}_j^\top \mathbf{k}_m) \mid \mathbf{k}_m\right] = \left(\mathbb{E}[\mathbf{k}_i]^\top \mathbf{k}_m\right)\left(\mathbb{E}[\mathbf{k}_j]^\top \mathbf{k}_m\right) = 0,
+$$
+so all cross-terms vanish even when the values $\mathbf{v}_i$ are arbitrary deterministic vectors. For each diagonal term $i \neq m$,
+$$
+\mathbb{E}\left[(\mathbf{k}_i^\top \mathbf{k}_m)^2 \mid \mathbf{k}_m\right] = \mathbf{k}_m^\top \mathbb{E}[\mathbf{k}_i \mathbf{k}_i^\top] \mathbf{k}_m = \frac{1}{d_k}\|\mathbf{k}_m\|_2^2 = \frac{1}{d_k}.
+$$
+Summing over the $K - 1$ distractors gives $\mathbb{E}[\|\mathbf{e}_m\|_2^2 \mid \mathbf{k}_m] = \frac{1}{d_k}\sum_{i \neq m} \|\mathbf{v}_i\|_2^2 = \frac{K - 1}{d_k}\sigma_v^2$. Taking expectation over $\mathbf{k}_m$ (and over values if random) yields @eq-ch04-random-mse.
+:::
+
+A sharp corollary of this proof explains why strictly positive feature maps ($\phi_{\mathrm{elu}}$, ReLU, or FAVOR+ from @sec-ch04-feature-maps) underperform signed key projections on associative recall tasks.
+
+::: {#cor-ch04-positive-collapse}
+## Interference Inflation Under Positive Feature Maps
+Let $\mathbf{k}_1, \dots, \mathbf{k}_K \in \mathbb{S}^{d_k - 1}$ be i.i.d. unit keys with non-zero mean $\boldsymbol{\mu}_k = \mathbb{E}[\mathbf{k}_i]$ and second-moment matrix $\mathbf{M}_2 = \mathbb{E}[\mathbf{k}_i \mathbf{k}_i^\top] = \boldsymbol{\Sigma}_k + \boldsymbol{\mu}_k \boldsymbol{\mu}_k^\top$, and let $\mathbf{v}_1, \dots, \mathbf{v}_K$ be independent zero-mean values with $\mathbb{E}[\|\mathbf{v}_i\|_2^2] = \sigma_v^2$. Then
+$$
+\mathbb{E}\left[\|\mathbf{S}\mathbf{k}_m - \mathbf{v}_m\|_2^2\right] = (K - 1) \sigma_v^2 \operatorname{tr}(\mathbf{M}_2^2) \ge (K - 1)\sigma_v^2 \|\boldsymbol{\mu}_k\|_2^4.
+$$ {#eq-ch04-pos-mse}
+In particular, if keys are distributed symmetrically on the positive orthant of $\mathbb{S}^{d_k - 1}$ (for example, $\mathbf{k}_i = |\mathbf{g}_i| / \|\mathbf{g}_i\|_2$ with $\mathbf{g}_i \sim \mathcal{N}(\mathbf{0}, \mathbf{I}_{d_k})$), then $\|\boldsymbol{\mu}_k\|_2^2 \to 2/\pi$ as $d_k \to \infty$, yielding $\mathbb{E}[\|\mathbf{S}\mathbf{k}_m - \mathbf{v}_m\|_2^2] = \Omega(K \sigma_v^2)$ independently of $d_k$.
+:::
+
+::: {.proof}
+Because values are independent and zero-mean, cross-terms $\mathbb{E}[\mathbf{v}_i^\top \mathbf{v}_j]$ vanish for $i \neq j$, leaving
+$$
+\begin{aligned}
+\mathbb{E}\left[\|\mathbf{e}_m\|_2^2\right]
+&= \sum_{i \neq m} \sigma_v^2 \, \mathbb{E}\left[(\mathbf{k}_i^\top \mathbf{k}_m)^2\right] \\
+&= (K - 1)\sigma_v^2 \operatorname{tr}\left(\mathbb{E}[\mathbf{k}_i \mathbf{k}_i^\top]\, \mathbb{E}[\mathbf{k}_m \mathbf{k}_m^\top]\right)
+= (K - 1)\sigma_v^2 \operatorname{tr}(\mathbf{M}_2^2).
+\end{aligned}
+$$
+Expanding $\operatorname{tr}(\mathbf{M}_2^2) = \|\boldsymbol{\Sigma}_k\|_F^2 + 2\boldsymbol{\mu}_k^\top \boldsymbol{\Sigma}_k \boldsymbol{\mu}_k + \|\boldsymbol{\mu}_k\|_2^4$ and noting $\boldsymbol{\Sigma}_k \succeq \mathbf{0}$ yields $\operatorname{tr}(\mathbf{M}_2^2) \ge \|\boldsymbol{\mu}_k\|_2^4$. For $\mathbf{k}_i = |\mathbf{g}_i| / \|\mathbf{g}_i\|_2$ with $\mathbf{g}_i \sim \mathcal{N}(\mathbf{0}, \mathbf{I}_{d_k})$, concentration of $\|\mathbf{g}_i\|_2 / \sqrt{d_k} \to 1$ implies $\mu_{k,r} = \mathbb{E}[|g_{i,r}| / \|\mathbf{g}_i\|_2] = \sqrt{\frac{2}{\pi d_k}}(1 + O(d_k^{-1}))$, so $\|\boldsymbol{\mu}_k\|_2^2 = \sum_{r=1}^{d_k} \mu_{k,r}^2 \to 2/\pi$. Thus the $1/d_k$ dimensional suppression collapses completely to a constant $(2/\pi)^2 \approx 0.405$.
+:::
+
+@cor-ch04-positive-collapse accounts for an important empirical shift in linear-recurrence architecture design: replacing non-negative softmax-approximating maps $\phi : \mathbb{R}^{d_k} \to \mathbb{R}_+^{d_k}$ with centered, signed key representations (such as $\operatorname{SiLU}$ followed by $L_2$ normalization or unbounded linear keys in RetNet, GLA, and Mamba-2) restores the full $1/d_k$ variance suppression in @eq-ch04-random-mse because keys can cancel across all $2^{d_k}$ orthants rather than crowding around the positive diagonal $\mathbf{1}_{d_k} / \sqrt{d_k}$.
+
+### Frame Potential and Welch Bounds {#sec-ch04-welch}
+
+@thm-ch04-random-mse analyzes random keys, raising a natural question: can outer-loop gradient descent overcome the $\Theta(K / d_k)$ interference barrier by learning a carefully packed geometry of $K > d_k$ keys inside $\mathbb{R}^{d_k}$? The answer is strictly negative for aggregate retrieval error, as proven by combining the Gram matrix Frobenius lower bound (frame potential) with the classical **Welch bound** [@welch1974lower].
+
+::: {#thm-ch04-welch}
+## Universal Lower Bounds on Overloaded Key Packing
+Let $\mathbf{k}_1, \dots, \mathbf{k}_K \in \mathbb{S}^{d_k - 1}$ be arbitrary unit keys with $K > d_k$, and stack them row-wise into $\mathbf{K} \in \mathbb{R}^{K \times d_k}$ with Gram matrix $\mathbf{G} = \mathbf{K}\mathbf{K}^\top \in \mathbb{R}^{K \times K}$. Assume values $\mathbf{v}_1, \dots, \mathbf{v}_K \in \mathbb{R}^{d_v}$ are independent zero-mean vectors with $\mathbb{E}[\|\mathbf{v}_i\|_2^2] = \sigma_v^2$ (or deterministic mutually orthogonal vectors with $\|\mathbf{v}_i\|_2 = \sigma_v$). Then:
+
+1. *(Aggregate MSE lower bound)*: The average retrieval MSE across all $K$ stored keys obeys
+$$
+\begin{aligned}
+\overline{\operatorname{MSE}}(\mathbf{K})
+&:= \frac{1}{K}\sum_{m=1}^{K} \mathbb{E}_{\mathbf{v}}\left[\|\mathbf{S}\mathbf{k}_m - \mathbf{v}_m\|_2^2\right] \\
+&= \frac{\sigma_v^2}{K}\left(\|\mathbf{G}\|_F^2 - K\right) \ge \left(\frac{K}{d_k} - 1\right)\sigma_v^2,
+\end{aligned}
+$$ {#eq-ch04-frame-bound}
+with equality if and only if $\{\mathbf{k}_1, \dots, \mathbf{k}_K\}$ forms a unit-norm tight frame ($\mathbf{K}^\top \mathbf{K} = \frac{K}{d_k}\mathbf{I}_{d_k}$).
+2. *(Welch bound on worst-case pairwise cross-talk)*: The maximum pairwise coherence $\mu_{\max}(\mathbf{K}) := \max_{i \neq m} |\mathbf{k}_i^\top \mathbf{k}_m|$ satisfies
+$$
+\mu_{\max}(\mathbf{K}) \ge \sqrt{\frac{K - d_k}{d_k(K - 1)}}.
+$$ {#eq-ch04-welch-bound}
+Writing $\rho = K / d_k > 1$, the worst-case pairwise interference-limited SNR is therefore bounded above by
+$$
+\operatorname{SNR}_{\mathrm{pair}}(\mathbf{K}) := \frac{1}{\mu_{\max}(\mathbf{K})^2} \le \frac{d_k(K - 1)}{K - d_k} = \frac{\rho d_k - 1}{\rho - 1}.
+$$ {#eq-ch04-welch-snr}
+:::
+
+::: {.proof}
+Because $\mathbb{E}_{\mathbf{v}}[\mathbf{v}_i^\top \mathbf{v}_j] = \sigma_v^2 \delta_{ij}$, expanding $\mathbb{E}_{\mathbf{v}}[\|\mathbf{e}_m\|_2^2]$ for each $m$ gives $\sigma_v^2 \sum_{i \neq m} (\mathbf{k}_i^\top \mathbf{k}_m)^2$. Averaging over $m = 1, \dots, K$ and noting that the diagonal entries of $\mathbf{G} = \mathbf{K}\mathbf{K}^\top$ satisfy $G_{mm} = \|\mathbf{k}_m\|_2^2 = 1$ yields
+$$
+\overline{\operatorname{MSE}}(\mathbf{K}) = \frac{\sigma_v^2}{K} \sum_{m=1}^{K} \sum_{i \neq m} G_{im}^2 = \frac{\sigma_v^2}{K}\left(\|\mathbf{G}\|_F^2 - K\right).
+$$
+Since $\mathbf{G} = \mathbf{K}\mathbf{K}^\top$ is positive semidefinite of rank $r \le d_k$, let $\lambda_1, \dots, \lambda_r > 0$ denote its nonzero eigenvalues. Their sum equals $\operatorname{tr}(\mathbf{G}) = \sum_{m=1}^K \|\mathbf{k}_m\|_2^2 = K$. By the Cauchy-Schwarz inequality,
+$$
+\|\mathbf{G}\|_F^2 = \sum_{j=1}^{r} \lambda_j^2 \ge \frac{1}{r}\left(\sum_{j=1}^{r} \lambda_j\right)^2 = \frac{K^2}{r} \ge \frac{K^2}{d_k},
+$$
+with equality if and only if $r = d_k$ and $\lambda_1 = \dots = \lambda_{d_k} = K / d_k$, which is equivalent to $\mathbf{K}^\top \mathbf{K} = \frac{K}{d_k}\mathbf{I}_{d_k}$. Substituting $\|\mathbf{G}\|_F^2 \ge K^2 / d_k$ into the expression for $\overline{\operatorname{MSE}}(\mathbf{K})$ establishes @eq-ch04-frame-bound.
+
+For part (2), there are $K(K - 1)$ off-diagonal entries in $\mathbf{G}$, so the maximum squared off-diagonal entry is at least their average:
+$$
+\mu_{\max}(\mathbf{K})^2 = \max_{i \neq m} G_{im}^2 \ge \frac{\|\mathbf{G}\|_F^2 - K}{K(K - 1)} \ge \frac{K^2 / d_k - K}{K(K - 1)} = \frac{K - d_k}{d_k(K - 1)}.
+$$
+Taking square roots yields @eq-ch04-welch-bound, and inverting gives @eq-ch04-welch-snr.
+:::
+
+@thm-ch04-welch settles a subtle misconception about high-dimensional geometry in neural sequence models. By the Johnson-Lindenstrauss lemma, one can pack exponentially many nearly orthogonal unit vectors — $K = \exp(\Omega(\varepsilon^2 d_k))$ — into $\mathbb{R}^{d_k}$ with *pairwise* coherence bounded by $\varepsilon$. That observation sometimes leads to the mistaken belief that an additive matrix state of dimension $d_k$ can retrieve exponentially many associations cleanly. @eq-ch04-frame-bound refutes that intuition: even if an optimizer arranges the $K$ keys into an optimal unit-norm tight frame achieving equality in @eq-ch04-frame-bound, the $K - 1$ tiny pairwise overlaps of size $O(1/\sqrt{d_k})$ sum coherently in squared energy to produce aggregate MSE equal to $(\rho - 1)\sigma_v^2$. Comparing @eq-ch04-frame-bound with @eq-ch04-random-mse reveals that optimal key geometry saves at most **one unit** of normalized MSE relative to unoptimized isotropic random keys — reducing $(\rho - 1/d_k)\sigma_v^2$ to $(\rho - 1)\sigma_v^2$. Once memory load exceeds $\rho = K / d_k \ge 2$, even the mathematically optimal key arrangement falls below $0\text{ dB}$ aggregate SNR.
+
+![Analytical associative-recall SNR ceilings for additive matrix memory $\mathbf{S} = \sum_{i=1}^K \mathbf{v}_i \mathbf{k}_i^\top$ across head dimensions $d_k \in \{32, 64, 128, 256\}$. (a) As a function of load ratio $\rho = K / d_k$, exact zero-error recall is feasible only in the shaded orthogonal regime $\rho \le 1$; for $\rho > 1$, pairwise SNR is bounded by the Welch ceiling $(\rho d_k - 1)/(\rho - 1)$ while aggregate SNR collapses below the optimal tight-frame ceiling $(\rho - 1)^{-1}$ and the universal random-key curve $\approx \rho^{-1}$. (b) Against absolute pair count $K$, isotropic-key retrieval SNR crosses $0\text{ dB}$ linearly at $K = d_k + 1$.](../figures/ch04/fig04_03_superposition_interference){#fig-ch04-interference width="95%"}
+
+@fig-ch04-interference displays both regimes side by side. In Panel (a), the orthogonal zero-error region $K \le d_k$ terminates abruptly at $\rho = 1$; beyond $\rho = 1$, the pairwise Welch ceilings remain high for large $d_k$ (exceeding $25\text{ dB}$ at $d_k = 256$), yet the aggregate SNR curves collapse onto $1/(\rho - 1)$ (optimal tight frame) and $1/\rho$ (isotropic random keys) regardless of $d_k$. Panel (b) makes the architectural scaling consequence explicit: doubling head key dimension $d_k$ from $32$ to $64$, $128$, and $256$ translates the $0\text{ dB}$ interference barrier ($K = d_k + 1$) rightward by exact factors of two.
+
+::: {#exm-ch04-capacity-budget}
+## Head Dimension Allocation at Fixed Model Width
+Consider a linear-recurrence layer with fixed residual width $d = n_h d_k = 2048$ and square per-head state ($d_v = d_k$). Comparing two standard head configurations exposes a sharp capacity trade-off:
+
+- *Many narrow heads* ($n_h = 32$, $d_k = d_v = 64$): total state per layer is $n_h d_k d_v = d \cdot d_k = 131{,}072$ floats. Each head hits $0\text{ dB}$ random-key recall at $K = 65$ distinct associations, and achieves at least $6\text{ dB}$ SNR ($\operatorname{SNR} \ge 4$) for at most $K \le 17$ active bindings.
+- *Fewer wide heads* ($n_h = 8$, $d_k = d_v = 256$): total state per layer quadruples to $d \cdot d_k = 524{,}288$ floats, while every head retains $0\text{ dB}$ capacity up to $K = 257$ and $6\text{ dB}$ SNR up to $K \le 65$ bindings — at identical linear-projection parameter count for $\mathbf{W}_q, \mathbf{W}_k, \mathbf{W}_v$.
+
+Unlike softmax attention — where splitting $d$ into more narrow heads leaves the per-step KV cache size $2 d$ unchanged — linear recurrences tie per-layer memory capacity directly to $d \cdot d_k$. This explains why modern linear-time backbones allocate substantially wider head state dimensions ($d_k \in \{128, 256\}$) than standard multi-head Transformers.
+:::
+
+## Erasure Limitations {#sec-ch04-erasure}
+
+Superposition interference in @sec-ch04-capacity measures how many distinct associations can coexist simultaneously inside $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$. An equally acute problem arises even when the number of simultaneously active bindings stays well below $d_k$: **updating an existing binding**. Suppose an association $(\mathbf{k}_t, \mathbf{v}_{\mathrm{old}})$ was stored earlier in $\mathbf{S}_{t-1}$ alongside an unrelated association $(\mathbf{k}_\perp, \mathbf{v}_\perp)$ with $\mathbf{k}_\perp \perp \mathbf{k}_t$, and at step $t$ the true value paired with $\mathbf{k}_t$ changes from $\mathbf{v}_{\mathrm{old}}$ to $\mathbf{v}_{\mathrm{new}}$. On a streaming sensor panel or long document, this happens whenever an entity's state, regime label, or running calibration shifts while other entities remain unchanged.
+
+### Coordinate Alignment of Diagonal Decay {#sec-ch04-coordinate-alignment}
+
+Under a purely additive write $\mathbf{S}_t = \mathbf{S}_{t-1} + \mathbf{v}_{\mathrm{new}} \mathbf{k}_t^\top$, querying $\mathbf{k}_t$ returns $\mathbf{v}_{\mathrm{old}} + \mathbf{v}_{\mathrm{new}}$ rather than $\mathbf{v}_{\mathrm{new}}$: the obsolete value is never removed. To overwrite $(\mathbf{k}_t, \mathbf{v}_{\mathrm{old}})$ cleanly while leaving $(\mathbf{k}_\perp, \mathbf{v}_\perp)$ undisturbed, the transition operator acting on $\mathbf{S}_{t-1}$ prior to adding $\mathbf{v}_{\mathrm{new}}\mathbf{k}_t^\top$ must annihilate the component of $\mathbf{S}_{t-1}$ along $\mathbf{k}_t$ while acting as the identity on the orthogonal complement $\mathbf{k}_t^\perp$.
+
+::: {#def-ch04-selective-erasure}
+## Selective Directional Erasure
+Let $\mathbf{k}_t \in \mathbb{S}^{d_k - 1}$ be a unit key and let $\mathbf{k}_t^\perp := \{\mathbf{u} \in \mathbb{R}^{d_k} : \mathbf{u}^\top \mathbf{k}_t = 0\}$. A right-acting transition operator $\mathbf{A}_t \in \mathbb{R}^{d_k \times d_k}$ in $\mathbf{S}_t = \mathbf{S}_{t-1}\mathbf{A}_t + \mathbf{v}_t \mathbf{k}_t^\top$ achieves **exact selective erasure** along $\mathbf{k}_t$ if
+$$
+\mathbf{A}_t \mathbf{k}_t = \mathbf{0} \qquad \text{and} \qquad \mathbf{A}_t \mathbf{u} = \mathbf{u} \quad \forall \mathbf{u} \in \mathbf{k}_t^\perp.
+$$ {#eq-ch04-exact-erasure-def}
+More generally, $\mathbf{A}_t$ achieves **selective partial erasure** with retention factor $\delta \in [0, 1)$ along $\mathbf{k}_t$ if $\mathbf{A}_t \mathbf{k}_t = \delta \mathbf{k}_t$ and $\mathbf{A}_t \mathbf{u} = \mathbf{u}$ for all $\mathbf{u} \in \mathbf{k}_t^\perp$.
+:::
+
+Because $\mathbb{R}^{d_k} = \operatorname{span}\{\mathbf{k}_t\} \oplus \mathbf{k}_t^\perp$, the linear operator satisfying @eq-ch04-exact-erasure-def is unique: $\mathbf{A}_t = \mathbf{I}_{d_k} - \mathbf{k}_t \mathbf{k}_t^\top$ for exact erasure, and $\mathbf{A}_t = \mathbf{I}_{d_k} - (1 - \delta)\mathbf{k}_t \mathbf{k}_t^\top$ for partial erasure. Whenever $\mathbf{k}_t$ has at least two nonzero entries, the off-diagonal entry $(\mathbf{I}_{d_k} - (1-\delta)\mathbf{k}_t\mathbf{k}_t^\top)_{rs} = -(1-\delta)k_{t,r} k_{t,s}$ is nonzero for $r \neq s$ in the support of $\mathbf{k}_t$. Every diagonal transition operator in @tbl-ch04-taxonomy sets all off-diagonal entries identically to zero.
+
+### Directional Erasure Impossibility {#sec-ch04-impossibility}
+
+The next theorem proves that this structural mismatch is not merely an aesthetic gap: it enforces an exact quantitative conservation law under which erasing an arbitrary non-axis-aligned key via Hadamard or diagonal gating necessarily attenuates orthogonal co-stored memories and distorts their orthogonality.
+
+::: {#thm-ch04-erasure-impossibility}
+## Impossibility of Selective Erasure Under Hadamard Decay
+Consider the general Hadamard-gated recurrence
+$$
+\mathbf{S}_t = \mathbf{G}_t \odot \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top, \qquad \mathbf{G}_t \in [0, 1]^{d_v \times d_k},
+$$ {#eq-ch04-hadamard-imposs}
+which includes identity, fixed scalar, dynamic scalar, key-diagonal, and outer-product gating. Let $\mathbf{k}_t \in \mathbb{S}^{d_k - 1}$ be a unit key with active coordinate support $\mathcal{J}(\mathbf{k}_t) := \{r \in \{1, \dots, d_k\} : k_{t,r} \neq 0\}$ of cardinality $s = |\mathcal{J}(\mathbf{k}_t)|$. Fix any value row $i \in \{1, \dots, d_v\}$, let $\mathbf{g}^\top \in [0, 1]^{1 \times d_k}$ be the $i$-th row of $\mathbf{G}_t$, and let $\mathbf{D} = \operatorname{diag}(\mathbf{g})$. Define the obsolete retention factor along $\mathbf{k}_t$ as $\rho_{\mathrm{old}} := \mathbf{k}_t^\top \mathbf{D} \mathbf{k}_t$, and define the average retention factor across any orthonormal basis $\{\mathbf{u}_1, \dots, \mathbf{u}_{d_k - 1}\}$ of $\mathbf{k}_t^\perp$ as
+$$
+\bar{\rho}_\perp := \frac{1}{d_k - 1}\sum_{j=1}^{d_k - 1} \mathbf{u}_j^\top \mathbf{D} \mathbf{u}_j.
+$$ {#eq-ch04-avg-orth-ret}
+Then the following three constraints hold for every $\mathbf{g} \in [0, 1]^{d_k}$:
+
+1. *(Exact erasure destroys the entire support subspace)*: Achieving zero obsolete leakage ($\rho_{\mathrm{old}} = 0$) forces $g_r = 0$ for all $r \in \mathcal{J}(\mathbf{k}_t)$. Consequently, $\mathbf{D}\mathbf{u} = \mathbf{0}$ for every $\mathbf{u} \in \operatorname{span}\{\mathbf{e}_r : r \in \mathcal{J}(\mathbf{k}_t)\}$, and
+$$
+\bar{\rho}_\perp \le \frac{d_k - s}{d_k - 1}.
+$$ {#eq-ch04-exact-collateral}
+In particular, $\bar{\rho}_\perp = 1$ with $\rho_{\mathrm{old}} = 0$ is possible if and only if $s = 1$, i.e., $\mathbf{k}_t = \pm \mathbf{e}_r$ is aligned with a single standard coordinate axis; for any full-support key ($s = d_k$), exact erasure annihilates the entire row ($\mathbf{g} = \mathbf{0}$, $\bar{\rho}_\perp = 0$).
+2. *(Collateral attenuation under partial erasure)*: If $k_{\min}^2 := \min_{r \in \mathcal{J}(\mathbf{k}_t)} k_{t,r}^2 > 0$ and the gate suppresses obsolete memory to $\rho_{\mathrm{old}} \le \delta \in [0, 1)$, then
+$$
+\bar{\rho}_\perp = \frac{\operatorname{tr}(\mathbf{D}) - \rho_{\mathrm{old}}}{d_k - 1} \le \min\left(1, \, \frac{d_k - s + (\delta / k_{\min}^2) - \rho_{\mathrm{old}}}{d_k - 1}\right).
+$$ {#eq-ch04-partial-collateral}
+For any balanced dense key satisfying $|k_{t,r}| = d_k^{-1/2}$ for all $r = 1, \dots, d_k$, average orthogonal retention equals obsolete retention identically:
+$$
+\bar{\rho}_\perp = \rho_{\mathrm{old}}.
+$$ {#eq-ch04-balanced-equality}
+3. *(Cross-talk injection by non-uniform diagonal gates)*: If $\mathbf{S}_{t-1} = \mathbf{v}_{\mathrm{old}}\mathbf{k}_t^\top + \mathbf{v}_\perp \mathbf{k}_\perp^\top$ with $\mathbf{k}_\perp \perp \mathbf{k}_t$, the decayed readout along $\mathbf{k}_t$ in row $i$ equals
+$$
+\left[(\mathbf{G}_t \odot \mathbf{S}_{t-1})\mathbf{k}_t\right]_i = \rho_{\mathrm{old}} v_{\mathrm{old}, i} + \left(\mathbf{k}_\perp^\top \mathbf{D} \mathbf{k}_t\right) v_{\perp, i}.
+$$ {#eq-ch04-cross-leakage}
+Whenever $\mathbf{g}$ varies across coordinates where both $\mathbf{k}_t$ and $\mathbf{k}_\perp$ are active, $\mathbf{k}_\perp^\top \mathbf{D} \mathbf{k}_t = \sum_{r=1}^{d_k} g_r k_{\perp, r} k_{t,r}$ is generically nonzero, leaking the previously orthogonal value $\mathbf{v}_\perp$ into the readout at $\mathbf{k}_t$.
+:::
+
+::: {.proof}
+Because row $i$ of $\mathbf{G}_t \odot \mathbf{S}_{t-1}$ equals the $i$-th row of $\mathbf{S}_{t-1}$ right-multiplied by $\mathbf{D} = \operatorname{diag}(\mathbf{g})$, querying the decayed prior binding $\mathbf{v}_{\mathrm{old}}\mathbf{k}_t^\top$ with $\mathbf{k}_t$ scales $v_{\mathrm{old},i}$ by $\rho_{\mathrm{old}} = \mathbf{k}_t^\top \mathbf{D}\mathbf{k}_t = \sum_{r=1}^{d_k} g_r k_{t,r}^2$. Since $g_r \ge 0$ and $k_{t,r}^2 > 0$ for every $r \in \mathcal{J}(\mathbf{k}_t)$, we have $\rho_{\mathrm{old}} = 0$ if and only if $g_r = 0$ for all $r \in \mathcal{J}(\mathbf{k}_t)$.
+
+Next, because $\{\mathbf{k}_t, \mathbf{u}_1, \dots, \mathbf{u}_{d_k-1}\}$ is an orthonormal basis of $\mathbb{R}^{d_k}$, completeness gives $\mathbf{k}_t \mathbf{k}_t^\top + \sum_{j=1}^{d_k-1} \mathbf{u}_j \mathbf{u}_j^\top = \mathbf{I}_{d_k}$. Taking the trace against $\mathbf{D}$ establishes the exact conservation identity
+$$
+\rho_{\mathrm{old}} + (d_k - 1)\bar{\rho}_\perp = \mathbf{k}_t^\top \mathbf{D}\mathbf{k}_t + \sum_{j=1}^{d_k-1} \mathbf{u}_j^\top \mathbf{D}\mathbf{u}_j = \operatorname{tr}(\mathbf{D}) = \sum_{r=1}^{d_k} g_r.
+$$
+When $\rho_{\mathrm{old}} = 0$, the $s$ coordinates in $\mathcal{J}(\mathbf{k}_t)$ vanish while the remaining $d_k - s$ coordinates satisfy $g_r \le 1$, so $\operatorname{tr}(\mathbf{D}) \le d_k - s$, proving @eq-ch04-exact-collateral. Equality $\bar{\rho}_\perp = 1$ requires $d_k - s \ge d_k - 1$, i.e., $s \le 1$; since $\|\mathbf{k}_t\|_2 = 1$ forces $s \ge 1$, this holds iff $s = 1$.
+
+For part (2), since $g_r \ge 0$, we have $\delta \ge \rho_{\mathrm{old}} = \sum_{r \in \mathcal{J}(\mathbf{k}_t)} g_r k_{t,r}^2 \ge k_{\min}^2 \sum_{r \in \mathcal{J}(\mathbf{k}_t)} g_r$, so $\sum_{r \in \mathcal{J}(\mathbf{k}_t)} g_r \le \delta / k_{\min}^2$. Adding at most $1$ for each of the $d_k - s$ coordinates outside $\mathcal{J}(\mathbf{k}_t)$ gives $\operatorname{tr}(\mathbf{D}) \le (d_k - s) + \delta / k_{\min}^2$, and substituting into $\bar{\rho}_\perp = (\operatorname{tr}(\mathbf{D}) - \rho_{\mathrm{old}})/(d_k - 1)$ proves @eq-ch04-partial-collateral. When $|k_{t,r}| = d_k^{-1/2}$ for all $r$, $\rho_{\mathrm{old}} = d_k^{-1}\sum_{r=1}^{d_k} g_r = d_k^{-1}\operatorname{tr}(\mathbf{D})$, whence
+$$
+\bar{\rho}_\perp = \frac{d_k \rho_{\mathrm{old}} - \rho_{\mathrm{old}}}{d_k - 1} = \rho_{\mathrm{old}},
+$$
+establishing @eq-ch04-balanced-equality. Part (3) follows immediately from expanding the $i$-th entry of $(\mathbf{G}_t \odot (\mathbf{v}_{\mathrm{old}}\mathbf{k}_t^\top + \mathbf{v}_\perp \mathbf{k}_\perp^\top))\mathbf{k}_t = \mathbf{v}_{\mathrm{old}}(\mathbf{k}_t^\top \mathbf{D}\mathbf{k}_t) + \mathbf{v}_\perp(\mathbf{k}_\perp^\top \mathbf{D}\mathbf{k}_t)$ row by row.
+:::
+
+@thm-ch04-erasure-impossibility exposes the fundamental ceiling of the entire Chapter 4 operator family. Look closely at the contrast between @eq-ch04-balanced-equality and @eq-ch04-cross-leakage. If a model generates dense, distributed key representations — the very representations favored by continuous embeddings, rotary encodings, and random projections — then diagonal gating $\operatorname{diag}(\boldsymbol{\alpha}_t)$ offers **zero average erasure selectivity over scalar gating $\alpha_t \mathbf{I}_{d_k}$**: suppressing an obsolete balanced key by $90\%$ ($\rho_{\mathrm{old}} = 0.1$) mathematically forces a $90\%$ average wipe across the entire $(d_k - 1)$-dimensional orthogonal complement ($\bar{\rho}_\perp = 0.1$). Worse still, whenever $\boldsymbol{\alpha}_t$ deviates from a constant multiple of $\mathbf{1}_{d_k}$, @eq-ch04-cross-leakage breaks the orthogonality of previously clean bindings, actively injecting cross-talk from unrelated memories. The only way diagonal gating can isolate an individual binding is by forcing keys to become one-hot standard basis vectors ($s = 1$, $\mathbf{k}_t = \pm \mathbf{e}_r$), which collapses the key space into $d_k$ rigid coordinate registers — effectively degenerating a distributed matrix memory into a hard-coded slot bank.
+
+### Consequences for Nonstationary Streams {#sec-ch04-nonstationary-limits}
+
+Combining @thm-ch04-welch and @thm-ch04-erasure-impossibility yields a complete structural diagnosis of where additive and diagonal-gated linear recurrences succeed and where they break down on the benchmark regimes defined in @sec-ch01-tradeoff:
+
+1. **Smooth filtering and multi-timescale smoothing**: When a continuous stream is well modeled as a superposition of exponentially decayed linear filters across heterogeneous horizons — without requiring sharp overwriting of individual key-value pairs — fixed and dynamic diagonal decay (@eq-ch04-retnet, @eq-ch04-scalar-ssd, @eq-ch04-diag-update) perform near-optimally with $O(1)$ per-step inference state and $O(T d_k d_v)$ training cost.
+2. **Dynamic key-value overwrite and in-context editing**: Whenever a sequence repeatedly updates values bound to the same non-axis-aligned keys while expecting untouched keys to remain intact, every operator in @tbl-ch04-taxonomy faces a forced dilemma. Keeping $\alpha_t \approx 1$ superimposes obsolete and new values ($\mathbf{v}_{\mathrm{old}} + \mathbf{v}_{\mathrm{new}}$), whereas dropping $\alpha_t$ toward $0$ erases co-stored bindings at the same rate (@eq-ch04-balanced-equality).
+3. **Abrupt local shocks inside persistent regimes**: Continuous multivariate processes routinely combine slow structural parameters (requiring long retention $\alpha \approx 1$) with sudden local disturbances or sensor resets (requiring targeted erasure of an obsolete binding). Diagonal transitions force either a global flush that erases slow context or rigid axis partitioning that consumes scarce coordinates from the $d_k$ capacity budget.
+4. **Finite-state tracking and non-monotonic dynamics**: Every transition $\mathbf{A}_t$ in @fig-ch04-decay-hierarchy is diagonal with eigenvalues strictly inside $[0, 1]$. Any product $\prod_{s=1}^{t} \mathbf{A}_s$ remains diagonal with non-negative, monotonically decaying entries, precluding rotations, sign inversions, and permutation group actions. Formal circuit-complexity analyses establish that constant-depth models restricted to non-negative diagonal linear recurrences lie inside $\mathsf{TC}^0$ [@merrill2024illusion] and cannot length-generalize on parity or non-solvable state-tracking automata; overcoming that barrier requires negative or complex transition eigenvalues [@grazzi2025negative] (@sec-ch06-state-tracking).
+
+These structural limitations define the exact two directions pursued in the next two chapters. First, @sec-ch05 embeds scalar-gated and diagonal linear recurrences inside continuous-time state-space dynamics, establishing Structured State Space Duality (SSD) and clarifying how adaptive discretization step sizes $\Delta_t$ modulate physical timescales on irregular continuous streams. Second, @sec-ch06 breaks the diagonal barrier of @thm-ch04-erasure-impossibility directly by introducing rank-1 key-conditioned transitions $\mathbf{A}_t = \alpha_t (\mathbf{I}_{d_k} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top)$ — the **delta rule** — which implements exact selective directional erasure (@def-ch04-selective-erasure) at $\beta_t = 1$ and unlocks Householder reflections with negative eigenvalues for $\beta_t \in (1, 2]$.
+
+## Bibliographic Notes {.unnumbered}
+
+The matrix-state recurrence $\mathbf{S}_t = \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$ originated in @schmidhuber1992learning as Fast Weight Programmers, nearly three decades before @katharopoulos2020transformers rediscovered the same associativity identity to cast causal kernelized Transformers as linear-time RNNs. The explicit bridge uniting both literatures — and the first systematic diagnosis of the $d_k$ capacity bottleneck in additive linear Transformers — was established by @schlag2021linear, who also introduced the error-correcting delta update analyzed in @sec-ch06.
+
+Approximating the softmax exponential kernel via finite-dimensional feature maps generated a distinct branch of early sub-quadratic attention mechanisms: trigonometric random Fourier features with optional scalar gating in RFA [@peng2021rfa], positive orthogonal random features (FAVOR+) in Performer [@choromanski2021performer], and bounded-slot softmax memory in ABC [@peng2022abc]. Although FAVOR+ eliminates the negative-denominator instability of trigonometric features, the exponential relative variance in @prp-ch04-favor-variance and the positive-orthant interference inflation in @cor-ch04-positive-collapse explain why contemporary linear-time foundation backbones abandoned unbiased softmax kernel approximation in favor of signed key projections paired with contractive forgetting gates and output normalization.
+
+Readers comparing primary sources across the gated linear-recurrence literature encounter incompatible matrix orientations and naming conventions. RetNet [@sun2023retnet] names the operator *retention* and stores states in transposed shape $\mathbb{R}^{d_k \times d_v}$ with static scalar decay $\gamma$; Gated RFA [@peng2021rfa] denotes the scalar gate by $g_t$; ABC [@peng2022abc] denotes slot weights by $\boldsymbol{\alpha}_t$ and compressed key-value banks by $\widetilde{\mathbf{K}}_t, \widetilde{\mathbf{V}}_t$; GLA [@yang2024gla] introduces data-dependent outer-product and key-diagonal gating alongside hardware-efficient chunkwise training; HGRN2 [@qin2024hgrn2] frames key-diagonal state expansion with $\mathbf{k}_t = \mathbf{1} - \boldsymbol{\alpha}_t$ as a generalization of gated linear RNNs; and the RWKV lineage [@peng2023rwkv; @peng2024eagle] progresses from vector states in RWKV-4 to static matrix states in RWKV-5 (*Eagle*) and data-dependent diagonal matrix states in RWKV-6 (*Finch*), using receptance $\mathbf{r}_t$ for queries and double-exponential decay $\exp(-\exp(\mathbf{w}_t))$. Translating all of these models into the single row-key, column-value convention $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ (@tbl-ch04-taxonomy) exposes their exact algebraic overlap and isolates the narrow design axes on which they genuinely differ.
+
+The linear-algebraic capacity bounds in @sec-ch04-capacity draw on classical frame theory and the cross-correlation lower bound of @welch1974lower, applied to modern sequence-model recall diagnostics following @arora2024zoology (who introduced MQAR to separate attention from fixed-state models) and @jelassi2024repeat (who analyzed copying limits of fixed-size states). The impossibility of selective non-axis-aligned erasure under Hadamard and diagonal transitions (@thm-ch04-erasure-impossibility) directly motivates the rank-1 error-correcting transitions of DeltaNet [@yang2024deltanet], Gated DeltaNet [@yang2025gateddeltanet], and RWKV-7 [@peng2025rwkv7] in @sec-ch06, while the circuit-complexity restrictions of non-negative diagonal transitions follow @merrill2024illusion and @grazzi2025negative.
+
+Several open questions remain unresolved even within the diagonal linear-recurrence family. First, optimal allocation of fixed inference state memory across head count $n_h$, key width $d_k$, and value width $d_v$ under low-SNR continuous streams lacks a closed-form scaling theory analogous to @exm-ch04-capacity-budget. Second, numerical conditioning of long-horizon cumulative log-decays $\sum_{s} \log \alpha_{s,r}$ in mixed-precision training still requires careful chunk-local stabilization when gates simultaneously track sub-second shocks and multi-month baselines (@sec-ch09). Third, whether lightweight structured orthogonal rotations of the diagonal decay basis (beyond the fixed coordinate frame $\{\mathbf{e}_r\}$, yet cheaper than dense transitions) can narrow the erasure gap of @thm-ch04-erasure-impossibility without sacrificing chunkwise Tensor-Core efficiency remains an active area of architectural design.

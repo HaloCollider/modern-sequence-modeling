@@ -1,0 +1,135 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[scale=1.18]
+
+% ====================================================================
+% Panel (a): Cosine Conflict & Magnitude Dominance
+% ====================================================================
+\begin{scope}[shift={(0,0)}]
+  \node[font=\small\sffamily\bfseries, text=dlSlate] at (0.0, 3.65)
+    {(a) Conflicting Gradients ($\mathbf{g}_0^\top \mathbf{g}_1 < 0$)};
+
+  % Shaded half-spaces relative to g_0 (horizontal right)
+  \fill[dlBlueFill, opacity=0.55] (0, -0.75) rectangle (2.95, 3.15);
+  \fill[dlCoralFill, opacity=0.55] (-3.15, -0.75) rectangle (0, 3.15);
+
+  % Orthogonal hyperplane g_0^\perp (y-axis)
+  \draw[dashed, draw=dlGray, line width=0.85pt] (0, -0.75) -- (0, 3.15);
+  \node[font=\scriptsize\sffamily, text=dlBlue, align=center] at (1.58, 2.74)
+    {Primary descent\\ $\mathbf{g}_0^\top \mathbf{u} > 0$};
+  \node[font=\scriptsize\sffamily, text=dlCoral, align=center] at (-1.75, 2.74)
+    {Primary ascent\\ $\mathbf{g}_0^\top \mathbf{u} < 0$};
+
+  % Origin
+  \fill[dlSlate] (0,0) circle (1.6pt);
+  \node[font=\scriptsize\sffamily, text=dlSlate, below right] at (0.03, -0.04) {$\mathbf{0}$};
+
+  % Parallelogram dashed construction for naive sum g_0 + g_1
+  \draw[dotted, draw=dlGray, line width=0.8pt] (2.0, 0) -- (-0.598, 1.5);
+  \draw[dotted, draw=dlGray, line width=0.8pt] (-2.598, 1.5) -- (-0.598, 1.5);
+
+  % Angle arc phi = 150 deg
+  \draw[draw=dlSlate, line width=0.75pt] (0.58, 0) arc (0:150:0.58);
+  \node[font=\scriptsize\sffamily, text=dlSlate, fill=dlBlueFill!55, inner sep=1pt]
+    at (0.42, 0.34) {$\varphi > \frac{\pi}{2}$};
+
+  % Vectors: g_0 = (2.0, 0), g_1 = (-2.598, 1.5), sum = (-0.598, 1.5)
+  \draw[->, draw=dlBlue, line width=1.65pt] (0,0) -- (2.0, 0)
+    node[below, font=\footnotesize\sffamily\bfseries, text=dlBlue, yshift=-3pt]
+    {$\mathbf{g}_0$ (primary)};
+
+  \draw[->, draw=dlTeal, line width=1.65pt] (0,0) -- (-2.598, 1.5)
+    node[above left, font=\footnotesize\sffamily\bfseries, text=dlTeal, xshift=4pt, yshift=2pt]
+    {$\mathbf{g}_1$ (aux)};
+
+  \draw[->, draw=dlCoral, line width=1.65pt] (0,0) -- (-0.598, 1.5)
+    node[above, font=\footnotesize\sffamily\bfseries, text=dlCoral, yshift=3pt]
+    {$\mathbf{g}_0 + \mathbf{g}_1$};
+
+  % Caption box at bottom
+  \node[font=\scriptsize\sffamily, text=dlSlate, align=center] at (0.0, -1.18)
+    {Naive sum lies in $\mathbf{g}_0^\top \mathbf{u} < 0$: auxiliary head\\[-1pt]
+     actively increases primary loss $\mathcal{L}_0$.};
+\end{scope}
+
+% ====================================================================
+% Panel (b): PCGrad & Asymmetric Projection
+% ====================================================================
+\begin{scope}[shift={(7.5,0)}]
+  \node[font=\small\sffamily\bfseries, text=dlSlate] at (0.0, 3.65)
+    {(b) PCGrad and Asymmetric Projection};
+
+  % Mutual descent cone: between 60 deg (g_1^\perp) and 90 deg (g_0^\perp)
+  \fill[dlTealFill, opacity=0.75] (0,0) -- (0, 3.15) -- (1.82, 3.15) -- cycle;
+
+  % Hyperplane g_0^\perp (y-axis)
+  \draw[dashed, draw=dlGray, line width=0.8pt] (0, -0.75) -- (0, 3.15)
+    node[left, font=\scriptsize\sffamily, text=dlGray, xshift=-2pt, yshift=-4pt] {$\mathbf{g}_0^\perp$};
+
+  % Hyperplane g_1^\perp (ray at 60 deg and -120 deg)
+  \draw[dashed, draw=dlGray, line width=0.8pt] (-0.433, -0.75) -- (1.82, 3.15)
+    node[right, font=\scriptsize\sffamily, text=dlGray, xshift=1pt, yshift=-4pt] {$\mathbf{g}_1^\perp$};
+
+  % Label mutual descent cone
+  \node[font=\scriptsize\sffamily, text=dlTeal, align=center] at (1.02, 2.86)
+    {Mutual\\[-2pt] descent};
+
+  % Origin
+  \fill[dlSlate] (0,0) circle (1.6pt);
+  \node[font=\scriptsize\sffamily, text=dlSlate, below right] at (0.06, -0.05) {$\mathbf{0}$};
+
+  % Original vectors
+  \draw[->, draw=dlBlue, line width=1.45pt] (0,0) -- (2.0, 0)
+    node[below, font=\footnotesize\sffamily\bfseries, text=dlBlue, yshift=-3pt] {$\mathbf{g}_0$};
+  \draw[->, draw=dlTeal, line width=1.45pt] (0,0) -- (-2.598, 1.5)
+    node[below left, font=\footnotesize\sffamily\bfseries, text=dlTeal, xshift=6pt, yshift=-2pt] {$\mathbf{g}_1$};
+
+  % Projection lines: g_1 -> g_1^PC = (0, 1.5)
+  \draw[dotted, draw=dlTeal, line width=0.95pt] (-2.598, 1.5) -- (0, 1.5);
+  % Right angle at (0, 1.5)
+  \draw[draw=dlTeal, line width=0.7pt] (-0.18, 1.5) -- (-0.18, 1.32) -- (0, 1.32);
+
+  % Projection lines: g_0 -> g_0^PC = (0.5, 0.866)
+  \draw[dotted, draw=dlBlue, line width=0.95pt] (2.0, 0) -- (0.5, 0.866);
+  % Right angle at (0.5, 0.866)
+  \draw[draw=dlBlue, line width=0.7pt]
+    ($(0.5, 0.866) + (-0.09, -0.156)$) --
+    ($(0.5, 0.866) + (0.066, -0.246)$) --
+    ($(0.5, 0.866) + (0.156, -0.09)$);
+
+  % Projected vectors
+  \draw[->, draw=dlTeal, line width=1.55pt] (0,0) -- (0, 1.5)
+    node[left, font=\footnotesize\sffamily\bfseries, text=dlTeal, xshift=-2pt, yshift=5pt]
+    {$\mathbf{g}_1^{\mathrm{PC}}$};
+
+  \draw[->, draw=dlBlue, line width=1.55pt] (0,0) -- (0.5, 0.866);
+  \node[font=\footnotesize\sffamily\bfseries, text=dlBlue] at (1.02, 1.12)
+    {$\mathbf{g}_0^{\mathrm{PC}}$};
+  \draw[draw=dlBlue!70, line width=0.55pt] (0.80, 1.06) -- (0.56, 0.90);
+
+  % Parallelogram for g_PC = g_0^PC + g_1^PC = (0.5, 2.366)
+  \draw[dotted, draw=dlPurple, line width=0.85pt] (0, 1.5) -- (0.5, 2.366);
+  \draw[dotted, draw=dlPurple, line width=0.85pt] (0.5, 0.866) -- (0.5, 2.366);
+
+  % Composite symmetric PCGrad vector
+  \draw[->, draw=dlPurple, line width=1.75pt] (0,0) -- (0.5, 2.366)
+    node[above, font=\footnotesize\sffamily\bfseries, text=dlPurple, yshift=2pt]
+    {$\mathbf{g}_{\mathrm{PC}}$};
+
+  % Asymmetric primary-preserving vector g_asym = g_0 + g_1^PC = (2.0, 1.5)
+  \draw[dotted, draw=dlAmber, line width=0.85pt] (2.0, 0) -- (2.0, 1.5);
+  \draw[dotted, draw=dlAmber, line width=0.85pt] (0, 1.5) -- (2.0, 1.5);
+  \draw[->, draw=dlAmber, line width=1.65pt] (0,0) -- (2.0, 1.5)
+    node[right, font=\footnotesize\sffamily\bfseries, text=dlAmber, xshift=2pt]
+    {$\mathbf{g}_{\mathrm{asym}}$};
+
+  % Caption box at bottom
+  \node[font=\scriptsize\sffamily, text=dlSlate, align=center] at (0.0, -1.18)
+    {$\mathbf{g}_{\mathrm{PC}}$ descends both losses ($\sin^2\varphi > 0$);\\[-1pt]
+     $\mathbf{g}_{\mathrm{asym}} = \mathbf{g}_0 + \mathbf{g}_1^{\mathrm{PC}}$ preserves full primary step.};
+\end{scope}
+
+\end{tikzpicture}
+\end{document}

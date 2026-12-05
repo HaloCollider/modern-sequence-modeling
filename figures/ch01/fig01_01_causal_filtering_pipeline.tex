@@ -1,0 +1,127 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[>=Stealth]
+
+  % --- Main Nodes (Generous Horizontal Spacing) ---
+  \node[dlblockNeutral, minimum width=2.40cm, minimum height=1.30cm] (raw) at (1.35, 0.55) {
+    \textbf{Raw Stream}\\[2pt]
+    $\mathbf{x}_{1:t} \in \mathbb{R}^{t \times C}$
+  };
+
+  \node[dlblock, minimum width=2.55cm, minimum height=1.30cm] (front) at (5.35, 0.55) {
+    \textbf{Causal Front-End}\\[2pt]
+    {\footnotesize Norm \& Embed}\\
+    {\scriptsize (Ch.~2)}
+  };
+
+  \node[dlblockTeal, minimum width=3.10cm, minimum height=1.35cm] (update) at (10.15, 0.55) {
+    \textbf{State Update $\Phi_{\boldsymbol{\theta}}$}\\[2pt]
+    $\mathbf{S}_t = \Phi_{\boldsymbol{\theta}}(\mathbf{S}_{t-1}, \mathbf{u}_t)$
+  };
+
+  \node[dlblockAmber, minimum width=2.85cm, minimum height=0.88cm] (stateprev) at (9.75, -1.55) {
+    \textbf{Recurrent State} $\mathbf{S}_{t-1}$
+  };
+
+  \node[dlop, minimum size=0.70cm, draw=dlAmber, text=dlAmber, font=\scriptsize\bfseries]
+    (delay) at (12.40, -1.55) {$z^{-1}$};
+
+  \node[dlblockPurple, minimum width=2.85cm, minimum height=1.35cm] (readout) at (14.95, 0.55) {
+    \textbf{Density Readout $\Psi_{\boldsymbol{\theta}}$}\\[2pt]
+    $\widehat{p}_{\boldsymbol{\theta}}(\mathbf{y}_{t+1:t+H} \mid \mathbf{x}_{\le t})$
+  };
+
+  % --- Future Zone Nodes ---
+  \node[dlblockCoral, minimum width=2.75cm, minimum height=1.35cm] (target) at (20.75, 0.55) {
+    \textbf{Target Horizon}\\[2pt]
+    $\mathbf{y}_{t+1:t+H}$\\
+    {\scriptsize Scored by $\mathcal{S}(\widehat{p}_t, \mathbf{y})$}
+  };
+
+  \node[rectangle, rounded corners=3pt, draw=dlCoral!70, fill=white,
+        minimum width=2.75cm, minimum height=0.88cm,
+        align=center, inner sep=4.5pt, font=\scriptsize\sffamily, text=dlSlate]
+    (futurex) at (20.75, -1.55) {
+    Future Inputs $\mathbf{x}_{t+1:T}$\\
+    {\color{dlCoral}\textbf{Blocked from $\mathbf{S}_t$}}
+  };
+
+  % --- Background Layers (Drawn cleanly behind nodes) ---
+  \begin{scope}[on background layer]
+    % Outer observed past container
+    \fill[dlSlateFill!55, rounded corners=6pt] (-0.25, -2.95) rectangle (16.80, 2.65);
+    \draw[dlLightGray, line width=0.85pt, rounded corners=6pt] (-0.25, -2.95) rectangle (16.80, 2.65);
+
+    % Inner Causal State Core group box (drawn on top of slate fill!)
+    \node[dlgroup, draw=dlTeal, fill=dlTealFill, fill opacity=0.35,
+          fit=(update)(stateprev)(delay), inner sep=11pt] (corebox) {};
+
+    % Outer unobserved future container
+    \fill[dlCoralFill!50, rounded corners=6pt] (19.00, -2.95) rectangle (22.50, 2.65);
+    \draw[dlCoral!60, line width=0.85pt, rounded corners=6pt] (19.00, -2.95) rectangle (22.50, 2.65);
+  \end{scope}
+
+  % --- Section Headers ---
+  \node[dlcaption, anchor=west] at (0.10, 2.30) {Observed Past \& Present ($\mathcal{F}_t = \sigma(\mathbf{x}_{1:t})$)};
+  \node[font=\scriptsize\sffamily\bfseries, text=dlTeal, anchor=south west]
+    at ($(corebox.north west) + (0.05, 0.05)$) {Causal State Core (Part II)};
+  \node[dlcaption, text=dlCoral, anchor=center] at (20.75, 2.30) {Unobserved Future};
+
+  % --- Mini Sparkline Motif below Raw Stream ---
+  \begin{scope}[shift={(0.22, -1.85)}]
+    \draw[dlGray, ->, line width=0.65pt] (0,0) -- (2.25,0) node[right, font=\scriptsize\sffamily, text=dlGray] {$\tau$};
+    \draw[dlBlue, line width=0.95pt] plot[smooth] coordinates {(0.05,0.28) (0.38,0.56) (0.70,0.22) (1.02,0.72) (1.35,0.45) (1.68,0.74) (1.92,0.58)};
+    \draw[dlTeal, line width=0.95pt] plot[smooth] coordinates {(0.05,0.65) (0.38,0.34) (0.70,0.58) (1.02,0.24) (1.35,0.50) (1.68,0.26) (1.92,0.42)};
+    \draw[dlCoral, densely dashed, line width=0.8pt] (1.92,-0.12) -- (1.92,0.92);
+    \node[font=\scriptsize\sffamily\bfseries, text=dlCoral, above] at (1.92, 0.90) {$t$};
+  \end{scope}
+
+  % --- Strict Causality Barrier ---
+  \draw[dlCoral, line width=1.45pt, dashed] (17.90, -2.95) -- (17.90, 2.65);
+  \node[fill=white, draw=dlCoral, rounded corners=2.5pt, inner sep=2.5pt,
+        font=\scriptsize\sffamily\bfseries, text=dlCoral, align=center]
+    at (17.90, 2.08) {Causal Barrier\\$\partial \mathbf{o}_t / \partial \mathbf{x}_{>t} = \mathbf{0}$};
+
+  % --- Main Pipeline Arrows with Tensor Shapes ---
+  \draw[dlarrow] (raw.east) -- (front.west)
+    node[midway, above=3pt, tensoredge] {[B, t, C]};
+
+  \draw[dlarrow] (front.east) -- (update.west)
+    node[midway, above=3pt, tensoredge] {[B, d]}
+    node[midway, below=3pt, font=\scriptsize\sffamily, text=dlSlate] {$\mathbf{u}_t$};
+
+  \draw[dlarrow] (update.east) -- (readout.west)
+    node[midway, above=3pt, tensoredge] {[B, d]}
+    node[midway, below=3pt, font=\scriptsize\sffamily, text=dlSlate] {$\mathbf{o}_t$};
+
+  % Prediction arrow crossing causal barrier cleanly
+  \draw[dlresarrow, draw=dlPurple] (readout.east) -- (target.west)
+    node[midway, above=4pt, tensoredge, text=dlPurple] {[B, H, C\_y]};
+
+  % --- Recurrent State Feedback Loop (Strictly inside corebox) ---
+  \draw[dlarrow, draw=dlAmber, line width=1.05pt]
+    ($(stateprev.north) + (0.65, 0)$) -- ($(stateprev.north |- update.south) + (0.65, 0)$)
+    node[midway, left=3pt, tensoredge, text=dlAmber] {[B, n\_h, d\_v, d\_k]};
+
+  % Route S_t cleanly from right edge of update.south to top of delay
+  \draw[dlarrow, draw=dlAmber, line width=1.05pt]
+    ($(update.south east) + (-0.30, 0)$) |- (12.40, -0.55) -- (delay.north)
+    node[pos=0.35, right=3pt, font=\scriptsize\sffamily\bfseries, text=dlAmber] {$\mathbf{S}_t$};
+
+  \draw[dlarrow, draw=dlAmber, line width=1.05pt] (delay.west) -- (stateprev.east);
+
+  % --- Blocked Future Arrow ---
+  \draw[dlbackarrow] (futurex.west) -- (18.14, -1.55);
+  \node[font=\small\bfseries, text=dlCoral] at (18.02, -1.55) {$\times$};
+
+  % --- Bottom Paradigm Note (Contained cleanly inside left panel) ---
+  \node[font=\scriptsize\sffamily, text=dlSlate, anchor=west] at (0.10, -2.62) {
+    \textbf{Memory Paradigm:} \quad
+    Non-parametric cache $\mathcal{M}_t$ ($O(t)$ memory, Ch.~3) \quad vs. \quad
+    Compressed matrix state $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ ($O(1)$ memory, Ch.~4--7)
+  };
+
+\end{tikzpicture}
+\end{document}

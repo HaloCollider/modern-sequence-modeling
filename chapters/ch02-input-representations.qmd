@@ -1,0 +1,526 @@
+# Input Representations {#sec-ch02}
+
+A raw multivariate continuous observation stream $\mathbf{x}_{1:T} \in \mathbb{R}^{T \times C}$ cannot enter a deep sequence backbone unconditioned without either destabilizing optimization or violating strict causality. Physical and economic processes exhibit unbounded level drift, multi-decade scale shifts across channels, heavy-tailed jump innovations, redundant high-frequency oversampling, and asynchronous missing observations. An input front-end $\mathcal{E}: \mathbb{R}^{T \times C} \to \mathbb{R}^{N_p \times d}$ must resolve three simultaneous mathematical constraints: mapping non-stationary amplitudes into a well-conditioned operating range, compressing raw length $T$ into token count $N_p$ without aliasing informative frequency bands, and preserving strict $\mathcal{F}_t$-measurability so that no realization $\mathbf{x}_s$ with $s > t$ enters any representation or normalization statistic consumed at forecast origin $t$.
+
+Every front-end mechanism carries an irreducible trade-off. Normalizing over short causal windows tracks abrupt regime shifts rapidly but injects estimation variance into normalized activations; aggregating contiguous bars into patches lowers downstream complexity from $O(T^2)$ to $O((T/S_p)^2)$ but breaks sub-patch shift equivariance and introduces spectral aliasing whenever the projection width falls below the stride; discretizing scalars into finite vocabularies enables distribution-free categorical training but imposes an algebraic quantization distortion floor under heavy-tailed inputs. Developing these trade-offs quantitatively establishes the leak-free interface between raw stochastic streams (@sec-ch01) and the temporal operators of Part II.
+
+## Causal Instance Normalization {#sec-ch02-normalization}
+
+### Failure of Global Standardization {#sec-ch02-global-std}
+
+Standard supervised pipelines rescale each input channel using fixed moments $(\mu_c^{\mathrm{tr}}, \sigma_c^{\mathrm{tr}})$ computed once over a training split, yielding $\tilde{x}_{t,c}^{\mathrm{glob}} = (x_{t,c} - \mu_c^{\mathrm{tr}}) / \sigma_c^{\mathrm{tr}}$. On stationary i.i.d. data, global standardization centers every feature near zero with unit variance. On non-stationary continuous processes, it fails structurally.
+
+Consider a locally heteroscedastic process with drifting mean $\mu_{t,c}$ and time-varying scale $\sigma_{t,c} > 0$,
+$$
+x_{t,c} = \mu_{t,c} + \sigma_{t,c} \eta_{t,c}, \qquad \mathbb{E}[\eta_{t,c} \mid \mathcal{F}_{t-1}] = 0, \qquad \operatorname{Var}(\eta_{t,c} \mid \mathcal{F}_{t-1}) = 1.
+$$ {#eq-ch02-nonstat-model}
+Applying fixed global moments yields
+$$
+\tilde{x}_{t,c}^{\mathrm{glob}} = \underbrace{\frac{\mu_{t,c} - \mu_c^{\mathrm{tr}}}{\sigma_c^{\mathrm{tr}}}}_{\text{uncorrected level bias}} + \underbrace{\frac{\sigma_{t,c}}{\sigma_c^{\mathrm{tr}}}}_{\text{scale mismatch}} \eta_{t,c}.
+$$ {#eq-ch02-global-mismatch}
+Whenever the process contains a unit root, secular trend, or regime jump such that $|\mu_{t,c} - \mu_c^{\mathrm{tr}}| \gg \sigma_c^{\mathrm{tr}}$, the first term in @eq-ch02-global-mismatch pushes pre-activations into saturated regions of bounded gates ($\operatorname{sigmoid}$, $\tanh$) and collapses the effective directional resolution of subsequent layer normalizations: if $\|\boldsymbol{\mu}_t - \boldsymbol{\mu}^{\mathrm{tr}}\|_2 \gg \|\boldsymbol{\sigma}_t\|_2$, then $\operatorname{RMSNorm}(\tilde{\mathbf{x}}_t^{\mathrm{glob}})$ points almost entirely along the static drift vector, burying the local innovation $\eta_{t,c}$ below floating-point rounding noise. Equally damaging, when a pooled foundation model trains jointly across heterogeneous series whose scales span orders of magnitude ($\sigma_{t,c} / \sigma_c^{\mathrm{tr}} \in [10^{-3}, 10^3]$), unweighted $L_2$ objectives allocate gradient energy proportionally to $(\sigma_{t,c} / \sigma_c^{\mathrm{tr}})^2$, causing high-amplitude entities and volatility bursts to dominate parameter updates while quiet regimes receive negligible signal.
+
+Batch normalization across the mini-batch axis $B$ does not cure this defect. Computing moments across $B$ mixes unrelated entities measured in incompatible physical units, destroys cross-entity equivariance, and introduces a train-test distribution mismatch whenever streaming inference operates at batch size $B = 1$ under an unseen scale regime. Conditioning must therefore act *per instance* and *per channel* along the temporal axis.
+
+### Full Window Versus Causal RevIN {#sec-ch02-causal-revin}
+
+Reversible Instance Normalization (RevIN) [@kim2022revin] resolves static cross-instance level and scale shift by normalizing every input window using its own per-channel empirical moments and inverting the exact affine map at the forecast output. Given a context window $\mathbf{x}_{1:T} \in \mathbb{R}^{T \times C}$, full-window RevIN computes
+$$
+\hat{\boldsymbol{\mu}}_{1:T} = \frac{1}{T} \sum_{s=1}^T \mathbf{x}_s, \qquad
+\hat{\boldsymbol{\sigma}}_{1:T}^2 = \frac{1}{T} \sum_{s=1}^T (\mathbf{x}_s - \hat{\boldsymbol{\mu}}_{1:T})^{\odot 2},
+$$ {#eq-ch02-revin-moments}
+normalizes each step with learnable channelwise affine parameters $\boldsymbol{\gamma}, \boldsymbol{\beta} \in \mathbb{R}^C$ and variance floor $\varepsilon > 0$,
+$$
+\tilde{\mathbf{x}}_t = \boldsymbol{\gamma} \odot \frac{\mathbf{x}_t - \hat{\boldsymbol{\mu}}_{1:T}}{\sqrt{\hat{\boldsymbol{\sigma}}_{1:T}^2 + \varepsilon}} + \boldsymbol{\beta},
+$$ {#eq-ch02-revin-fwd}
+passes $\tilde{\mathbf{x}}_{1:T}$ through the backbone to obtain normalized horizon forecasts $\tilde{\mathbf{y}}_{T+1:T+H}$, and restores the original physical scale via the exact inverse map:
+$$
+\widehat{\mathbf{y}}_{T+h} = \sqrt{\hat{\boldsymbol{\sigma}}_{1:T}^2 + \varepsilon} \odot \left( \frac{\tilde{\mathbf{y}}_{T+h} - \boldsymbol{\beta}}{\boldsymbol{\gamma}} \right) + \hat{\boldsymbol{\mu}}_{1:T}, \qquad h = 1, \dots, H.
+$$ {#eq-ch02-revin-inv}
+The learnable parameters $(\boldsymbol{\gamma}, \boldsymbol{\beta})$ allow the network to preserve a non-trivial baseline mean and variance entering the backbone while retaining exact invertibility provided $\gamma_c \neq 0$ (enforced in practice via $\gamma_c = \operatorname{softplus}(\tilde{\gamma}_c) + \varepsilon_\gamma$ or fixed $\boldsymbol{\gamma} = \mathbf{1}, \boldsymbol{\beta} = \mathbf{0}$).
+
+Full-window RevIN is strictly causal *only* in an encoder-decoder setup where a single fixed history $\mathbf{x}_{1:T}$ predicts a single post-window horizon $\mathbf{y}_{T+1:T+H}$ at terminal origin $t = T$. Modern causal foundation models, however, train densely with teacher forcing across *all* interior forecast origins $t \in \{1, \dots, T - H\}$ inside a single sequence pass of length $T$ (as in decoder-only Transformers, Mamba, and DeltaNet). Applying @eq-ch02-revin-moments once across the training window $1:T$ violates strict causality at every step $t < T$: the moments $(\hat{\boldsymbol{\mu}}_{1:T}, \hat{\boldsymbol{\sigma}}_{1:T})$ depend on future observations $\mathbf{x}_{t+1:T}$, leaking target information backward into $\tilde{\mathbf{x}}_t$. The same breach occurs whenever preprocessing normalizes a concatenated slice containing both context and target horizon.
+
+Eliminating lookahead leakage during dense causal training and online streaming requires replacing static window moments with $\mathcal{F}_t$-measurable running estimators.
+
+::: {#def-ch02-causal-revin}
+## Strictly Causal Reversible Normalization
+Let $\{w_{t,s}\}_{1 \le s \le t}$ be a non-negative causal weight kernel satisfying $w_{t,s} \ge 0$, $w_{t,s} = 0$ for $s > t$, and $\sum_{s=1}^t w_{t,s} = 1$ for every $t \ge 1$. The strictly causal running mean and variance estimators are
+$$
+\hat{\boldsymbol{\mu}}_t = \sum_{s=1}^t w_{t,s} \mathbf{x}_s, \qquad
+\hat{\boldsymbol{\sigma}}_t^2 = \sum_{s=1}^t w_{t,s} (\mathbf{x}_s - \hat{\boldsymbol{\mu}}_t)^{\odot 2}.
+$$ {#eq-ch02-causal-moments}
+Strictly causal reversible normalization maps each step $t$ via
+$$
+\tilde{\mathbf{x}}_t = \boldsymbol{\gamma} \odot \frac{\mathbf{x}_t - \hat{\boldsymbol{\mu}}_t}{\sqrt{\hat{\boldsymbol{\sigma}}_t^2 + \varepsilon}} + \boldsymbol{\beta},
+$$ {#eq-ch02-causal-fwd}
+and denormalizes every multi-horizon prediction emitted at origin $t$ using exclusively the origin-$t$ moments $(\hat{\boldsymbol{\mu}}_t, \hat{\boldsymbol{\sigma}}_t)$:
+$$
+\widehat{\mathbf{y}}_{t+h \mid t} = \sqrt{\hat{\boldsymbol{\sigma}}_t^2 + \varepsilon} \odot \left( \frac{\tilde{\mathbf{y}}_{t+h \mid t} - \boldsymbol{\beta}}{\boldsymbol{\gamma}} \right) + \hat{\boldsymbol{\mu}}_t, \qquad h = 1, \dots, H.
+$$ {#eq-ch02-causal-inv}
+:::
+
+Two causal kernels dominate practical implementations. The **causal rolling window** of length $W$ assigns uniform weight $w_{t,s} = \frac{1}{\min(t, W)} \mathbb{I}[t - W + 1 \le s \le t]$, computable in parallel over a length-$T$ batch in $O(T C)$ operations via cumulative sums (using Welford updates or shifted float64 prefix sums to prevent catastrophic cancellation in $\sum x^2 - (\sum x)^2$ when $|\mu_{t,c}| \gg \sigma_{t,c}$). The **causal exponentially weighted moving average (EWMA)** with decay factor $\lambda \in (0, 1)$ assigns geometric weights $w_{t,s} = \frac{(1 - \lambda)\lambda^{t-s}}{1 - \lambda^t}$, corresponding to an effective window length $W_{\mathrm{eff}} = (1 + \lambda) / (1 - \lambda)$ and half-life $t_{1/2} = \ln 2 / \ln(1/\lambda)$. Its exact bias-corrected streaming update requires only $O(C)$ persistent state per series:
+$$
+\begin{aligned}
+\hat{\boldsymbol{\mu}}_t &= \hat{\boldsymbol{\mu}}_{t-1} + \eta_t (\mathbf{x}_t - \hat{\boldsymbol{\mu}}_{t-1}), \\
+\hat{\boldsymbol{\sigma}}_t^2 &= (1 - \eta_t) \left( \hat{\boldsymbol{\sigma}}_{t-1}^2 + \eta_t (\mathbf{x}_t - \hat{\boldsymbol{\mu}}_{t-1})^{\odot 2} \right),
+\end{aligned}
+$$ {#eq-ch02-ewma-welford}
+with adaptive step size $\eta_t = (1 - \lambda) / (1 - \lambda^t)$ (initialized at $\hat{\boldsymbol{\mu}}_0 = \mathbf{0}, \hat{\boldsymbol{\sigma}}_0^2 = \mathbf{0}$, so $\eta_1 = 1$ gives $\hat{\boldsymbol{\mu}}_1 = \mathbf{x}_1$ and $\hat{\boldsymbol{\sigma}}_1^2 = \mathbf{0}$, stabilized by $\varepsilon$ during warmup). Unlike the naive difference of moments $\mathbf{q}_t/c_t - \hat{\boldsymbol{\mu}}_t^{\odot 2}$, the West–Welford recursion @eq-ch02-ewma-welford is unconditionally non-negative in floating-point arithmetic and invariant to arbitrarily large constant offsets in $\mathbf{x}_t$.
+
+![Comparison between non-causal full-window RevIN (left), where window moments computed over $1:T$ leak future realizations $s > t$ into interior representations $\tilde{\mathbf{x}}_t$ and denormalization heads, and strictly causal rolling or EWMA reversible normalization (right), where both input standardization and multi-horizon inverse scaling at origin $t$ depend solely on $\mathcal{F}_t$-measurable running moments $(\hat{\boldsymbol{\mu}}_t, \hat{\boldsymbol{\sigma}}_t)$.](../figures/ch02/fig02_01_causal_revin_diagram){#fig-ch02-causal-revin width="98%"}
+
+Replacing static window RevIN with causal rolling or EWMA normalization eliminates lookahead leakage (@fig-ch02-causal-revin), but introduces two concrete costs. First, estimating $(\hat{\boldsymbol{\mu}}_t, \hat{\boldsymbol{\sigma}}_t)$ over finite effective sample size $W_{\mathrm{eff}}$ creates a classical **tracking-versus-variance trade-off**: under i.i.d. Gaussian inputs, the standardized ratio $(x_{t,c} - \hat{\mu}_{t-1,c}) / \hat{\sigma}_{t-1,c}$ follows a scaled Student-$t$ law with $W_{\mathrm{eff}} - 1$ degrees of freedom, inflating input kurtosis when $W_{\mathrm{eff}}$ is small; conversely, large $W_{\mathrm{eff}}$ reduces moment estimation variance at rate $O(W_{\mathrm{eff}}^{-1})$ but lags behind sudden mean or scale jumps for $\Theta(W_{\mathrm{eff}})$ steps. Second, anchoring the inverse map @eq-ch02-causal-inv at origin $t$ implicitly assumes that $(\mu_{t+h}, \sigma_{t+h})$ remains close to $(\hat{\boldsymbol{\mu}}_t, \hat{\boldsymbol{\sigma}}_t)$ across horizon $H$. Under strong deterministic trends, $\mathbf{y}_{t+h} - \hat{\boldsymbol{\mu}}_t$ grows linearly with $h$, forcing the backbone to predict non-zero normalized drift; under regime jumps that occur between $t$ and $t+H$, the fixed origin-$t$ scale cannot anticipate the unobserved post-origin scale shift without an explicit conditional scale head (@sec-ch11).
+
+### Lookahead Leakage From Window Statistics {#sec-ch02-leakage-proof}
+
+To quantify why full-window normalization invalidates dense causal training and walk-forward evaluation even when every layer inside the backbone is strictly causal, we derive both the exact upper-triangular Jacobian and the deterministic target leakage induced by full-window moments.
+
+::: {#prp-ch02-window-leakage}
+## Lookahead Bias of Full Window Normalization
+Let $\mathbf{x}_{1:T} \in \mathbb{R}^{T \times C}$ be normalized channelwise via full-window RevIN (@eq-ch02-revin-moments–@eq-ch02-revin-fwd) with $\gamma_c \neq 0$ and $\varepsilon \ge 0$, and write $s_c = \sqrt{\hat{\sigma}_{1:T, c}^2 + \varepsilon}$ and $z_{t,c} = (x_{t,c} - \hat{\mu}_{1:T, c}) / s_c$. Then:
+
+1. **Non-zero upper-triangular Jacobian**: For every channel $c$ and every pair of time indices $1 \le t < s \le T$,
+   $$
+   \frac{\partial \tilde{x}_{t,c}}{\partial x_{s,c}} = -\frac{\gamma_c}{T s_c} \left( 1 + z_{t,c} z_{s,c} \right).
+   $$ {#eq-ch02-leak-jacobian}
+   Consequently, $\partial \tilde{\mathbf{x}}_t / \partial \mathbf{x}_s \neq \mathbf{0}$ almost surely for every future step $s > t$.
+
+2. **Exact future-mean conservation**: For every forecast origin $t \in \{1, \dots, T-1\}$, the normalized suffix mean is a deterministic linear function of the strictly causal prefix $\tilde{x}_{1:t, c}$:
+   $$
+   \frac{1}{T - t} \sum_{s=t+1}^T z_{s,c} = -\frac{t}{T - t} \bar{z}_{1:t, c}, \qquad \bar{z}_{1:t, c} = \frac{1}{t} \sum_{j=1}^t z_{j,c}.
+   $$ {#eq-ch02-suffix-conservation}
+   In particular, when $\varepsilon = 0$, the suffix second moment obeys $\frac{1}{T-t}\sum_{s=t+1}^T z_{s,c}^2 = \frac{T - \sum_{j=1}^t z_{j,c}^2}{T-t}$, and at $t = T - 1$ the terminal target $z_{T,c} = -\sum_{j=1}^{T-1} z_{j,c}$ is reconstructed with exact zero error.
+
+3. **Spurious predictability on pure white noise**: If $x_{1,c}, \dots, x_{T,c}$ are i.i.d. with finite variance (true causal $R^2 = 0$), a strictly causal linear predictor $\hat{z}_{t+1, c} = -\frac{t}{T-t} \bar{z}_{1:t, c}$ observing only normalized prefix inputs achieves spurious out-of-sample coefficient of determination
+   $$
+   R^2_{\mathrm{leak}}(t) = \frac{t}{(T - t)(T - 1)}, \qquad t = 1, \dots, T - 1,
+   $$ {#eq-ch02-white-noise-leak}
+   rising monotonically from $\frac{1}{(T-1)^2}$ at $t=1$ to $R^2_{\mathrm{leak}}(T-1) = 1$ at the final step. By contrast, under strictly causal normalization (@def-ch02-causal-revin), $\partial \tilde{\mathbf{x}}_t / \partial \mathbf{x}_s = \mathbf{0}$ for all $s > t$ and $R^2_{\mathrm{leak}}(t) = 0$ identically.
+:::
+
+::: {.proof}
+Drop the channel subscript $c$ for readability. Differentiating $\hat{\mu}_{1:T} = \frac{1}{T} \sum_{j=1}^T x_j$ with respect to $x_s$ yields $\partial \hat{\mu}_{1:T} / \partial x_s = 1/T$. Differentiating $\hat{\sigma}_{1:T}^2 = \frac{1}{T} \sum_{j=1}^T (x_j - \hat{\mu}_{1:T})^2$ gives
+$$
+\frac{\partial \hat{\sigma}_{1:T}^2}{\partial x_s} = \frac{2}{T}(x_s - \hat{\mu}_{1:T}) - \frac{2}{T^2}\sum_{j=1}^T (x_j - \hat{\mu}_{1:T}) = \frac{2}{T}(x_s - \hat{\mu}_{1:T}),
+$$
+since the centered deviations sum to zero. Hence $\partial s / \partial x_s = \frac{1}{2 s} \frac{\partial \hat{\sigma}_{1:T}^2}{\partial x_s} = \frac{x_s - \hat{\mu}_{1:T}}{T s} = \frac{z_s}{T}$. Applying the quotient rule to $z_t = (x_t - \hat{\mu}_{1:T}) / s$ for $s \neq t$ gives
+$$
+\frac{\partial z_t}{\partial x_s} = \frac{-\frac{1}{T} s - (x_t - \hat{\mu}_{1:T}) \frac{z_s}{T}}{s^2} = -\frac{1}{T s}(1 + z_t z_s).
+$$
+Multiplying by $\gamma$ establishes @eq-ch02-leak-jacobian.
+
+For part (2), summing $z_j = (x_j - \hat{\mu}_{1:T}) / s$ over $j = 1, \dots, T$ yields $\sum_{j=1}^T z_j = 0$, so $\sum_{s=t+1}^T z_s = -\sum_{j=1}^t z_j = -t \bar{z}_{1:t}$, proving @eq-ch02-suffix-conservation. When $\varepsilon = 0$, $\sum_{j=1}^T z_j^2 = T$, giving the exact suffix second-moment identity immediately. Note that $\bar{z}_{1:t}$ is recoverable directly from $\tilde{x}_{1:t}$ via $\bar{z}_{1:t} = \frac{1}{\gamma}(\frac{1}{t}\sum_{j=1}^t \tilde{x}_j - \beta)$.
+
+For part (3), when $x_1, \dots, x_T$ are i.i.d., the normalized variables $z_1, \dots, z_T$ are exchangeable with $\mathbb{E}[z_j] = 0$ and common variance $v = \operatorname{Var}(z_j) > 0$. Expanding $0 = \operatorname{Var}(\sum_{j=1}^T z_j) = T v + T(T-1)\operatorname{Cov}(z_i, z_j)$ yields $\operatorname{Cov}(z_i, z_j) = -v / (T - 1)$ for all $i \neq j$. Therefore,
+$$
+\operatorname{Var}(\bar{z}_{1:t}) = \frac{1}{t^2}\left( t v - \frac{t(t-1) v}{T - 1} \right) = \frac{(T - t) v}{t(T - 1)}, \qquad
+\operatorname{Cov}(z_{t+1}, \bar{z}_{1:t}) = -\frac{v}{T - 1}.
+$$
+The linear projection of $z_{t+1}$ onto $\bar{z}_{1:t}$ has slope $\operatorname{Cov}(z_{t+1}, \bar{z}_{1:t}) / \operatorname{Var}(\bar{z}_{1:t}) = -\frac{t}{T-t}$ and explained variance ratio
+$$
+R^2_{\mathrm{leak}}(t) = \frac{\operatorname{Cov}(z_{t+1}, \bar{z}_{1:t})^2}{v \operatorname{Var}(\bar{z}_{1:t})} = \frac{v^2 / (T-1)^2}{v^2 (T - t) / (t(T - 1))} = \frac{t}{(T - t)(T - 1)}.
+$$
+Under @def-ch02-causal-revin, $\hat{\boldsymbol{\mu}}_t$ and $\hat{\boldsymbol{\sigma}}_t$ depend only on $\mathbf{x}_{1:t}$, so $\partial \tilde{\mathbf{x}}_t / \partial \mathbf{x}_s = \mathbf{0}$ for all $s > t$, ensuring $\tilde{\mathbf{x}}_{1:t} \perp x_{t+1}$ for any i.i.d. stream.
+:::
+
+@prp-ch02-window-leakage exposes a subtle pathology in multi-horizon autoregressive training. A causal backbone trained with full-window RevIN learns to invert the conservation law @eq-ch02-suffix-conservation, exploiting the artificial negative autocorrelation $\rho = -1/(T-1)$ toward the end of every training window—behavior that vanishes completely under online streaming deployment where future realizations are unavailable. Even for multi-horizon direct forecasting at a fixed split, computing normalization statistics over a rolling window that overlaps any target horizon $t+1 : t+H$ triggers the identical leakage mechanism (@sec-ch12).
+
+### Variance Stabilizing Tail Transformations {#sec-ch02-tail-transforms}
+
+Causal affine standardization centers and rescales the bulk of a distribution, yet it preserves tail heaviness identically: if $x_{t,c}$ has power-law tails $\mathbb{P}(|x_{t,c}| > u) \sim c_\nu u^{-\nu}$ with tail index $\nu \in (2, 4]$, then $\tilde{x}_{t,c}$ inherits the exact same tail index $\nu$ and infinite fourth moment. Two operational failures follow immediately:
+
+1. **Post-shock variance masking**: A single jump shock $|x_{t_0, c} - \hat{\mu}_{t_0-1, c}| = 20 \hat{\sigma}_{t_0-1, c}$ inflates a width-$W$ rolling variance by a factor of $1 + 400 / W$ for the entire next $W$ steps (for $W = 64$, scale $\hat{\sigma}_t$ jumps by $2.7\times$). Until the shock exits the window at $t_0 + W$, subsequent normal realizations are compressed toward zero, creating a spurious "quiet" regime purely as an estimator artifact.
+2. **Activation and gradient explosion**: Extreme normalized inputs $|\tilde{x}_{t,c}| \gg 10$ saturate query-key inner products in attention layers (@sec-ch03), destabilize multiplicative state updates in linear recurrences and delta rules (@sec-ch06), and induce unbounded gradient steps under quadratic loss functions (@sec-ch11).
+
+Two smooth, odd-symmetric, strictly monotone variance-stabilizing maps address extreme realizations after causal standardization: the **signed log-modulus** transform $\psi_{\mathrm{log}}(z; c) = \operatorname{sgn}(z)\ln(1 + |z|/c)$ and the **inverse hyperbolic sine** transform
+$$
+\psi_{\mathrm{asinh}}(z; c) = c \operatorname{arcsinh}\left(\frac{z}{c}\right) = c \ln\left(\frac{z}{c} + \sqrt{1 + \frac{z^2}{c^2}}\right), \qquad c > 0.
+$$ {#eq-ch02-arcsinh}
+Although both maps compress extreme magnitudes logarithmically, $\psi_{\mathrm{asinh}}$ resolves a concrete analytical defect of $\psi_{\mathrm{log}}$: while $\psi_{\mathrm{log}}$ is $C^1$ at the origin with $\psi_{\mathrm{log}}'(0) = 1/c$, its second derivative $\psi_{\mathrm{log}}''(z) = -\operatorname{sgn}(z)/(c + |z|)^2$ has a jump discontinuity of $2/c^2$ at $z = 0$, introducing a curvature kink precisely where the highest probability density sits. By contrast, $\psi_{\mathrm{asinh}}(\cdot; c)$ is real-analytic ($C^\infty$) everywhere on $\mathbb{R}$ with Taylor expansion
+$$
+\psi_{\mathrm{asinh}}(z; c) = z - \frac{z^3}{6 c^2} + O\left(\frac{z^5}{c^4}\right) \qquad (|z| \ll c),
+$$ {#eq-ch02-arcsinh-taylor}
+acting as a near-exact identity in the linear bulk $|z| \le c$ (typically $c \in [1, 3]$ in standardized units) while compressing power-law tails into sub-exponential tails: if $\mathbb{P}(|Z| > u) \sim L u^{-\nu}$ for any $\nu > 0$, then for $v \gg c$,
+$$
+\mathbb{P}\left(|\psi_{\mathrm{asinh}}(Z; c)| > v\right) = \mathbb{P}\left(|Z| > c \sinh(v/c)\right) \sim L \left(\frac{c}{2}\right)^{-\nu} \exp\left(-\frac{\nu v}{c}\right),
+$$ {#eq-ch02-arcsinh-subexp}
+rendering *all* polynomial moments of $\psi_{\mathrm{asinh}}(Z; c)$ finite even when $Z$ itself lacks a finite variance ($\nu \le 2$). Moreover, $\psi_{\mathrm{asinh}}$ admits a closed-form inverse $\psi_{\mathrm{asinh}}^{-1}(u; c) = c \sinh(u / c)$ and an exact positive Jacobian $\psi_{\mathrm{asinh}}'(z; c) = (1 + z^2 / c^2)^{-1/2}$ required for exact change-of-variables likelihood scoring.
+
+To prevent post-shock variance masking inside the normalization estimator itself, the quadratic sample variance in @eq-ch02-causal-moments can be replaced by a causal robust scale estimator—either a rolling median absolute deviation $\hat{\sigma}_t^{\mathrm{MAD}} = 1.4826 \cdot \operatorname{median}_{s \le t}|x_s - \hat{m}_t|$ (consistent for $\sigma$ under normality) or a Huber-winsorized EWMA variance that clips squared innovations $(\mathbf{x}_t - \hat{\boldsymbol{\mu}}_{t-1})^{\odot 2}$ at $\kappa^2 \hat{\boldsymbol{\sigma}}_{t-1}^2$ (e.g., $\kappa = 4$). The trade-off is statistical efficiency versus breakdown robustness: under light-tailed Gaussian inputs, MAD incurs a $2.72\times$ higher asymptotic estimation variance than the sample standard deviation and lacks an $O(1)$ per-step streaming update (requiring $O(\log W)$ maintenance of an order-statistic tree), whereas Huber-clipped EWMA retains $O(C)$ streaming cost but can underestimate genuine persistent volatility regime transitions if $\kappa$ is set too aggressively.
+
+::: {.callout-note appearance="minimal"}
+**Remark (Inversion Bias Under Nonlinear Compression).** Applying $\psi_{\mathrm{asinh}}$ solely to the *inputs* $\tilde{\mathbf{x}}_t$ introduces zero output distortion while stabilizing backbone activations. If $\psi_{\mathrm{asinh}}$ is also applied to *targets* $y_{t+h}$, inverting a point forecast via $\hat{y} = c \sinh(\hat{u} / c)$ is strictly biased for the conditional mean by Jensen's inequality ($\mathbb{E}[\sinh(U/c)] \neq \sinh(\mathbb{E}[U/c])$), and small prediction errors $\delta$ in the transformed tail amplify exponentially as $\cosh(u/c) |\delta|$. Target-space nonlinear transforms must therefore be paired either with quantile readouts—which commute exactly with any strictly increasing map, $Q_\tau(\psi(Y) \mid \mathcal{F}_t) = \psi(Q_\tau(Y \mid \mathcal{F}_t))$—or with continuous density heads incorporating the exact log-Jacobian $-\frac{1}{2}\ln(1 + y^2/c^2)$ (@sec-ch11).
+:::
+
+## Temporal Patching {#sec-ch02-patching}
+
+### Patch Framing and Tensor Geometry {#sec-ch02-patch-geometry}
+
+Feeding raw pointwise bars $\mathbf{x}_t \in \mathbb{R}^C$ directly into a temporal backbone via a linear embedding $\mathbf{u}_t = \mathbf{W}_{\mathrm{in}} \mathbf{x}_t + \mathbf{b}_{\mathrm{in}}$ suffers from two compounding inefficiencies on continuous streams. First, a single isolated sample $\mathbf{x}_t$ carries almost no local morphological structure—slope, curvature, local oscillation amplitude, and burst shape are encoded only across contiguous neighborhoods—forcing early attention or recurrence layers to spend representation capacity assembling basic finite differences. Second, adjacent samples in oversampled continuous streams are highly autocorrelated, so retaining raw sequence length $T$ inflates causal attention compute by $O(T^2)$ and forces recurrent models to execute $T$ sequential state updates over redundant ticks.
+
+Temporal patching [@nie2023patchtst; @das2024timesfm] resolves both bottlenecks by unfolding the normalized stream $\tilde{\boldsymbol{\mathsf{X}}} \in \mathbb{R}^{B \times T \times C}$ into a sequence of $N_p$ local temporal windows of width $P$ separated by stride $S_p \ge 1$:
+$$
+N_p = \left\lfloor \frac{T - P}{S_p} \right\rfloor + 1 \qquad (T \ge P).
+$$ {#eq-ch02-patch-count}
+Each patch $p \in \{1, \dots, N_p\}$ collects the contiguous slice $\mathbf{P}_p = \tilde{\mathbf{x}}_{a_p : \tau_p} \in \mathbb{R}^{P \times C}$ spanning start index $a_p = 1 + (p - 1) S_p$ to right-aligned end index $\tau_p = P + (p - 1) S_p$. Two contraction topologies map the unfolded patch tensor into backbone tokens:
+
+1. **Channel-mixing patch projection**: flatten each multivariate patch $\operatorname{vec}(\mathbf{P}_p) \in \mathbb{R}^{PC}$ and project via a linear or residual MLP stem $\mathbf{W}_{\mathrm{in}} \in \mathbb{R}^{d \times PC}$:
+   $$
+   \begin{aligned}
+   \mathbf{u}_p &= \mathbf{W}_{\mathrm{in}} \operatorname{vec}(\mathbf{P}_p) + \mathbf{b}_{\mathrm{in}} \in \mathbb{R}^d, \\
+   [B, T, C] &\xrightarrow{\text{unfold}} [B, N_p, PC] \xrightarrow{\text{proj}} [B, N_p, d].
+   \end{aligned}
+   $$ {#eq-ch02-patch-cm}
+2. **Channel-independent patch projection** [@nie2023patchtst; @das2024timesfm]: fold the variate axis into the batch dimension so that a single shared univariate projection $\mathbf{W}_{\mathrm{in}} \in \mathbb{R}^{d \times P}$ embeds every channel separately:
+   $$
+   [B, T, C] \xrightarrow{\text{reshape}} [BC, T, 1] \xrightarrow{\text{unfold}} [BC, N_p, P] \xrightarrow{\text{proj}} [BC, N_p, d].
+   $$ {#eq-ch02-patch-ci}
+   The statistical bias-variance trade-off between channel-independent weight sharing and explicit cross-variate mixing is analyzed in @sec-ch10.
+
+In both layouts, sequence length compresses by a factor $T / N_p \approx S_p$. For attention backbones, prefill FLOPs and KV-cache memory drop by $S_p^2$ and $S_p$, respectively (a $256\times$ reduction in attention matrix size for non-overlapping $P = S_p = 16$). For linear recurrences and selective state-space models, patching reduces the number of sequential transitions along the time axis by $S_p$, shortening the effective horizon over which the recurrent state must preserve long-range dependencies without forgetting.
+
+![Temporal patching geometry with patch length $P = 4$ and stride $S_p = 2$ over a length-$T=10$ causal history. Valid causal patches terminate at right-aligned timestamps $\tau_p = P + (p-1)S_p \le t$, with the final patch flush against the forecast origin boundary $t=10$. A straddling patch covering bars $9$ through $12$ crosses the causal boundary and leaks horizon targets. The lower panel traces the tensor contraction from raw bars $(B, T, C)$ through unfolded patches $(B, N_p, PC)$ to embedded tokens $(B, N_p, d)$.](../figures/ch02/fig02_02_patching_stride_geometry){#fig-ch02-patching width="96%"}
+
+### Spectral Aliasing and Strided Convolutions {#sec-ch02-aliasing}
+
+Sequence compression by stride $S_p > 1$ is mathematically a multirate downsampling operation. To determine exactly what temporal information is preserved or distorted by patching, we analyze the linear patch projection in the frequency domain.
+
+For a single normalized scalar stream $x_t$ with discrete-time Fourier transform (DTFT) $X(\omega) = \sum_{t \in \mathbb{Z}} x_t e^{-i\omega t}$ on $\omega \in [-\pi, \pi]$, the $j$-th embedded coordinate $u_{p, j}$ ($j \in \{1, \dots, d\}$) produced by a linear patch weight vector $\mathbf{w}_j \in \mathbb{R}^P$ at right-aligned timestamp $\tau_p = p S_p$ (shifting the time origin without loss of generality so $\tau_0 = 0$) is a causal finite impulse response (FIR) filter $h_{j, m} = w_{j, P-1-m}$ ($m = 0, \dots, P-1$) followed by decimation by factor $S_p$:
+$$
+u_{p, j} = \sum_{m=0}^{P-1} h_{j, m} x_{p S_p - m} = (h_j * x)[p S_p].
+$$ {#eq-ch02-patch-fir}
+Let $H_j(\omega) = \sum_{m=0}^{P-1} h_{j, m} e^{-i \omega m}$ denote the frequency response of the $j$-th filter row.
+
+::: {#thm-ch02-patch-aliasing}
+## Polyphase Spectral Aliasing of Temporal Patching
+Let $\mathbf{u}_p \in \mathbb{R}^d$ be the stride-$S_p$, width-$P$ linear patch embedding @eq-ch02-patch-fir of a scalar stream $x_t$ (or analogously a $C$-channel stream via $\mathbf{W}_{\mathrm{in}} \in \mathbb{R}^{d \times PC}$). Then:
+
+1. **Coordinate-wise spectral folding**: The DTFT of every individual coordinate sequence $\{u_{p,j}\}_{p \in \mathbb{Z}}$ at patch-rate angular frequency $\Omega \in [-\pi, \pi]$ satisfies
+   $$
+   U_j(\Omega) = \frac{1}{S_p} \sum_{k=0}^{S_p - 1} H_j\left(\frac{\Omega - 2\pi k}{S_p}\right) X\left(\frac{\Omega - 2\pi k}{S_p}\right).
+   $$ {#eq-ch02-decimation-dtft}
+   Spectral energy in $X(\omega)$ above the patch Nyquist frequency $\omega_{\mathrm{Nyq}}^{\mathrm{patch}} = \pi / S_p$ folds onto baseband frequencies $\Omega \in [-\pi, \pi]$ unless $H_j(\omega) = 0$ for all $|\omega| > \pi / S_p$.
+
+2. **Filter-bank invertibility threshold**: Collect the $d$ coordinates into the $d$-channel polyphase analysis bank $\mathbf{u}_p = \mathbf{W}_{\mathrm{in}} \mathbf{x}_{p S_p - P + 1 : p S_p}$. If $P \ge S_p$ and $\operatorname{rank}(\mathbf{W}_{\mathrm{in}}) = S_p C$ (which requires $d \ge S_p C$ in the channel-mixing layout, or $d \ge S_p$ per channel in the channel-independent layout), then the vector sequence $\{\mathbf{u}_p\}$ uniquely determines $\{x_t\}$ across the entire Nyquist band $[-\pi, \pi]$ with zero information loss. Conversely, if $\operatorname{rank}(\mathbf{W}_{\mathrm{in}}) < S_p C$, the map $\{x_t\} \mapsto \{\mathbf{u}_p\}$ has a non-trivial nullspace containing aliased high-frequency sinusoids $|\omega| > \pi / S_p$ that cannot be recovered by any downstream backbone.
+:::
+
+::: {.proof}
+Write $y_j[n] = (h_j * x)[n]$, whose DTFT is $Y_j(\omega) = H_j(\omega) X(\omega)$. Using the discrete orthogonality identity $\frac{1}{S_p} \sum_{k=0}^{S_p - 1} e^{i \frac{2\pi k}{S_p} n} = \mathbb{I}[S_p \mid n]$, we rewrite the decimated DTFT $U_j(\Omega) = \sum_{p \in \mathbb{Z}} y_j[p S_p] e^{-i \Omega p}$ as
+$$
+\begin{aligned}
+U_j(\Omega) &= \sum_{n \in \mathbb{Z}} y_j[n] \left( \frac{1}{S_p} \sum_{k=0}^{S_p - 1} e^{i \frac{2\pi k}{S_p} n} \right) e^{-i \frac{\Omega}{S_p} n} \\
+&= \frac{1}{S_p} \sum_{k=0}^{S_p - 1} \sum_{n \in \mathbb{Z}} y_j[n] e^{-i \frac{\Omega - 2\pi k}{S_p} n}
+= \frac{1}{S_p} \sum_{k=0}^{S_p - 1} H_j\left(\frac{\Omega - 2\pi k}{S_p}\right) X\left(\frac{\Omega - 2\pi k}{S_p}\right),
+\end{aligned}
+$$
+establishing @eq-ch02-decimation-dtft.
+
+For part (2), partition the raw stream into contiguous non-overlapping length-$S_p$ blocks $\mathbf{b}_p = \operatorname{vec}(\mathbf{x}_{(p-1)S_p+1 : p S_p}) \in \mathbb{R}^{S_p C}$. When $P = S_p$, $\mathbf{u}_p = \mathbf{W}_{\mathrm{in}} \mathbf{b}_p$ is injective on every block if and only if $\operatorname{rank}(\mathbf{W}_{\mathrm{in}}) = S_p C$; when $P > S_p$, the block Toeplitz analysis operator is left-invertible whenever its leading $d \times S_p C$ column block has full column rank $S_p C$ (since the past $P - S_p$ overlap is already determined inductively from preceding blocks). When $\operatorname{rank}(\mathbf{W}_{\mathrm{in}}) < S_p C$, the rank-nullity theorem guarantees a non-zero vector $\mathbf{v} \in \ker(\mathbf{W}_{\mathrm{in}}) \subset \mathbb{R}^{S_p C}$ (or a $S_p$-periodic sequence built from $\mathbf{v}$) whose spectrum is supported on harmonics $\omega_k = 2\pi k / S_p$ ($k \neq 0$) above $\pi/S_p$ and maps identically to $\mathbf{u}_p = \mathbf{0}$.
+:::
+
+@thm-ch02-patch-aliasing clarifies a widespread misconception about patching. Because residual-stream widths in practice satisfy $d \gg P$ (for instance $d = 512$ and $P = S_p = 16$ in a channel-independent model), a linear patch projection is *not* lossy in an information-theoretic sense: the $d$ embedding coordinates collectively carry all $S_p$ polyphase sub-bands. The true mathematical defect of non-overlapping patching ($S_p = P$) is **broken discrete shift equivariance** and **coordinate-wise aliasing**:
+
+- Shifting the raw signal by $\delta \in \{1, \dots, S_p - 1\}$ bars does not translate the token sequence $\mathbf{u}_p$; instead, it applies a phase-dependent linear rotation across the channel dimension $d$. A temporal operator whose weights operate along the patch index $p$ must therefore learn $S_p$ distinct internal templates for every sub-patch motif (such as a step discontinuity or sharp transient pulse), multiplying effective sample complexity on finite datasets.
+- Any low-pass pooling or narrow bottleneck inside the patch stem ($d_{\mathrm{stem}} < S_p$) forces aliasing directly through @eq-ch02-decimation-dtft. For example, uniform boxcar averaging $h_m = 1/P$ yields frequency magnitude $|H(\omega)| = |\sin(\omega P / 2) / (P \sin(\omega / 2))|$, whose first sidelobe near $\omega \approx 3\pi / P$ retains amplitude $2 / (3\pi) \approx 0.212$ ($-13.5\text{ dB}$), folding high-frequency noise energy directly into baseband patch tokens.
+
+**Multi-scale strided causal convolutions** mitigate both defects. Replacing a single jump from stride $1$ to stride $S_p = 2^m$ with $m$ stacked causal convolutional stages of stride $2$ and kernel width $k \ge 4$ (or parallel multi-kernel causal branches with widths $k \in \{3, 7, 15\}$) acts as a learnable anti-aliasing decimation pyramid: each stage attenuates spectral energy in $[\pi/2, \pi]$ prior to $2\times$ decimation while expanding effective receptive overlap beyond $S_p$, smoothing phase transitions across patch boundaries. The cost is increased front-end computation ($O(m k d_{\mathrm{stem}}^2 T)$ FLOPs instead of a single $O(P C d N_p)$ matrix multiply) and a wider initial causal warm-up receptive field of $(k - 1)(2^m - 1) + 1$ bars before the first unpadded token forms.
+
+### Causal Boundary Alignment {#sec-ch02-causal-boundary}
+
+Temporal patching introduces a subtle causal boundary hazard whenever the patch grid interfaces with forecast origin $t$ and horizon $\mathbf{y}_{t+1:t+H}$. A patch $\mathbf{P}_p = \tilde{\mathbf{x}}_{a_p : \tau_p}$ is $\mathcal{F}_t$-measurable if and only if its right endpoint satisfies $\tau_p \le t$.
+
+In bidirectional or fixed-horizon encoder settings [@nie2023patchtst], implementations routinely pad the *right* end of the sequence by replicating the final value $\mathbf{x}_T$ so that $T$ divides $S_p$. In dense causal training over a long continuous stream, however, any patch that **straddles** forecast origin $t$—covering $[t - k, t + P - 1 - k]$ for $0 \le k < P - 1$—mixes historical inputs $\mathbf{x}_{t-k:t}$ with future targets $\mathbf{y}_{t+1:t+P-1-k}$ inside a single token (@fig-ch02-patching), destroying causality identically to full-window RevIN.
+
+Strictly causal framing enforces **right-aligned patch timestamps**:
+
+1. **Terminal flush alignment**: Given history $\mathbf{x}_{1:t}$ terminating at origin $t$, prepend $r = P - t$ left-padding bars when $t < P$ and $r = (P - t) \bmod S_p \in \{0, \dots, S_p - 1\}$ when $t \ge P$ (with accompanying zero validity mask, @sec-ch02-missingness) so that the terminal patch $p = N_p$ ends *exact-flush* at $\tau_{N_p} = t$. Zero bars are discarded at the most recent edge and zero future bars enter any patch.
+2. **Dense causal multi-horizon alignment**: During single-pass training over a stream of length $T$, patch $p$ with right endpoint $\tau_p = P + (p-1)S_p$ predicts target windows anchored strictly after its own right boundary, $\mathbf{y}_{\tau_p + 1 : \tau_p + H}$. In decoder-only next-patch models such as TimesFM [@das2024timesfm], where output patch length $H_{\mathrm{out}}$ may exceed input patch length $P$ (for instance $P = 32$, $H_{\mathrm{out}} = 128$), every output block predicted from $\mathbf{u}_p$ spans $[\tau_p + 1, \tau_p + H_{\mathrm{out}}]$, never overlapping $\mathbf{P}_{1:p}$. To ensure the model handles context lengths not divisible by $P$ at inference time, @das2024timesfm applies random prefix masking to the first $m \in \{0, \dots, P-1\}$ positions of patch $1$ during training.
+
+Causal patching exposes an unavoidable **streaming latency versus state-memory trade-off** at deployment. When raw observations arrive one bar per physical tick and $S_p > 1$, a streaming recurrent or attention backbone faces a binary choice:
+
+- **Block-synchronous updates**: emit predictions only every $S_p$ ticks when a fresh stride-$S_p$ patch completes, incurring up to $S_p - 1$ ticks of staleness between updates.
+- **Polyphase streaming banks**: maintain $S_p$ independent phase-offset recurrent states $\{\mathbf{S}_t^{(r)}\}_{r=0}^{S_p-1}$, advancing state $r = t \bmod S_p$ on every tick using the right-aligned patch $\tilde{\mathbf{x}}_{t-P+1:t}$. This eliminates staleness completely at the exact cost of multiplying inference state memory by $S_p$.
+
+Consequently, low-latency streaming systems operating tick-by-tick favor small strides ($S_p \in \{1, 2, 4\}$), whereas offline long-horizon batch forecasters favor larger strides ($S_p \in \{16, 32\}$).
+
+## Continuous Projections Versus Discretization {#sec-ch02-discretization}
+
+### High Rate Uniform Quantization {#sec-ch02-uniform-quant}
+
+An alternative to projecting continuous scalars or patches linearly into $\mathbb{R}^d$ is **discrete tokenization**, which maps continuous observations into integer symbols $q_t \in \{1, \dots, V\}$ drawn from a finite vocabulary of size $V$ [@ansari2024chronos; @van2017vqvae]. Discretization resolves a genuine limitation of simple continuous regression heads: by formulating forecasting as next-token classification with categorical cross-entropy over $V$ bins, a model can represent arbitrary multimodal, skewed, or asymmetric predictive densities without committing to a parametric family (such as Gaussian or Student-$t$ likelihoods), while directly reusing unmodified language-model backbones and token embeddings.
+
+This flexibility carries exact mathematical costs. First, standard hard one-hot cross-entropy discards metric geometry across bins: placing probability mass on bin $k+1$ incurs the exact same loss as placing mass on bin $k + 500$ for a true realization in bin $k$ unless softened by an explicit metric kernel. Second, the output vocabulary projection imposes an $O(V d)$ parameter and FLOP footprint at every step. Third, and most fundamentally, every finite-alphabet quantizer $Q: \mathbb{R} \to \{c_1, \dots, c_V\}$ incurs irreversible **rate-distortion error** whose scaling with vocabulary size $V$ is governed tightly by the tail decay of the input distribution.
+
+Consider a symmetric $V$-level **uniform scalar quantizer** supported on $[-R, R]$ with bin width $\Delta = 2R / V$, bin edges $e_k = -R + k \Delta$ ($k = 0, \dots, V$), and bin midpoints $c_k = -R + (k - \tfrac{1}{2})\Delta$, as used in Chronos [@ansari2024chronos], where mean-scaled series are uniformly binned on a fixed interval $[-R, R]$ with $V = 4096$ and extreme realizations $|x| > R$ are clipped to boundary bins $c_1$ or $c_V$. For a continuous random variable $X$ with symmetric probability density $f(x)$, the total mean squared quantization distortion decomposes orthogonally into **granular** (in-range) error and **overload** (tail-clipping) error:
+$$
+\begin{aligned}
+D_{\mathrm{unif}}(V, R) &= \mathbb{E}\left[(X - Q_{V,R}(X))^2\right] \\
+&= \underbrace{\sum_{k=1}^V \int_{e_{k-1}}^{e_k} (x - c_k)^2 f(x)\,dx}_{D_{\mathrm{gran}}(V, R)}
+{}+ \underbrace{2 \int_{R}^{\infty} (x - c_V)^2 f(x)\,dx}_{D_{\mathrm{over}}(V, R)}.
+\end{aligned}
+$$ {#eq-ch02-quant-decomp}
+When $f$ is twice continuously differentiable on $[-R, R]$ and $\Delta$ is small (the high-rate Bennett regime), expanding $f(x) = f(c_k) + f'(c_k)(x - c_k) + \frac{1}{2}f''(\xi)(x - c_k)^2$ inside each cell eliminates the odd linear term and yields
+$$
+\int_{e_{k-1}}^{e_k} (x - c_k)^2 f(x)\,dx = \frac{\Delta^3}{12} f(c_k) + O(\Delta^5).
+$$
+Summing over $k = 1, \dots, V$ produces Bennett's high-rate granular distortion approximation:
+$$
+D_{\mathrm{gran}}(V, R) = \frac{\Delta^2}{12} \mathbb{P}(|X| \le R) + O(\Delta^4) = \frac{R^2}{3 V^2} \mathbb{P}(|X| \le R) + O\left(\frac{R^4}{V^4}\right).
+$$ {#eq-ch02-bennett-gran}
+Inside $[-R, R]$, doubling the vocabulary size $V$ quarters granular MSE—a $6\text{ dB}$ gain per bit. On unbounded continuous processes, however, reducing $\Delta = 2R/V$ by shrinking $R$ increases overload error $D_{\mathrm{over}}(V, R)$, while widening $R$ to capture rare extreme excursions inflates granular error quadratically as $R^2 / (3 V^2)$.
+
+### Tail Clipping Under Heavy Tails {#sec-ch02-tail-clipping}
+
+The asymptotic rate of $D_{\mathrm{unif}}(V, R)$ depends starkly on whether $f(x)$ decays exponentially (Gaussian) or algebraically (heavy-tailed Student-$t$). The next theorem proves that under power-law tails, uniform scalar quantization suffers an algebraic collapse in convergence rate even when the clipping range $R$ is tuned optimally for every vocabulary budget $V$.
+
+::: {#thm-ch02-quantization-heavy-tail}
+## Uniform Quantization Distortion Under Heavy Tails
+Let $X$ be a symmetric, zero-mean, unit-variance continuous random variable with density $f(x)$, quantized uniformly on $[-R, R]$ into $V$ bins (taking the boundary reconstruction point $c_V = R$ at high rate, where $R - c_V = \Delta/2 = o(R)$).
+
+1. **Gaussian inputs ($X \sim \mathcal{N}(0, 1)$)**: With standard normal density $\phi(x)$ and survival function $\bar{\Phi}(R) = \int_R^\infty \phi(x)\,dx$, the exact overload distortion is
+   $$
+   D_{\mathrm{over}}^{\mathcal{N}}(R) = 2\left[ (1 + R^2)\bar{\Phi}(R) - R\phi(R) \right] = \frac{4}{R^3}\phi(R)\left(1 + O(R^{-2})\right).
+   $$ {#eq-ch02-gauss-overload}
+   Optimizing $R$ as $V \to \infty$ yields $R^*_{\mathcal{N}}(V) = \sqrt{4 \ln V} + o(1)$ and optimal uniform distortion
+   $$
+   \min_{R > 0} D_{\mathrm{unif}}^{\mathcal{N}}(V, R) = \frac{4 \ln V}{3 V^2}\left(1 + o(1)\right) = \Theta\left(\frac{\ln V}{V^2}\right).
+   $$ {#eq-ch02-gauss-rate}
+
+2. **Power-law heavy tails ($f(x) \sim c_\nu |x|^{-(\nu + 1)}$ as $|x| \to \infty$, tail index $\nu > 2$)**:
+   - For any **fixed** clipping half-range $R$, overload distortion imposes a strictly positive irreducible floor $\lim_{V \to \infty} D_{\mathrm{unif}}(V, R) = D_{\mathrm{over}}(R) > 0$.
+   - As $R \to \infty$, the overload distortion decays only algebraically:
+     $$
+     D_{\mathrm{over}}(R) = \frac{4 c_\nu}{\nu(\nu - 1)(\nu - 2)} R^{2 - \nu} \left(1 + o(1)\right).
+     $$ {#eq-ch02-powerlaw-overload}
+   - Balancing @eq-ch02-bennett-gran against @eq-ch02-powerlaw-overload yields the optimal range $R^*_\nu(V) = \Theta(V^{2/\nu})$ and exact minimax uniform quantization MSE
+     $$
+     \min_{R > 0} D_{\mathrm{unif}}^{(\nu)}(V, R) = \Theta\left(V^{-(2 - 4/\nu)}\right).
+     $$ {#eq-ch02-powerlaw-rate}
+:::
+
+::: {.proof}
+For part (1), integrating by parts gives $\int_R^\infty x^2 \phi(x)\,dx = R\phi(R) + \bar{\Phi}(R)$ and $\int_R^\infty x \phi(x)\,dx = \phi(R)$. Expanding $D_{\mathrm{over}}^{\mathcal{N}}(R) = 2\int_R^\infty (x^2 - 2Rx + R^2)\phi(x)\,dx$ immediately yields @eq-ch02-gauss-overload. Substituting the Mill's ratio asymptotic expansion $\bar{\Phi}(R) = \phi(R)(R^{-1} - R^{-3} + 3 R^{-5} + O(R^{-7}))$ gives $(1 + R^2)\bar{\Phi}(R) - R\phi(R) = 2 R^{-3}\phi(R)(1 + O(R^{-2}))$. Minimizing $D(V, R) \approx \frac{R^2}{3 V^2} + \frac{4}{R^3}\phi(R)$ gives the first-order condition $\frac{2 R}{3 V^2} \sim \frac{4}{R^2}\phi(R)$, so $\frac{R^2}{2} = 2\ln V - 3\ln R + O(1)$, yielding $R^*_{\mathcal{N}}(V) = \sqrt{4 \ln V} + o(1)$. At $R^*_{\mathcal{N}}(V)$, the overload term is $O(V^{-2} / \ln V)$, dominated by the granular term $\frac{(R^*)^2}{3 V^2} = \frac{4\ln V}{3 V^2}(1 + o(1))$.
+
+For part (2), substituting $x = R u$ into $D_{\mathrm{over}}(R) = 2 \int_R^\infty (x - R)^2 f(x)\,dx$ and applying $f(R u) \sim c_\nu R^{-(\nu+1)} u^{-(\nu+1)}$ via dominated convergence yields
+$$
+\begin{aligned}
+D_{\mathrm{over}}(R) &\sim 2 c_\nu R^{2-\nu} \int_1^\infty (u - 1)^2 u^{-(\nu + 1)}\,du \\
+&= 2 c_\nu R^{2-\nu} \left( \frac{1}{\nu - 2} - \frac{2}{\nu - 1} + \frac{1}{\nu} \right)
+= \frac{4 c_\nu}{\nu(\nu - 1)(\nu - 2)} R^{2-\nu},
+\end{aligned}
+$$
+establishing @eq-ch02-powerlaw-overload. Writing $K_\nu = \frac{4 c_\nu}{\nu(\nu-1)(\nu-2)}$, minimizing the high-rate objective $\tilde{D}(V, R) = \frac{R^2}{3 V^2} + K_\nu R^{2-\nu}$ over $R > 0$ gives the unique stationary point
+$$
+\frac{2 R}{3 V^2} = (\nu - 2) K_\nu R^{1 - \nu} \implies R^*_\nu(V) = \left(\frac{3(\nu - 2) K_\nu}{2}\right)^{1/\nu} V^{2/\nu}.
+$$
+Evaluating both terms at $R^*_\nu(V)$ yields $D_{\mathrm{gran}} \propto V^{4/\nu - 2}$ and $D_{\mathrm{over}} = \frac{2}{\nu - 2} D_{\mathrm{gran}} \propto V^{4/\nu - 2}$, proving @eq-ch02-powerlaw-rate.
+:::
+
+::: {#exm-ch02-student-t3}
+## Standardized Student-$t_3$ Quantization Floor
+A standardized Student-$t$ random variable with $\nu = 3$ degrees of freedom (unit variance, infinite fourth moment) has exact elementary density $f_{t_3}(x) = \frac{2}{\pi}(1 + x^2)^{-2}$ with asymptotic tail constant $c_3 = 2/\pi$. Direct integration via $x = \tan\theta$ produces the exact closed-form tail-clipping error for any $R > 0$:
+$$
+D_{\mathrm{over}}^{(t_3)}(R) = \frac{2}{\pi}\left[(1 + R^2)\left(\frac{\pi}{2} - \arctan R\right) - R\right] = \frac{4}{3\pi R} + O(R^{-3}).
+$$ {#eq-ch02-t3-exact}
+Under a typical fixed clipping half-range $R = 5$, @eq-ch02-t3-exact yields $D_{\mathrm{over}}^{(t_3)}(5) \approx 8.42 \times 10^{-2}$—more than $8.4\%$ of the entire signal variance is permanently destroyed by tail clipping even as $V \to \infty$ (whereas the Gaussian overload at $R = 5$ is $3.87 \times 10^{-8}$). Even if $R$ is tuned optimally for $V = 4096$, @thm-ch02-quantization-heavy-tail dictates $R^*_{t_3}(4096) \approx 220.2$, yielding MSE $2.89 \times 10^{-3}$—over $5{,}400\times$ worse than the Gaussian optimum ($5.35 \times 10^{-7}$ at $R^*_{\mathcal{N}} \approx 5.01$) and over $1{,}100\times$ worse than continuous BF16 floating-point representation ($\text{MSE} \approx 2.6 \times 10^{-6}$ across a $10^{38}$ dynamic range with zero tail clipping).
+:::
+
+![Analytical rate-distortion comparison of uniform scalar quantization, Panter–Dite optimal companding, and continuous BF16 projections under standard Gaussian $\mathcal{N}(0,1)$ and standardized heavy-tailed Student-$t_3$ inputs. (a) Total MSE versus bin budget $V$: fixed-range uniform quantization ($R=5$) hits a flat $8.4 \times 10^{-2}$ tail-clipping floor under Student-$t_3$, optimal-range uniform quantization slows from $\Theta(\ln V / V^2)$ to $\Theta(V^{-2/3})$, and Panter–Dite companding restores $\Theta(V^{-2})$. (b) Exact granular-versus-overload decomposition across clipping half-range $R$ at fixed $V = 1024$.](../figures/ch02/fig02_03_quantization_vs_continuous){#fig-ch02-quantization width="98%"}
+
+As illustrated in @fig-ch02-quantization, the exponent $2 - 4/\nu$ in @eq-ch02-powerlaw-rate degrades continuously from $2$ in the Gaussian limit ($\nu \to \infty$) down to $1$ at $\nu = 4$, $2/3$ at $\nu = 3$, and $0$ as $\nu \to 2^+$. Furthermore, when a test-time scale shift increases $\sigma_{t,c}$ by even a factor of $3\times$ relative to the normalization estimate, the effective clipping range shrinks from $R$ to $R/3$, multiplying overload MSE on Student-$t_3$ inputs by $3\times$ instantly and collapsing all extreme events onto a single saturated boundary token.
+
+### Companded Quantization and Vector Codebooks {#sec-ch02-companding-vq}
+
+Non-uniform scalar quantization mitigates the heavy-tail uniform bottleneck by spacing bin centers more densely in high-probability regions and more coarsely in the tails. Let $\lambda(x) > 0$ with $\int_{-\infty}^\infty \lambda(x)\,dx = 1$ denote the continuous **point density** of a $V$-level companded quantizer, so that local bin width near $x$ is $\Delta(x) \approx 1 / (V \lambda(x))$. Integrating Bennett's local granular variance $\Delta(x)^2 / 12$ against $f(x)$ gives Bennett's companding integral:
+$$
+D_{\mathrm{comp}}(V) \approx \frac{1}{12 V^2} \int_{-\infty}^\infty \frac{f(x)}{\lambda(x)^2}\,dx.
+$$ {#eq-ch02-bennett-integral}
+By Hölder's inequality applied to $f^{1/3} = (f / \lambda^2)^{1/3} \cdot (\lambda)^{2/3}$ with conjugate exponents $(3, 3/2)$,
+$$
+\int_{-\infty}^\infty f(x)^{1/3}\,dx \le \left(\int_{-\infty}^\infty \frac{f(x)}{\lambda(x)^2}\,dx\right)^{1/3} \left(\int_{-\infty}^\infty \lambda(x)\,dx\right)^{2/3},
+$$
+with equality achieved uniquely by the **Panter–Dite optimal point density** $\lambda^*(x) \propto f(x)^{1/3}$, yielding minimum high-rate distortion
+$$
+D_{\mathrm{PD}}(V) = \frac{1}{12 V^2} \left( \int_{-\infty}^\infty f(x)^{1/3}\,dx \right)^3.
+$$ {#eq-ch02-panter-dite}
+For power-law tails $f(x) \sim c_\nu |x|^{-(\nu+1)}$, the integrand $f(x)^{1/3} \sim |x|^{-(\nu+1)/3}$ is integrable whenever $(\nu + 1)/3 > 1 \iff \nu > 2$. Optimal companding therefore restores the full $O(V^{-2})$ convergence rate for every finite-variance heavy-tailed distribution (@fig-ch02-quantization(a)); for Student-$t_3$, the Panter–Dite constant is $C_{\mathrm{PD}}^{(t_3)} = \frac{1}{12}\left(\frac{2}{\pi}\right) \left[\operatorname{B}(\frac{1}{2}, \frac{1}{6})\right]^3 \approx 20.52$, only a $7.5\times$ constant multiple above the Gaussian constant $\frac{\sqrt{3}\pi}{2} \approx 2.72$. By contrast, the **equal-probability (quantile) binning** scheme $\lambda(x) = f(x)$, which places bin edges at empirical quantiles $F^{-1}(k/V)$, is *strictly suboptimal* for MSE: substituting $\lambda(x) = f(x)$ into @eq-ch02-bennett-integral makes $\int (1/f(x))\,dx$ diverge on any unbounded support. The two extreme quantile bins each hold probability mass $1/V$ beyond threshold $q_{1-1/V} \sim V^{1/\nu}$, generating tail MSE of order $q_{1-1/V}^{2-\nu} = \Theta(V^{-(1 - 2/\nu)})$—merely $O(V^{-1/3})$ for Student-$t_3$, even slower than range-tuned uniform binning. An analytical compander such as $\psi_{\mathrm{asinh}}$ (@eq-ch02-arcsinh) followed by uniform binning closely approximates Panter–Dite spacing across wide tail indices without depending on fragile empirical tail quantiles.
+
+Extending discretization from individual scalars to entire temporal patches via **Vector Quantization (VQ-VAE)** [@van2017vqvae] maps each embedded patch $\mathbf{z}_p = \mathcal{E}(\mathbf{P}_p) \in \mathbb{R}^{d_z}$ to its nearest prototype in a learned codebook $\mathbf{E} = [\mathbf{e}_1, \dots, \mathbf{e}_V] \in \mathbb{R}^{d_z \times V}$,
+$$
+\begin{aligned}
+k_p^* &= \arg\min_{k \in \{1, \dots, V\}} \|\mathbf{z}_p - \mathbf{e}_k\|_2^2, \\
+\mathcal{L}_{\mathrm{VQ}} &= \|\operatorname{sg}[\mathbf{z}_p] - \mathbf{e}_{k_p^*}\|_2^2 + \beta_{\mathrm{vq}} \|\mathbf{z}_p - \operatorname{sg}[\mathbf{e}_{k_p^*}]\|_2^2,
+\end{aligned}
+$$ {#eq-ch02-vq-loss}
+where $\operatorname{sg}[\cdot]$ denotes the stop-gradient operator and gradients pass through quantization via the straight-through estimator. While VQ exploits intra-patch correlation across the $D = P C$ coordinates simultaneously, it runs directly into the curse of dimensionality established by Zador's high-rate vector quantization theorem: for a $D$-dimensional continuous patch distribution, optimal VQ MSE decays only as
+$$
+D_{\mathrm{VQ}}(V) = \Theta\left(V^{-2/D}\right).
+$$ {#eq-ch02-zador}
+For even a modest univariate patch of length $P = 16$ ($D = 16$), reducing reconstruction MSE by a factor of $4\times$ requires multiplying codebook cardinality $V$ by $4^{D/2} = 2^{16} = 65{,}536$. Moreover, learned discrete codebooks suffer from codebook collapse (unused prototypes receiving zero gradient) and fail abruptly under non-stationary regime shifts whose waveform shapes fall outside the pre-training codebook convex hull.
+
+### Canonical Comparison of Input Operators {#sec-ch02-frontend-comparison}
+
+@tbl-ch02-frontends consolidates the structural properties, complexity, distortion rates, and breakdown regimes of the six principal front-end operators in canonical notation.
+
+| Input Operator | Output Tensor Shape | Length Compression | Student-$t_3$ Distortion | Strict Causality Requirement | Primary Failure Regime |
+|---|---|---|---|---|---|
+| Pointwise continuous | $[B, T, d]$ | $1\times$ | Machine ($\approx 10^{-6}$ BF16) | Causal moments $(\hat{\boldsymbol{\mu}}_t, \hat{\boldsymbol{\sigma}}_t)$ | High-frequency noise redundancy; $O(T^2)$ attention wall |
+| Non-overlapping patch ($S_p = P$) | $[B, N_p, d]$ | $P\times$ | Machine (if $d \ge PC$) | Right-aligned $\tau_p \le t$; causal left-pad | Broken sub-patch shift equivariance; streaming staleness |
+| Overlapping / causal conv stem ($S_p < P$) | $[B, N_p, d]$ | $S_p\times$ | Machine (if $d \ge S_p C$) | Causal left-only conv padding; $\tau_p \le t$ | Extra stem FLOPs; longer initial warm-up receptive field |
+| Uniform scalar binning | $[B, T, C]$ in $\{1,\dots,V\}$ | $1\times$ | $\Theta(1)$ fixed $R$; $\Theta(V^{-2/3})$ opt.\ $R^*$ | Causal scaling prior to bin lookup | Tail clipping under jumps or scale shift; $O(Vd)$ softmax |
+| Quantile / companded binning | $[B, T, C]$ in $\{1,\dots,V\}$ | $1\times$ | $\Theta(V^{-1/3})$ quantile; $\Theta(V^{-2})$ PD | Causal scaling; fixed pre-training edges | Quantile edge drift under unseen distribution shift |
+| Patch vector quantization (VQ) | $\{1,\dots,V\}^{B \times N_p}$ | $S_p\times$ | $\Theta(V^{-2/(PC)})$ | Causal patch unfold prior to codebook | Curse of dimensionality in $PC$; OOD codebook collapse |
+
+: Canonical comparison of continuous and discrete input front-end operators mapping raw streams $\boldsymbol{\mathsf{X}} \in \mathbb{R}^{B \times T \times C}$ to backbone inputs. Machine distortion refers to BF16 floating-point rounding over full dynamic range ($\sim 10^{38}$); PD denotes Panter–Dite optimal companding. {#tbl-ch02-frontends}
+
+When pre-training a continuous foundation model from scratch, **strictly causal normalization paired with continuous right-aligned patching** (and optional $\psi_{\mathrm{asinh}}$ input compression under heavy tails) dominates discretization on distortion, dynamic range, and streaming generality, deferring flexible multi-modal density modeling cleanly to the output head (@sec-ch11). Discrete scalar binning remains advantageous primarily when fine-tuning a pre-trained discrete language-model checkpoint whose input embedding table and categorical softmax head are kept structurally intact [@ansari2024chronos].
+
+The following compact PyTorch-style listing implements the complete leak-free continuous front-end: strictly causal rolling RevIN computed without future lookahead, optional arcsinh tail stabilization, right-aligned causal patch unfolding, linear projection, and origin-aligned inverse denormalization.
+
+```python
+import torch
+import torch.nn.functional as F
+
+def causal_revin_and_patch(
+    x: torch.Tensor,          # [B, T, C] raw multivariate stream
+    W_in: torch.Tensor,       # [d, P * C] patch projection weights
+    gamma: torch.Tensor,      # [1, 1, C] RevIN affine scale
+    beta: torch.Tensor,       # [1, 1, C] RevIN affine shift
+    W: int, P: int, S_p: int, # rolling window W, patch length P, stride S_p
+    c_asinh: float = 0.0,     # >0 enables input arcsinh compression
+    eps: float = 1e-5,
+):
+    B, T, C = x.shape
+    # 1. Strictly causal rolling mean/std via left-padded float64 prefix sums
+    x64 = x.double()                                     # [B, T, C]
+    pad_w = F.pad(x64, (0, 0, W, 0))                     # [B, T + W, C]
+    cs1 = pad_w.cumsum(dim=1)
+    cs2 = (pad_w * pad_w).cumsum(dim=1)
+    win_cnt = torch.arange(1, T + 1, device=x.device).clamp(max=W).view(1, T, 1)
+    mu = ((cs1[:, W:] - cs1[:, :-W]) / win_cnt).to(x.dtype)          # [B, T, C]
+    ex2 = (cs2[:, W:] - cs2[:, :-W]) / win_cnt
+    std = (ex2 - mu.double().square()).clamp_min(0.0).add(eps).sqrt().to(x.dtype)
+
+    x_norm = gamma * ((x - mu) / std) + beta             # [B, T, C] strictly F_t-measurable
+    if c_asinh > 0.0:
+        x_norm = c_asinh * torch.asinh(x_norm / c_asinh) # [B, T, C] smooth tail compression
+
+    # 2. Right-aligned causal patching so terminal patch ends flush at t = T
+    pad_l = (P - T) if T < P else (S_p - (T - P) % S_p) % S_p
+    x_pad = F.pad(x_norm, (0, 0, pad_l, 0))              # [B, T + pad_l, C]
+    patches = x_pad.unfold(1, P, S_p).permute(0, 1, 3, 2)# [B, N_p, P, C]
+    u = patches.reshape(B, -1, P * C) @ W_in.T           # [B, N_p, d]
+
+    # 3. Origin-aligned causal moments for each patch's right endpoint tau_p
+    mu_pad = F.pad(mu, (0, 0, pad_l, 0))
+    std_pad = F.pad(std, (0, 0, pad_l, 0))
+    tau_idx = torch.arange(P - 1, x_pad.size(1), S_p, device=x.device) # [N_p]
+    return u, mu_pad[:, tau_idx], std_pad[:, tau_idx]    # [B, N_p, d], [B, N_p, C], [B, N_p, C]
+```
+
+Two implementation invariants in this listing merit explicit verification. First, `cs1[:, W:] - cs1[:, :-W]` sums exclusively over indices $[t - W + 1, t]$ in float64 precision before casting back, preventing both lookahead leakage and float32 catastrophic cancellation when $|\mu_{t,c}| \gg \sigma_{t,c}$. Second, `mu_pad[:, tau_idx]` and `std_pad[:, tau_idx]` extract the running moments specifically at each patch's right endpoint $\tau_p$, ensuring that the prediction head emitting $\widehat{\mathbf{y}}_{\tau_p + 1 : \tau_p + H}$ inverts the normalization using only statistics available at $\tau_p$.
+
+## Irregular Sampling and Time Encodings {#sec-ch02-time-encodings}
+
+### Periodic Fourier Time Features {#sec-ch02-fourier-features}
+
+Discrete index integers $t = 1, \dots, T$ discard physical wall-clock geometry whenever a process contains known seasonal harmonics (diurnal, weekly, or annual cycles) or arrives at irregular real-valued timestamps $\tau_1 < \tau_2 < \dots < \tau_T \in \mathbb{R}$. Feeding a raw scalar timestamp $\tau_t$ directly into an MLP front-end fails due to the **spectral bias** of piecewise-linear and smooth neural activations: as established via Neural Tangent Kernel analysis by @tancik2020fourier, a standard MLP taking a low-dimensional coordinate $\tau$ learns low-frequency components rapidly while converging exponentially slowly on high-frequency oscillations.
+
+Lifting physical time $\tau \in \mathbb{R}$ through a **periodic Fourier feature map** $\boldsymbol{\phi}: \mathbb{R} \to \mathbb{R}^{2K}$,
+$$
+\boldsymbol{\phi}(\tau) = \frac{1}{\sqrt{K}} \left[ \cos(\omega_1 \tau),\; \sin(\omega_1 \tau),\; \dots,\; \cos(\omega_K \tau),\; \sin(\omega_K \tau) \right]^\top,
+$$ {#eq-ch02-fourier-map}
+resolves spectral bias directly. By the elementary angle-difference identity, the Euclidean inner product between embeddings at any two continuous timestamps $\tau_t$ and $\tau_s$ induces a stationary, shift-invariant kernel depending strictly on the physical elapsed lag $\Delta \tau_{t,s} = \tau_t - \tau_s$:
+$$
+\boldsymbol{\phi}(\tau_t)^\top \boldsymbol{\phi}(\tau_s) = \frac{1}{K} \sum_{k=1}^K \cos\left(\omega_k (\tau_t - \tau_s)\right) = \kappa_{\boldsymbol{\omega}}(\tau_t - \tau_s).
+$$ {#eq-ch02-bochner-kernel}
+When frequencies $\{\omega_k\}_{k=1}^K$ are drawn i.i.d. from a symmetric spectral density $p(\omega)$, Bochner's theorem guarantees that $\kappa_{\boldsymbol{\omega}}(\Delta \tau)$ converges uniformly on compact intervals to the positive-definite kernel $\int e^{i \omega \Delta \tau} p(\omega)\,d\omega$ [@tancik2020fourier]. Three frequency design regimes appear in sequence front-ends:
+
+1. **Domain-harmonic calendar bases**: deterministic angular frequencies $\omega_k = 2\pi m / T_{\mathrm{cyc}}$ matched to exact physical periods $T_{\mathrm{cyc}}$ (hour of day, day of week, day of year) and their low harmonics $m \in \{1, 2, 3\}$.
+2. **Geometric log-spaced spectrum**: $\omega_k = \omega_{\min} (\omega_{\max} / \omega_{\min})^{(k-1)/(K-1)}$, mirroring the multi-scale sinusoidal basis of @vaswani2017attention and rotary positional geometry [@su2024roformer] (see @sec-ch03) while operating on continuous wall-clock timestamps $\tau_t$ rather than integer indices.
+3. **Learnable time embeddings**: optimizing $\{\omega_k, \varphi_k\}$ end-to-end as in Multi-Time Attention Networks (mTAN) [@shukla2021mtan], where $\phi_k(\tau) = \sin(\omega_k \tau + \varphi_k)$ adapts spectral resolution directly to the characteristic timescales of the dataset (adding a single non-periodic linear trend term $\omega_0 \tau + \varphi_0$ when absolute epoch progression matters).
+
+Fourier time encodings introduce a concrete **spectral bandwidth trade-off**. Choosing $\omega_{\max} > \pi / \Delta \tau_{\mathrm{med}}$ aliases high-frequency phase features on typical observation gaps, injecting pseudo-random noise into $\mathbf{u}_t$; conversely, setting $\omega_{\min} \gg 2\pi / (\tau_T - \tau_1)$ causes embeddings to wrap periodically inside the context window, making distinct distant regimes separated by $2\pi / \omega_k$ indistinguishable in time-feature space. Furthermore, on long multi-year streams, floating-point evaluation of $\cos(\omega_k \tau_t)$ on large raw Unix epoch timestamps ($\tau_t \approx 1.7 \times 10^9\text{ s}$) loses phase precision in FP32; physical timestamps must always be reduced modulo the cycle period $T_k$ (or anchored relative to a causal reference epoch) prior to trigonometric evaluation.
+
+### Elapsed Time Intervals and Decay {#sec-ch02-elapsed-time}
+
+On event-driven or asynchronously sampled streams—clinical vital signs, sensor telemetry bursts, sporadic transaction arrivals—the observation count between two instants is decoupled from physical elapsed time. A discrete index-step operator that ignores the inter-arrival interval
+$$
+\Delta \tau_t = \tau_t - \tau_{t-1} > 0
+$$ {#eq-ch02-delta-tau}
+treats a burst of fifty observations spanning ten seconds identically to fifty sparse observations spanning two months. Note the strict causal orientation of @eq-ch02-delta-tau: at step $t$, only the *backward* elapsed time $\Delta \tau_t = \tau_t - \tau_{t-1}$ is $\mathcal{F}_t$-measurable. Including the *forward* interval $\Delta \tau_{t+1} = \tau_{t+1} - \tau_t$ in the feature vector $\mathbf{u}_t$ leaks the arrival timing of the next unobserved event—a frequent lookahead error in point-process and irregular-series benchmarks.
+
+Two architectural pathways incorporate $\Delta \tau_t$ without breaking causality:
+
+1. **Log-compressed elapsed-time conditioning**: Because inter-arrival intervals on bursty streams frequently span four to six orders of magnitude (exhibiting heavy-tailed waiting times), raw $\Delta \tau_t$ suffers the exact same dynamic-range instability as heavy-tailed amplitudes. Appending $\tilde{\delta}_t = \ln(1 + \Delta \tau_t / \tau_0)$ (with characteristic unit scale $\tau_0 > 0$, or a bank of log-spaced scales) to the input projection $\mathbf{u}_t$ compresses multi-decade gaps into $O(1)$ range while preserving monotonicity and zero-gap continuity ($\Delta \tau_t = 0 \implies \tilde{\delta}_t = 0$).
+2. **Continuous-time state relaxation**: Under continuous-time linear state dynamics $\frac{d\mathbf{h}}{d\tau} = -\mathbf{A} \mathbf{h}(\tau)$ with stable generator $\operatorname{Re}(\lambda(\mathbf{A})) > 0$ evolving across the unobserved gap $[\tau_{t-1}, \tau_t]$, exact integration yields $\mathbf{h}(\tau_t^-) = \exp(-\mathbf{A} \Delta \tau_t)\mathbf{h}(\tau_{t-1}^+)$. Replacing discrete fixed decay with elapsed-time-modulated decay $\alpha_t = \exp(-\Delta \tau_t \cdot \operatorname{softplus}(\mathbf{w}_\alpha^\top \mathbf{u}_t))$ enforces physically consistent boundary limits: as $\Delta \tau_t \to 0^+$ (rapid simultaneous arrivals), $\alpha_t \to 1$ prevents spurious forgetting, while as $\Delta \tau_t \to \infty$ (prolonged outage), $\alpha_t \to 0$ flushes stale memory automatically. This mechanism directly generalizes into the input-dependent continuous discretization step $\Delta_t$ of selective state-space models [@gu2024mamba; @dao2024mamba2] (see @sec-ch05).
+
+Nonlinear continuous-time evolution via **Latent ODEs and ODE-RNNs** [@rubanova2019latent] generalizes linear exponential decay by integrating $\frac{d\mathbf{h}}{d\tau} = f_{\boldsymbol{\theta}}(\mathbf{h}(\tau), \tau)$ across every inter-arrival interval $[\tau_{t-1}, \tau_t]$ using an adaptive Runge–Kutta solver before applying a discrete neural update at $\tau_t$. The defect resolved relative to discrete RNNs is exact nonlinear continuous-time trajectory interpolation between arbitrary timestamps; the severe new cost is sequential numerical ODE integration across every time step (destroying parallel training over $T$, adding adjoint gradient sensitivity, and stalling on stiff regimes). By contrast, **mTAN** [@shukla2021mtan] avoids sequential ODE solves by projecting irregular observations $\{(\tau_s, \mathbf{x}_s)\}$ onto a uniform reference grid $\{\tilde{\tau}_m\}$ via continuous-time cross-attention over Fourier keys $\boldsymbol{\phi}(\tau_s)$ and queries $\boldsymbol{\phi}(\tilde{\tau}_m)$, recovering full parallelizability across $T$. However, standard mTAN attends bidirectionally across all timestamps $\tau_s$; for strict causal forecasting, its reference-grid interpolation weights must enforce the explicit temporal causal mask $\mathbb{I}[\tau_s \le \tilde{\tau}_m]$, restricting each reference token to past observations only.
+
+### Causal Missingness Masks {#sec-ch02-missingness}
+
+Multivariate streams recorded across heterogeneous sensors or asynchronous calendars rarely observe all $C$ channels simultaneously. At each timestamp $\tau_t$, we observe a binary observation mask $\mathbf{m}_t \in \{0, 1\}^C$ ($m_{t,c} = 1$ if channel $c$ is present, $0$ if missing) and masked values $\mathbf{x}_t^{\mathrm{obs}} = \mathbf{m}_t \odot \mathbf{x}_t$. Track also the **causal staleness vector** $\boldsymbol{\delta}_t^{\mathrm{obs}} \in \mathbb{R}_{\ge 0}^C$ measuring physical time elapsed since each channel's most recent observation:
+$$
+\delta_{t,c}^{\mathrm{obs}} = \begin{cases}
+0 & \text{if } m_{t,c} = 1, \\
+\delta_{t-1, c}^{\mathrm{obs}} + \Delta \tau_t & \text{if } m_{t,c} = 0.
+\end{cases}
+$$ {#eq-ch02-staleness}
+
+Two standard preprocessing shortcuts destroy either causality or statistical integrity under missingness:
+
+- **Interpolation leakage**: Linear, spline, or bidirectional Kalman smoothing across a missing interval $[\tau_{t_1}, \tau_{t_2}]$ uses the future endpoint $x_{t_2, c}$ to construct inputs at every interior timestamp $\tau_t \in (\tau_{t_1}, \tau_{t_2})$. Any bidirectional imputation strictly violates $\mathcal{F}_t$-measurability and must never precede a causal model.
+- **Ambiguous zero-imputation**: Setting missing entries to $0$ after normalization makes an unobserved sensor indistinguishable from an observed reading equal to the running mean $\hat{\mu}_{t,c}$, erasing informative missingness patterns (missing-not-at-random, MNAR, where the absence of an observation itself signals an outage, sensor saturation, or regime halt).
+
+A strictly causal missingness front-end separates *value imputation* from *observation availability* and *moment estimation*. First, construct a causal imputed value $\tilde{x}_{t,c}^{\mathrm{imp}}$ via either forward-fill or exponential decay back toward the causal running mean:
+$$
+\tilde{x}_{t,c}^{\mathrm{imp}} = m_{t,c} \tilde{x}_{t,c} + (1 - m_{t,c}) \exp\left(-\kappa_c \delta_{t,c}^{\mathrm{obs}}\right) \tilde{x}_{t_{\mathrm{last}}(t,c), c},
+$$ {#eq-ch02-causal-decay-impute}
+where $\kappa_c \ge 0$ is a learnable channel decay rate ($\kappa_c = 0$ recovers causal forward-fill; $\kappa_c \to \infty$ recovers causal mean-fill in normalized coordinates) and $t_{\mathrm{last}}(t,c) = \max\{s \le t : m_{s,c} = 1\}$. Second, concatenate the explicit availability mask $\mathbf{m}_t$ and log-staleness $\ln(1 + \boldsymbol{\delta}_t^{\mathrm{obs}} / \tau_0)$ directly into the front-end input before projection (for patching, unfolding $[B, T, 3C] \to [B, N_p, 3PC] \to [B, N_p, d]$, matching the binary observation-mask injection used in @das2024timesfm and @woo2024moirai). Third—and essential to avoid subtle scale corruption—causal normalization moments must be updated **exclusively on observed entries** ($m_{t,c} = 1$).
+
+::: {#prp-ch02-masked-moments}
+## Variance Bias of Unmasked Causal Normalization
+Let $\{x_t\}$ be a stationary i.i.d. scalar sequence with mean $\mu$ and variance $\sigma^2 > 0$, observed under an independent Bernoulli missingness mask $m_t \sim \operatorname{Bernoulli}(1 - \rho)$ with missingness rate $\rho \in (0, 1)$. Consider a width-$W$ causal rolling variance estimator $\hat{\sigma}_t^2 = \frac{1}{W}\sum_{s=t-W+1}^t (\check{x}_s - \bar{\check{x}}_t)^2$ evaluated on an imputed stream $\check{x}_t$ rather than restricted to observed entries $\{s : m_s = 1\}$:
+
+1. **Mean-imputation shrinkage**: If missing entries are replaced by the stationary mean $\mu$ (equivalently $0$ in centered coordinates), the expected rolling variance shrinks multiplicatively by the missing fraction:
+   $$
+   \mathbb{E}\left[\hat{\sigma}_{t,\mathrm{mean}}^2\right] = (1 - \rho)\left(1 - \frac{1}{W}\right)\sigma^2.
+   $$ {#eq-ch02-mean-fill-bias}
+   Subsequent observed realizations are therefore over-amplified by a factor $(1 - \rho)^{-1/2}$.
+
+2. **Forward-fill autocorrelation and outage collapse**: If missing entries are forward-filled ($\check{x}_t = x_{t_{\mathrm{last}}(t)}$), the lag-$k$ correlation of the imputed sequence becomes $\operatorname{Corr}(\check{x}_t, \check{x}_{t+k}) = \rho^k$, inflating the bias of the rolling variance to
+   $$
+   \begin{aligned}
+   \mathbb{E}\left[\hat{\sigma}_{t,\mathrm{ffill}}^2\right] &= \sigma^2 \left[ 1 - \frac{1}{W} - \frac{2\rho}{W(1-\rho)}\left(1 - \frac{1 - \rho^W}{W(1-\rho)}\right) \right] \\
+   &< \sigma^2\left(1 - \frac{1}{W}\right),
+   \end{aligned}
+   $$ {#eq-ch02-ffill-bias}
+   reducing effective sample size by $\frac{1-\rho}{1+\rho}$. Moreover, on any outage gap of duration $\ge W$, forward-fill produces $\hat{\sigma}_{t,\mathrm{ffill}}^2 = 0$ identically, causing the first post-outage observation to spike by $(\sigma / \sqrt{\varepsilon}) \gg 1$.
+:::
+
+::: {.proof}
+For part (1), condition on the observed subset $\mathcal{O}_t = \{s \in [t-W+1, t] : m_s = 1\}$ of cardinality $K_t = |\mathcal{O}_t| \sim \operatorname{Binomial}(W, 1-\rho)$. Replacing missing entries $s \notin \mathcal{O}_t$ with the local mean $\mu$ yields $\frac{1}{W}\sum_{s=t-W+1}^t (\check{x}_s - \mu)^2 = \frac{1}{W}\sum_{s \in \mathcal{O}_t} (x_s - \mu)^2$, whose expectation is $\frac{\mathbb{E}[K_t]}{W}\sigma^2 = (1 - \rho)\sigma^2$. Centering around the empirical window mean $\bar{\check{x}}_t$ subtracts $\operatorname{Var}(\bar{\check{x}}_t) = \frac{1-\rho}{W}\sigma^2$, yielding $\mathbb{E}[\hat{\sigma}_{t,\mathrm{mean}}^2] = (1 - \rho)(1 - W^{-1})\sigma^2$.
+
+For part (2), under forward-fill from a stationary start, $\check{x}_t$ and $\check{x}_{t+k}$ equal the *exact same* underlying draw $x_{t_{\mathrm{last}}(t)}$ if and only if no new observation arrives in $\{t+1, \dots, t+k\}$ (probability $\rho^k$), and are independent draws otherwise. Thus $\operatorname{Var}(\check{x}_t) = \sigma^2$ and $\operatorname{Cov}(\check{x}_t, \check{x}_{t+k}) = \rho^k \sigma^2$. Expanding $\mathbb{E}[\hat{\sigma}_{t,\mathrm{ffill}}^2] = \sigma^2 - \operatorname{Var}(\bar{\check{x}}_t)$ with
+$$
+\begin{aligned}
+\operatorname{Var}(\bar{\check{x}}_t) &= \frac{\sigma^2}{W^2}\left( W + 2\sum_{k=1}^{W-1} (W - k)\rho^k \right) \\
+&= \frac{\sigma^2}{W}\left( 1 + \frac{2\rho}{1 - \rho} - \frac{2\rho(1 - \rho^W)}{W(1 - \rho)^2} \right)
+\end{aligned}
+$$
+directly yields @eq-ch02-ffill-bias. Whenever $m_s = 0$ for all $s \in [t-W+1, t]$, every entry in the window equals $x_{t_{\mathrm{last}}}$, so $\hat{\sigma}_{t,\mathrm{ffill}}^2 = 0$ identically, leaving only the stabilizer $\sqrt{\varepsilon}$ in the denominator of @eq-ch02-causal-fwd when the channel resumes.
+:::
+
+Restricting the causal rolling or EWMA moment recursions @eq-ch02-ewma-welford strictly to time steps where $m_{t,c} = 1$ (holding $(\hat{\mu}_{t,c}, \hat{\sigma}_{t,c})$ frozen during unobserved ticks) eliminates both shrinkage @eq-ch02-mean-fill-bias and outage collapse @eq-ch02-ffill-bias at zero extra computational cost. Simultaneously, masking the pre-training loss by $m_{t+h, c}$ ensures that unobserved targets never generate artificial gradient signals toward imputed placeholder values (@sec-ch10; @sec-ch11).
+
+## Bibliographic Notes {.unnumbered}
+
+Instance-level reversible normalization for non-stationary forecasting was formalized by @kim2022revin (RevIN), generalizing the per-series mean scaling used in classical probabilistic neural forecasters such as DeepAR [@salinas2020deepar] and standard Box–Jenkins differencing and state-space trend extraction [@hamilton1994time; @durbin2012time]. The subtle lookahead bias induced when window-level preprocessing overlaps validation targets or interior autoregressive origins connects closely to classical analyses of cross-validation leakage in dependent time series [@bergmeir2018note]; @prp-ch02-window-leakage formalizes this mechanism explicitly for dense causal teacher forcing. Smooth variance-stabilizing transformations trace back to classical inverse hyperbolic sine transformations in heavy-tailed econometrics and robust adaptive filtering [@haykin2002adaptive].
+
+Temporal patching for neural time-series backbones was popularized by PatchTST [@nie2023patchtst], which demonstrated that grouping contiguous univariate samples into patches paired with channel-independent weight sharing [@han2024channel] substantially improves long-horizon accuracy over pointwise Transformers and simple linear baselines [@zeng2023dlinear]. Decoder-only foundation models extended patching to causal next-patch prediction with mismatched input-output patch widths and prefix masking in TimesFM [@das2024timesfm] and multi-patch-size projections tailored to heterogeneous sampling frequencies in Moirai [@woo2024moirai], while inverted architectures [@liu2024itransformer] bypassed temporal patching entirely by embedding each variate's full lookback trajectory as a single token. Note a persistent terminology discrepancy across these papers: @kim2022revin uses *instance normalization* for full-window mean-variance standardization, @salinas2020deepar and @ansari2024chronos use *mean scaling* (dividing by mean absolute value without centering, preserving zero baselines on strictly positive count streams), and @das2024timesfm performs *causal first-patch or prefix normalization* inside decoder-only rollouts.
+
+Discrete tokenization of continuous time series into fixed vocabularies was brought to foundation-model scale by Chronos [@ansari2024chronos], which combines mean scaling with uniform scalar binning so pre-trained encoder-decoder language models train via standard categorical cross-entropy; neural patch codebooks build on the straight-through vector quantization framework of VQ-VAE [@van2017vqvae]. The high-rate granular-versus-overload distortion decomposition (@thm-ch02-quantization-heavy-tail) and Panter–Dite optimal point density (@eq-ch02-panter-dite) draw directly on classical high-rate quantization theory (Bennett, Panter–Dite, and Zador) applied to power-law stochastic processes, providing a quantitative explanation for why continuous projections paired with distributional or flow-matching heads [@rasul2021autoregressive; @gneiting2007strictly] avoid tail-clipping floors under heavy-tailed shocks.
+
+Continuous-time Fourier coordinate embeddings were analyzed via Neural Tangent Kernel spectral bias by @tancik2020fourier, extending the fixed sinusoidal positional encodings of @vaswani2017attention and paralleling the relative phase geometry of rotary embeddings [@su2024roformer]. For irregularly sampled streams, @rubanova2019latent introduced Latent ODEs and ODE-RNNs to evolve hidden states continuously across arbitrary inter-arrival gaps $\Delta \tau_t$, whereas @shukla2021mtan proposed Multi-Time Attention Networks (mTAN) to map irregular observations onto regular query grids via learned periodic time embeddings; continuous-time selective state-space models [@gu2022s4; @gu2024mamba; @dao2024mamba2] later unified elapsed-time relaxation with parallelizable linear recurrences. Three open problems remain largely unresolved at the front-end layer: principled online adaptation of causal normalization window length $W$ under unknown regime-switching rates, phase-equivariant temporal patching that avoids the $S_p\times$ state multiplication of polyphase streaming banks, and metric-preserving discrete tokenizers that maintain bounded relative error under infinite-variance heavy-tailed processes.

@@ -1,0 +1,157 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[>=Stealth]
+
+  % --- Input node ---
+  \node[dlblockNeutral, minimum width=1.6cm, minimum height=0.82cm] (inp) at (0, 0)
+    {$\mathbf{u}_{1:T}$};
+  \node[tensoredge, below=3pt of inp] {$[B, T, d]$};
+
+  % Vertical distribution bus
+  \coordinate (bus) at (1.40, 0);
+  \draw[dlarrow, -] (inp.east) -- (bus);
+
+  % =========================================================================
+  % Five parallel projection rows: y = 3.1, 1.55, 0.0, -1.55, -3.1
+  % Generous inter-column spacing so every arrow shaft is cleanly visible
+  % =========================================================================
+
+  % --- Row 1 (y = 3.1): Query path ---
+  \node[dlblock, minimum width=1.80cm, minimum height=0.72cm] (projQ) at (2.95, 3.10)
+    {Linear $\mathbf{W}_Q$};
+  \node[dlblockTeal, minimum width=2.45cm, minimum height=0.72cm] (convQ) at (6.05, 3.10)
+    {Conv1d ($k{=}4$) + SiLU};
+  \node[dlblockPurple, minimum width=1.55cm, minimum height=0.72cm] (normQ) at (9.15, 3.10)
+    {$L_2$ Norm};
+
+  \draw[dlarrow] (bus) |- (projQ.west);
+  \draw[dlarrow] (projQ.east) -- (convQ.west);
+  \draw[dlarrow] (convQ.east) -- (normQ.west);
+
+  % --- Row 2 (y = 1.55): Key path ---
+  \node[dlblock, minimum width=1.80cm, minimum height=0.72cm] (projK) at (2.95, 1.55)
+    {Linear $\mathbf{W}_K$};
+  \node[dlblockTeal, minimum width=2.45cm, minimum height=0.72cm] (convK) at (6.05, 1.55)
+    {Conv1d ($k{=}4$) + SiLU};
+  \node[dlblockPurple, minimum width=1.55cm, minimum height=0.72cm] (normK) at (9.15, 1.55)
+    {$L_2$ Norm};
+
+  \draw[dlarrow] (bus) |- (projK.west);
+  \draw[dlarrow] (projK.east) -- (convK.west);
+  \draw[dlarrow] (convK.east) -- (normK.west);
+
+  % --- Row 3 (y = 0.0): Value path ---
+  \node[dlblock, minimum width=1.80cm, minimum height=0.72cm] (projV) at (2.95, 0.00)
+    {Linear $\mathbf{W}_V$};
+  \node[dlblockTeal, minimum width=2.45cm, minimum height=0.72cm] (convV) at (6.05, 0.00)
+    {Conv1d ($k{=}4$) + SiLU};
+
+  \draw[dlarrow] (bus) -- (projV.west);
+  \draw[dlarrow] (projV.east) -- (convV.west);
+
+  % --- Row 4 (y = -1.55): Decay & Step gates (alpha_t, beta_t) ---
+  \node[dlblockAmber, minimum width=1.80cm, minimum height=0.72cm] (projG) at (2.95, -1.55)
+    {Linear $\mathbf{W}_{\alpha,\beta}$};
+  \node[dlblockAmber, minimum width=3.65cm, minimum height=0.78cm] (actG) at (6.65, -1.55)
+    {$\alpha_t \in (0, 1)$, \; $\beta_t \in (0, 2)$\\[-1pt]{\scriptsize exp-decay / $2\sigma$ gate}};
+
+  \draw[dlarrow] (bus) |- (projG.west);
+  \draw[dlarrow] (projG.east) -- (actG.west);
+
+  % --- Row 5 (y = -3.10): Output gate z_t ---
+  \node[dlblockAmber, minimum width=1.80cm, minimum height=0.72cm] (projZ) at (2.95, -3.10)
+    {Linear $\mathbf{W}_Z$};
+  \node[dlblockAmber, minimum width=2.00cm, minimum height=0.72cm] (siluZ) at (5.82, -3.10)
+    {$\operatorname{SiLU}$ Gate};
+
+  \draw[dlarrow] (bus) |- (projZ.west);
+  \draw[dlarrow] (projZ.east) -- (siluZ.west);
+
+  % =========================================================================
+  % Core Gated Delta State Recurrence & Readout
+  % =========================================================================
+  \node[dlblock, minimum width=2.75cm, minimum height=0.92cm, align=center] (readout)
+    at (15.45, 3.10)
+    {\textbf{Linear Readout}\\[2pt]$\mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t$};
+
+  \node[dlblockCoral, minimum width=4.05cm, minimum height=1.82cm, align=center] (stateBox)
+    at (15.45, 0.55)
+    {\textbf{Gated Delta State Update}\\[3pt]
+     $\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1}(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top)$\\
+     $\phantom{\mathbf{S}_t =} {} + \beta_t \mathbf{v}_t \mathbf{k}_t^\top$};
+
+  % State carryover loop S_{t-1} -> S_t (clean straight vertical arrows)
+  \node[dlblockNeutral, minimum width=2.35cm, minimum height=0.66cm] (delayS)
+    at (15.45, -1.65)
+    {State Delay $\mathbf{S}_{t-1}$};
+
+  \draw[dlarrow] ([xshift=0.65cm]stateBox.south) -- ([xshift=0.65cm]delayS.north);
+  \draw[dlarrow] ([xshift=-0.65cm]delayS.north) -- ([xshift=-0.65cm]stateBox.south);
+  \node[tensoredge, anchor=west] at (16.22, -0.84) {$[B, n_h, d_v, d_k]$};
+
+  % Padding coordinate so dashed coreBox encloses the state shape label cleanly
+  \coordinate (coreRightPad) at (18.08, -0.84);
+
+  % Dashed container around recurrent core
+  \begin{scope}[on background layer]
+    \node[dlgroup, fit=(stateBox)(delayS)(readout)(coreRightPad), inner sep=11pt] (coreBox) {};
+  \end{scope}
+  \node[dlcaption, anchor=south west, text=dlSlate]
+    at ($(coreBox.north west)+(0.05, 0.06)$) {Gated Delta Core (Recurrent / Chunkwise WY)};
+
+  % =========================================================================
+  % Clean non-overlapping routing from front-end to Core
+  % =========================================================================
+  % q_t: perfectly horizontal from normQ to readout
+  \draw[dlarrow] (normQ.east) -- (readout.west)
+    node[tensoredge, midway, above=3pt] {$\mathbf{q}_t:\,[B, n_h, T, d_k]$};
+
+  % k_t: horizontal then gentle elbow down into upper-left of stateBox
+  \draw[dlarrow] (normK.east) -- (12.75, 1.55) -- (12.75, 1.05) -- ([yshift=0.50cm]stateBox.west);
+  \node[tensoredge, above=3pt] at (11.35, 1.55) {$\mathbf{k}_t:\,[B, n_h, T, d_k]$};
+
+  % v_t: horizontal then elbow up into middle-left of stateBox
+  \draw[dlarrow] (convV.east) -- (12.40, 0.00) -- (12.40, 0.55) -- (stateBox.west);
+  \node[tensoredge, above=3pt] at (9.85, 0.00) {$\mathbf{v}_t:\,[B, n_h, T, d_v]$};
+
+  % alpha_t, beta_t: horizontal then elbow up into lower-left of stateBox
+  \draw[dlarrow] (actG.east) -- (12.75, -1.55) -- (12.75, 0.02) -- ([yshift=-0.53cm]stateBox.west);
+  \node[tensoredge, below=3pt] at (10.65, -1.55) {$\alpha_t, \beta_t:\,[B, n_h, T, 1]$};
+
+  % State to Readout arrow
+  \draw[dlarrow] (stateBox.north) -- (readout.south)
+    node[tensoredge, midway, right=4pt] {$\mathbf{S}_t$};
+
+  % =========================================================================
+  % Output Stage: Per-head RMSNorm -> Gating -> Linear W_O
+  % =========================================================================
+  \node[dlblockPurple, minimum width=2.15cm, minimum height=0.84cm] (rmsnorm)
+    at (21.15, 3.10)
+    {Per-head\\$\operatorname{RMSNorm}$};
+
+  \node[dlop] (mulGate) at (21.15, 0.55) {$\odot$};
+
+  \node[dlblock, minimum width=2.05cm, minimum height=0.86cm] (projO)
+    at (21.15, -1.40)
+    {Concat +\\Linear $\mathbf{W}_O$};
+
+  \node[dlblockNeutral, minimum width=1.65cm, minimum height=0.78cm] (out)
+    at (21.15, -3.10)
+    {$\mathbf{y}_{1:T}$};
+
+  % Connections for output stage (wide clear gap for tensor label)
+  \draw[dlarrow] (readout.east) -- (rmsnorm.west)
+    node[tensoredge, midway, above=3pt] {$\mathbf{o}_t:\,[B, n_h, T, d_v]$};
+  \draw[dlarrow] (rmsnorm.south) -- (mulGate.north);
+  \draw[dlarrow] (mulGate.south) -- (projO.north);
+  \draw[dlarrow] (projO.south) -- (out.north);
+  \node[tensoredge, below=3pt of out] {$[B, T, d]$};
+
+  % Route z_t cleanly around bottom of coreBox into mulGate
+  \draw[dlarrow] (siluZ.east) -- (19.25, -3.10) -- (19.25, 0.55) -- (mulGate.west);
+  \node[tensoredge, below=3pt] at (12.80, -3.10) {$\mathbf{z}_t:\,[B, n_h, T, d_v]$};
+
+\end{tikzpicture}
+\end{document}

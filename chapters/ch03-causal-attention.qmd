@@ -1,0 +1,575 @@
+# Causal Attention {#sec-ch03}
+
+Retaining every historical observation without compression eliminates associative interference at the price of linear state growth and quadratic pairwise computation. Causal softmax attention [@vaswani2017attention] occupies this nonparametric ceiling of the compression-versus-retrieval frontier established in @sec-ch01. Rather than folding an embedded continuous stream $\mathbf{u}_{1:T} \in \mathbb{R}^{T \times d}$ (produced by the causal front-end of @sec-ch02) into a fixed-dimensional sufficient statistic, the operator queries an explicit cache $\mathcal{M}_t = \{(\mathbf{k}_j, \mathbf{v}_j)\}_{j=1}^t$ whose cardinality increases by one key-value pair at every discrete step.
+
+That architectural choice establishes a sharp reference baseline for all temporal operators in Part II. Examining causal attention as a statistical estimator, a spectral lag filter, a simplex-constrained allocator, and a memory-bandwidth-bound tensor contraction exposes exactly where nonparametric history shines and where it breaks down on long, noisy, non-stationary continuous streams. Those structural defects motivate both the attention-side compression operators developed in the second half of this chapter—attention sinks, Multi-Head Latent Attention, and Native Sparse Attention—and the fixed-state recurrences analyzed in @sec-ch04 through @sec-ch07.
+
+## Nonparametric Kernel Retrieval {#sec-ch03-kernel}
+
+### Nadaraya Watson Estimator Structure {#sec-ch03-nw}
+
+Let $\mathbf{U} \in \mathbb{R}^{T \times d}$ denote the matrix of embedded stream states whose $t$-th row is $\mathbf{u}_t^\top \in \mathbb{R}^{1 \times d}$ for $t = 1, \dots, T$. Causal multi-head attention constructs $n_h$ parallel content-addressed lookup tables over the causal prefix of $\mathbf{U}$.
+
+::: {#def-ch03-causal-attn}
+## Causal Multi-Head Softmax Attention
+
+For each head $h \in \{1, \dots, n_h\}$, let $\mathbf{W}_{Q,h}, \mathbf{W}_{K,h} \in \mathbb{R}^{d \times d_k}$, $\mathbf{W}_{V,h} \in \mathbb{R}^{d \times d_v}$, and $\mathbf{W}_{O,h} \in \mathbb{R}^{d_v \times d}$ be learned projection matrices. Define the stacked query, key, and value matrices
+$$
+\mathbf{Q}_h = \mathbf{U}\mathbf{W}_{Q,h},\quad
+\mathbf{K}_h = \mathbf{U}\mathbf{W}_{K,h} \in \mathbb{R}^{T \times d_k},\quad
+\mathbf{V}_h = \mathbf{U}\mathbf{W}_{V,h} \in \mathbb{R}^{T \times d_v},
+$$ {#eq-ch03-qkv-proj}
+whose $t$-th rows are the transposed column vectors $\mathbf{q}_{t,h}^\top, \mathbf{k}_{t,h}^\top \in \mathbb{R}^{1 \times d_k}$ and $\mathbf{v}_{t,h}^\top \in \mathbb{R}^{1 \times d_v}$. At step $t$, head $h$ queries the growing key-value cache $\mathcal{M}_t^{(h)} = \{(\mathbf{k}_{j,h}, \mathbf{v}_{j,h})\}_{j=1}^t$ via pre-softmax logits
+$$
+s_{tj}^{(h)} = \frac{\mathbf{q}_{t,h}^\top \mathbf{k}_{j,h}}{\sqrt{d_k}} + b_{tj}^{(h)}, \qquad 1 \le j \le t,
+$$ {#eq-ch03-logits}
+where $b_{tj}^{(h)} \in \mathbb{R}$ is an optional relative positional bias. Causal normalization restricts support to $j \le t$ via the lower-triangular mask $M_{tj} = \mathbb{I}[j \le t]$, producing simplex weights and head outputs
+$$
+a_{tj}^{(h)} = \frac{M_{tj} \exp(s_{tj}^{(h)})}{\sum_{i=1}^t \exp(s_{ti}^{(h)})}, \qquad
+\mathbf{o}_{t,h} = \sum_{j=1}^t a_{tj}^{(h)} \mathbf{v}_{j,h} \in \mathbb{R}^{d_v}.
+$$ {#eq-ch03-attn-readout}
+Concatenating all $n_h$ heads and projecting back to residual width yields the layer output $\mathbf{Y} = \sum_{h=1}^{n_h} \mathbf{O}_h \mathbf{W}_{O,h} \in \mathbb{R}^{T \times d}$, where row $t$ of $\mathbf{O}_h$ is $\mathbf{o}_{t,h}^\top$ and row $t$ of $\mathbf{Y}$ is $\mathbf{y}_t^\top$.
+:::
+
+Dropping the head index $h$ and setting $b_{tj} = 0$ reveals the classical statistical estimator underlying @eq-ch03-attn-readout. Define the asymmetric positive exponential kernel $\kappa(\mathbf{q}, \mathbf{k}) = \exp(\mathbf{q}^\top \mathbf{k} / \sqrt{d_k})$. Then the head readout at step $t$ is identically a **Nadaraya-Watson kernel smoother** over the empirical history $\mathcal{M}_t$:
+$$
+\mathbf{o}_t = \frac{\sum_{j=1}^t \kappa(\mathbf{q}_t, \mathbf{k}_j)\, \mathbf{v}_j}{\sum_{i=1}^t \kappa(\mathbf{q}_t, \mathbf{k}_i)}
+= \arg\min_{\mathbf{o} \in \mathbb{R}^{d_v}} \sum_{j=1}^t a_{tj} \|\mathbf{o} - \mathbf{v}_j\|_2^2.
+$$ {#eq-ch03-nw-estimator}
+Under query-key normalization [@dehghani2023qknorm], where $\|\mathbf{q}_t\|_2 = \|\mathbf{k}_j\|_2 = r$ for a learned or fixed radius $r > 0$, the squared Euclidean distance satisfies $\mathbf{q}_t^\top \mathbf{k}_j = r^2 - \frac{1}{2}\|\mathbf{q}_t - \mathbf{k}_j\|_2^2$. Because the common factor $\exp(r^2 / \sqrt{d_k})$ cancels between numerator and denominator of @eq-ch03-nw-estimator, dot-product attention collapses exactly to an isotropic Gaussian radial basis function (RBF) kernel regression estimator with bandwidth $h_{\mathrm{bw}} = d_k^{1/4}$:
+$$
+\kappa_{\mathrm{RBF}}(\mathbf{q}_t, \mathbf{k}_j) = \exp\left(-\frac{\|\mathbf{q}_t - \mathbf{k}_j\|_2^2}{2 \sqrt{d_k}}\right).
+$$ {#eq-ch03-rbf-kernel}
+Unlike classical fixed-bandwidth kernel regression in raw observation space $\mathbb{R}^C$, causal attention learns the metric embeddings $\mathbf{W}_{Q,h}$ and $\mathbf{W}_{K,h}$ end-to-end, allowing distinct heads to measure similarity along separate latent projections—for instance, matching regime signatures, local volatility bursts, or discrete symbolic anchors.
+
+From the perspective of state dynamics, @eq-ch03-nw-estimator resolves the central defect of the parametric Kalman filter (@sec-ch01): a fixed-size state vector or matrix cannot retain arbitrary historical observations without overwriting earlier entries once its rank or capacity is exhausted. Causal attention avoids compression error altogether by treating the entire prefix $\mathcal{M}_t$ as its state. That elimination of compression loss introduces two immediate costs. First, during parallel sequence processing over horizon $T$, forming all pairwise kernel evaluations requires $\Theta(T^2 n_h d_k)$ arithmetic operations. IO-aware tiling algorithms such as FlashAttention [@dao2022flashattention; @dao2024flashattention2] fuse online softmax rescaling inside on-chip SRAM to cut activation memory from $O(T^2)$ to $O(T)$, yet the $\Theta(T^2)$ FLOP scaling and the $\Theta(T n_h (d_k + d_v))$ persistent KV-cache footprint during autoregressive decoding remain untouched. Second, as proved below, keeping every historical key verbatim exposes the partition function $Z_t = \sum_{i=1}^t \exp(s_{ti})$ to linear noise accumulation on low-SNR continuous streams.
+
+### Exact Single Needle Retrieval {#sec-ch03-needle}
+
+The nonparametric cache grants causal attention exponential selectivity when a query strongly matches an isolated historical event. Consider retrieving a single informative state ("needle") buried among $t - 1$ irrelevant historical distractors.
+
+::: {#prp-ch03-needle}
+## Single Needle Retrieval Margin
+
+At step $t$, suppose the cache $\mathcal{M}_t$ contains one target pair $(\mathbf{k}_{j^*}, \mathbf{v}_{j^*})$ and $t - 1$ distractor pairs $\{(\mathbf{k}_j, \mathbf{v}_j)\}_{j \le t,\, j \neq j^*}$ with bounded values $\|\mathbf{v}_j\|_2 \le V_{\max}$ for all $j \le t$. Let the minimum scaled logit margin be
+$$
+\delta_t = \min_{j \le t,\, j \neq j^*} \left(s_{t j^*} - s_{tj}\right) > 0.
+$$ {#eq-ch03-margin-def}
+Then the attention weight placed on the target satisfies
+$$
+a_{t j^*} \ge \frac{1}{1 + (t - 1) e^{-\delta_t}},
+$$ {#eq-ch03-needle-weight}
+and the readout distortion is bounded by
+$$
+\|\mathbf{o}_t - \mathbf{v}_{j^*}\|_2
+\le 2 V_{\max} \cdot \frac{(t - 1) e^{-\delta_t}}{1 + (t - 1) e^{-\delta_t}}
+\le 2 V_{\max} (t - 1) e^{-\delta_t}.
+$$ {#eq-ch03-needle-error}
+Consequently, guaranteeing $\|\mathbf{o}_t - \mathbf{v}_{j^*}\|_2 \le \varepsilon$ for any $\varepsilon \in (0, 2 V_{\max})$ requires only a logarithmic logit margin:
+$$
+\delta_t \ge \ln(t - 1) + \ln\left(\frac{2 V_{\max}}{\varepsilon}\right).
+$$ {#eq-ch03-log-margin}
+:::
+
+::: {.proof}
+Because $\sum_{j=1}^t a_{tj} = 1$, the complement of the target weight satisfies
+$$
+1 - a_{t j^*}
+= \frac{\sum_{j \neq j^*} \exp(s_{tj} - s_{t j^*})}{1 + \sum_{j \neq j^*} \exp(s_{tj} - s_{t j^*})}.
+$$
+By @eq-ch03-margin-def, every term in the sum satisfies $\exp(s_{tj} - s_{t j^*}) \le e^{-\delta_t}$, so $\sum_{j \neq j^*} \exp(s_{tj} - s_{t j^*}) \le (t - 1) e^{-\delta_t}$. Because the scalar map $x \mapsto x / (1 + x)$ is strictly increasing on $[0, \infty)$,
+$$
+1 - a_{t j^*} \le \frac{(t - 1) e^{-\delta_t}}{1 + (t - 1) e^{-\delta_t}},
+$$
+which rearranges directly to @eq-ch03-needle-weight. For the value readout error, subtracting $\mathbf{v}_{j^*} = \sum_{j=1}^t a_{tj} \mathbf{v}_{j^*}$ from $\mathbf{o}_t = \sum_{j=1}^t a_{tj} \mathbf{v}_j$ yields
+$$
+\mathbf{o}_t - \mathbf{v}_{j^*} = \sum_{j \neq j^*} a_{tj} (\mathbf{v}_j - \mathbf{v}_{j^*}).
+$$
+Applying the triangle inequality and $\|\mathbf{v}_j - \mathbf{v}_{j^*}\|_2 \le 2 V_{\max}$ gives
+$$
+\|\mathbf{o}_t - \mathbf{v}_{j^*}\|_2
+\le 2 V_{\max} \sum_{j \neq j^*} a_{tj}
+= 2 V_{\max} (1 - a_{t j^*})
+\le 2 V_{\max} \cdot \frac{(t - 1) e^{-\delta_t}}{1 + (t - 1) e^{-\delta_t}},
+$$
+establishing @eq-ch03-needle-error. Setting the upper bound $2 V_{\max}(t - 1) e^{-\delta_t} \le \varepsilon$ and taking logarithms gives @eq-ch03-log-margin.
+:::
+
+@prp-ch03-needle quantifies why causal softmax attention defines the empirical ceiling on exact string copying, induction-head recall, and associative lookup benchmarks [@olsson2022induction; @arora2024zoology; @jelassi2024repeat]. If queries and keys have unit-norm alignment on the target and near-zero inner product with distractors, achieving margin $\delta_t = \Omega(\ln T)$ requires only scaling query and key magnitudes as $\Theta(\sqrt{\ln T})$—a gentle logarithmic growth easily accommodated by residual RMSNorm gains over multi-million-token contexts. By contrast, as @sec-ch04 proves, additive fixed-size matrix states suffer linear $\Theta(K / d_k)$ superposition error once the number of stored associations $K$ exceeds the key dimension $d_k$.
+
+### Attention Dilution Under Noise {#sec-ch03-dilution}
+
+The logarithmic margin requirement in @eq-ch03-log-margin holds cleanly for high-SNR discrete tokens where a unique key matches cleanly against orthogonal distractors. Continuous stochastic processes rarely exhibit unbounded logit margins: observation noise bounds the mutual information between the current query and any single past bar, capping the achievable signal logit $\mu$ while the background history supplies $T - 1$ noisy candidate keys. Under finite SNR, softmax normalization reverses from an exponential amplifier into a partition-function diluter.
+
+::: {#thm-ch03-dilution}
+## Attention Dilution and SNR Collapse
+
+At horizon $t = T$, let the cache $\mathcal{M}_T$ contain one informative pair $(\mathbf{k}_{j^*}, \mathbf{v}_{j^*})$ with fixed finite signal logit $s_{T j^*} = \mu \in \mathbb{R}$ and signal value $\mathbf{v}_{j^*} \neq \mathbf{0}$. Suppose the $T - 1$ background keys $\{\mathbf{k}_j\}_{j \neq j^*}$ are independent isotropic Gaussian vectors $\mathcal{N}(\mathbf{0}, \sigma_k^2 \mathbf{I}_{d_k})$ independent of $\mathbf{q}_T$, where $\|\mathbf{q}_T\|_2 = \rho_q \sqrt{d_k}$, so that the background logits $Z_j = \mathbf{q}_T^\top \mathbf{k}_j / \sqrt{d_k}$ are i.i.d. $\mathcal{N}(0, \sigma_s^2)$ with $\sigma_s^2 = \rho_q^2 \sigma_k^2 > 0$. Suppose further that background values $\{\mathbf{v}_j\}_{j \neq j^*}$ are independent zero-mean noise vectors with $\mathbb{E}[\|\mathbf{v}_j\|_2^2] = \sigma_v^2 > 0$, independent of the keys. Then:
+
+1. **(Non-asymptotic $O(1/T)$ weight dilution)** For every $T \ge 2$, the expected attention weight on the informative key satisfies
+   $$
+   \mathbb{E}[a_{T j^*}] \le \frac{2 e^{\mu - \sigma_s^2 / 2} + 4 (e^{\sigma_s^2} - 1)}{T - 1},
+   $$ {#eq-ch03-dilution-bound}
+   and asymptotically $T \cdot a_{T j^*} \xrightarrow{\mathrm{a.s.}} \exp(\mu - \sigma_s^2 / 2)$ as $T \to \infty$.
+2. **(Readout SNR collapse)** Conditioned on the keys, define the readout signal-to-noise ratio of $\mathbf{o}_T = a_{T j^*} \mathbf{v}_{j^*} + \sum_{j \neq j^*} a_{Tj} \mathbf{v}_j$ by
+   $$
+   \begin{aligned}
+   \mathrm{SNR}_{\mathrm{out}}
+   &= \frac{\|a_{T j^*} \mathbf{v}_{j^*}\|_2^2}{\mathbb{E}\left[\left\|\sum_{j \neq j^*} a_{Tj} \mathbf{v}_j\right\|_2^2 \,\middle|\, \mathbf{K}_{1:T}\right]} \\
+   &= \frac{a_{T j^*}^2 \|\mathbf{v}_{j^*}\|_2^2}{\sigma_v^2 \sum_{j \neq j^*} a_{Tj}^2}.
+   \end{aligned}
+   $$ {#eq-ch03-snr-def}
+   Then as $T \to \infty$,
+   $$
+   T \cdot \mathrm{SNR}_{\mathrm{out}} \xrightarrow{\mathrm{a.s.}} e^{2\mu - 2\sigma_s^2} \cdot \frac{\|\mathbf{v}_{j^*}\|_2^2}{\sigma_v^2},
+   $$ {#eq-ch03-snr-collapse}
+   so the readout SNR decays strictly as $\Theta(1 / T)$.
+:::
+
+::: {.proof}
+Define the normalized background partition average $S_{T-1} = \frac{1}{T - 1} \sum_{j \neq j^*} e^{Z_j}$. Because $Z_j \sim \mathcal{N}(0, \sigma_s^2)$ are i.i.d., the moment generating function of the Gaussian distribution gives exact first and second moments:
+$$
+\mathbb{E}[e^{Z_j}] = e^{\sigma_s^2 / 2}, \qquad
+\mathbb{E}[e^{2 Z_j}] = e^{2 \sigma_s^2}, \qquad
+\operatorname{Var}(e^{Z_j}) = e^{\sigma_s^2}(e^{\sigma_s^2} - 1).
+$$
+Consequently, $\mathbb{E}[S_{T-1}] = e^{\sigma_s^2 / 2}$ and $\operatorname{Var}(S_{T-1}) = \frac{e^{\sigma_s^2}(e^{\sigma_s^2} - 1)}{T - 1}$. Let $\mathcal{E}$ denote the event $\{S_{T-1} \ge \frac{1}{2} e^{\sigma_s^2 / 2}\}$. By Chebyshev's inequality, the complement satisfies
+$$
+\mathbb{P}(\mathcal{E}^c)
+\le \mathbb{P}\left(|S_{T-1} - \mathbb{E}[S_{T-1}]| > \frac{1}{2} e^{\sigma_s^2 / 2}\right)
+\le \frac{\operatorname{Var}(S_{T-1})}{\frac{1}{4} e^{\sigma_s^2}}
+= \frac{4 (e^{\sigma_s^2} - 1)}{T - 1}.
+$$
+On $\mathcal{E}$, the target attention weight is bounded deterministically by
+$$
+a_{T j^*}
+= \frac{e^\mu}{e^\mu + (T - 1) S_{T-1}}
+\le \frac{e^\mu}{\frac{1}{2}(T - 1) e^{\sigma_s^2 / 2}}
+= \frac{2 e^{\mu - \sigma_s^2 / 2}}{T - 1}.
+$$
+Since $a_{T j^*} \le 1$ everywhere, decomposing $\mathbb{E}[a_{T j^*}] = \mathbb{E}[a_{T j^*} \mathbb{I}[\mathcal{E}]] + \mathbb{E}[a_{T j^*} \mathbb{I}[\mathcal{E}^c]]$ produces @eq-ch03-dilution-bound. By the strong law of large numbers, $S_{T-1} \xrightarrow{\mathrm{a.s.}} e^{\sigma_s^2 / 2}$, so
+$$
+T \cdot a_{T j^*} = \frac{T}{T - 1} \cdot \frac{e^\mu}{e^\mu / (T - 1) + S_{T-1}} \xrightarrow{\mathrm{a.s.}} e^{\mu - \sigma_s^2 / 2}.
+$$
+
+For part 2, independence and zero mean of the background values yield the conditional noise variance $\sigma_v^2 \sum_{j \neq j^*} a_{Tj}^2$. Writing this sum in terms of $S_{T-1}$ and $Q_{T-1} = \frac{1}{T - 1} \sum_{j \neq j^*} e^{2 Z_j}$ gives
+$$
+(T - 1) \sum_{j \neq j^*} a_{Tj}^2
+= \frac{Q_{T-1}}{\left(e^\mu / (T - 1) + S_{T-1}\right)^2}.
+$$
+By the strong law of large numbers, $Q_{T-1} \xrightarrow{\mathrm{a.s.}} \mathbb{E}[e^{2 Z_1}] = e^{2 \sigma_s^2}$ while $S_{T-1} \xrightarrow{\mathrm{a.s.}} e^{\sigma_s^2 / 2}$, whence $(T - 1) \sum_{j \neq j^*} a_{Tj}^2 \xrightarrow{\mathrm{a.s.}} e^{\sigma_s^2}$. Substituting both limits into @eq-ch03-snr-def yields
+$$
+\begin{aligned}
+T \cdot \mathrm{SNR}_{\mathrm{out}}
+&= \frac{(T a_{T j^*})^2}{(T - 1) \sum_{j \neq j^*} a_{Tj}^2} \cdot \frac{T - 1}{T} \cdot \frac{\|\mathbf{v}_{j^*}\|_2^2}{\sigma_v^2} \\
+&\xrightarrow{\mathrm{a.s.}} \frac{e^{2\mu - \sigma_s^2}}{e^{\sigma_s^2}} \cdot \frac{\|\mathbf{v}_{j^*}\|_2^2}{\sigma_v^2}
+= e^{2\mu - 2\sigma_s^2} \cdot \frac{\|\mathbf{v}_{j^*}\|_2^2}{\sigma_v^2},
+\end{aligned}
+$$
+proving @eq-ch03-snr-collapse.
+:::
+
+The mechanism behind @thm-ch03-dilution is doubly punishing on noisy streams. First, even though averaging $T - 1$ noisy background values reduces noise variance at rate $\Theta(1/T)$, the signal weight drops as $\Theta(1/T)$, which collapses signal power quadratically as $\Theta(1/T^2)$—driving overall readout SNR down as $\Theta(1/T)$. Second, the factor $e^{-2\sigma_s^2}$ in @eq-ch03-snr-collapse demonstrates an **over-sharpening trap**: attempting to boost $\mu$ by scaling up query or key norms simultaneously scales $\sigma_s$, inflating $\max_{j \neq j^*} Z_j \approx \sigma_s \sqrt{2 \ln T}$ faster than a noisy signal mean can separate from background fluctuations. Once $\sigma_s \sqrt{2 \ln T}$ exceeds $\mu$, extreme-value false positives dominate the softmax numerator, pulling attention onto spurious background noise spikes rather than the informative event. Without temporal decay biases or sparsity constraints that prune stale background keys, expanding the causal context window of vanilla softmax attention on low-SNR continuous series actively degrades out-of-sample predictive accuracy.
+
+## Relative Positional Geometry {#sec-ch03-position}
+
+Set $b_{tj} = 0$ in @eq-ch03-nw-estimator and permute the prefix pairs $\{(\mathbf{k}_j, \mathbf{v}_j)\}_{j=1}^{t-1}$ arbitrarily: the readout $\mathbf{o}_t$ is completely unchanged. Vanilla dot-product attention is permutation invariant over the strict causal past, treating the history as an unordered bag of vectors rather than an ordered stochastic trajectory [@zeng2023dlinear]. On continuous temporal processes whose autocorrelation, volatility clustering, and periodicity depend directly on the lag $\Delta t = t - j$, breaking this permutation symmetry requires encoding relative lag into the attention kernel or relying on depthwise causal asymmetry.
+
+### Rotary Spectral Lag Filtering {#sec-ch03-rope}
+
+Rotary Position Embedding (RoPE) [@su2024roformer] injects relative lag into dot-product attention through orthogonal planar rotations rather than additive token embeddings. Assume $d_k = 2m$ is even and partition $\mathbb{R}^{d_k}$ into $m$ orthogonal two-dimensional subspaces. For angular frequencies $\theta_0 > \theta_1 > \dots > \theta_{m-1} > 0$, define the block-diagonal orthogonal matrix $\mathbf{R}_t \in \mathrm{SO}(d_k)$ at step $t$ by
+$$
+\mathbf{R}_t = \operatorname{diag}\left(\mathbf{R}(\theta_0 t),\, \mathbf{R}(\theta_1 t),\, \dots,\, \mathbf{R}(\theta_{m-1} t)\right), \qquad
+\mathbf{R}(\varphi) = \begin{pmatrix} \cos \varphi & -\sin \varphi \\ \sin \varphi & \cos \varphi \end{pmatrix},
+$$ {#eq-ch03-rope-matrix}
+with canonical geometric frequency schedule and corresponding wavelengths
+$$
+\theta_i = b^{-2i / d_k}, \qquad
+\lambda_i = \frac{2\pi}{\theta_i} = 2\pi b^{2i / d_k}, \qquad
+i = 0, 1, \dots, m - 1,
+$$ {#eq-ch03-rope-freqs}
+where $b = 10{,}000$ in the original parameterization (and $b \in [5 \times 10^5, 10^7]$ in modern long-context backbones). Applying $\mathbf{R}_t$ to queries and $\mathbf{R}_j$ to keys exploits the Abelian group homomorphism $\mathbf{R}_t^\top \mathbf{R}_j = \mathbf{R}_{j - t} = \mathbf{R}_{\Delta t}^\top$ for lag $\Delta t = t - j$:
+$$
+(\mathbf{R}_t \mathbf{q}_t)^\top (\mathbf{R}_j \mathbf{k}_j)
+= \mathbf{q}_t^\top \mathbf{R}_{\Delta t}^\top \mathbf{k}_j
+= \operatorname{Re} \sum_{i=0}^{m-1} \tilde{q}_{t,i}^* \tilde{k}_{j,i}\, e^{-\mathrm{i} \theta_i \Delta t},
+$$ {#eq-ch03-rope-inner}
+where $\tilde{q}_{t,i} = q_{t,2i} + \mathrm{i} q_{t,2i+1} \in \mathbb{C}$ and $\tilde{k}_{j,i} = k_{j,2i} + \mathrm{i} k_{j,2i+1} \in \mathbb{C}$ denote the complex coordinates of the $i$-th pair.
+
+@eq-ch03-rope-inner admits an exact signal-processing interpretation: RoPE turns each attention head into an **$m$-channel orthogonal spectral filter bank** over relative lag $\Delta t$ (closely related to multi-scale Fourier features [@tancik2020fourier]). Because $\mathbf{R}_t$ is orthogonal, $\|\mathbf{R}_t \mathbf{q}_t\|_2 = \|\mathbf{q}_t\|_2$ and $\|\mathbf{R}_j \mathbf{k}_j\|_2 = \|\mathbf{k}_j\|_2$, so positional modulation introduces zero norm drift across sequence length. Each subspace $i$ weights the content cross-spectrum $\tilde{q}_{t,i}^* \tilde{k}_{j,i}$ by the complex harmonic $e^{-\mathrm{i}\theta_i \Delta t}$. A head can isolate a specific seasonal periodicity (for example, matching diurnal or weekly cycles in continuous streams) by concentrating projection energy into pairs whose wavelength $\lambda_i$ aligns with the cycle period, or synthesize localized lag envelopes by distributing energy coherently across all $m$ bands.
+
+When content vectors align uniformly across bands ($\tilde{q}_{t,i}^* \tilde{k}_{j,i} = 1/m$), the resulting normalized lag kernel $K_m(\Delta t) = \frac{1}{m} \sum_{i=0}^{m-1} \cos(\theta_i \Delta t)$ exhibits a characteristic logarithmic decay profile rather than exponential forgetting.
+
+::: {#prp-ch03-rope-decay}
+## Logarithmic Decay of the RoPE Kernel
+
+In the continuous-band limit $m \to \infty$ with log-uniform frequency schedule $\theta(u) = b^{-u}$ on $u \in [0, 1]$ ($b > 1$), the aligned RoPE lag kernel $K(\Delta t) = \int_0^1 \cos(b^{-u} \Delta t)\, du$ has the closed form
+$$
+K(\Delta t) = \frac{\operatorname{Ci}(\Delta t) - \operatorname{Ci}(\Delta t / b)}{\ln b}, \qquad \Delta t > 0,
+$$ {#eq-ch03-rope-ci}
+where $\operatorname{Ci}(x) = -\int_x^\infty \frac{\cos v}{v}\, dv$ is the cosine integral. In the in-band lag regime $1 \ll \Delta t \ll b$, the kernel decays logarithmically with lag:
+$$
+K(\Delta t) = 1 - \frac{\ln \Delta t + \gamma_E}{\ln b} + O\left(\frac{1}{\Delta t \ln b} + \frac{(\Delta t / b)^2}{\ln b}\right),
+$$ {#eq-ch03-rope-log-decay}
+where $\gamma_E \approx 0.5772$ is the Euler-Mascheroni constant. Once $\Delta t$ exceeds the base scale $b$, $\operatorname{Ci}(\Delta t / b)$ enters its oscillatory regime, causing $K(\Delta t)$ to cross zero and alternate in sign with envelope $O(b / (\Delta t \ln b))$.
+:::
+
+::: {.proof}
+Change variables via $v = b^{-u} \Delta t$, for which $dv = -(\ln b) b^{-u} \Delta t\, du = -(\ln b) v\, du$, giving $du = -dv / (v \ln b)$. As $u$ runs from $0$ to $1$, $v$ runs from $\Delta t$ down to $\Delta t / b$:
+$$
+\begin{aligned}
+K(\Delta t)
+&= \int_{\Delta t}^{\Delta t / b} \cos(v) \left(-\frac{dv}{v \ln b}\right) \\
+&= \frac{1}{\ln b} \int_{\Delta t / b}^{\Delta t} \frac{\cos v}{v}\, dv
+= \frac{\operatorname{Ci}(\Delta t) - \operatorname{Ci}(\Delta t / b)}{\ln b},
+\end{aligned}
+$$
+establishing @eq-ch03-rope-ci. Using the standard asymptotic expansions $\operatorname{Ci}(x) = \frac{\sin x}{x} + O(x^{-2})$ as $x \to \infty$ and $\operatorname{Ci}(x) = \gamma_E + \ln x + O(x^2)$ as $x \to 0^+$, substituting $x_1 = \Delta t \gg 1$ and $x_2 = \Delta t / b \ll 1$ gives
+$$
+\begin{aligned}
+K(\Delta t)
+&= \frac{1}{\ln b}\left[ O\left(\frac{1}{\Delta t}\right) - \left(\gamma_E + \ln \Delta t - \ln b + O\left(\frac{\Delta t^2}{b^2}\right)\right)\right] \\
+&= 1 - \frac{\ln \Delta t + \gamma_E}{\ln b} + O\left(\frac{1}{\Delta t \ln b} + \frac{(\Delta t / b)^2}{\ln b}\right).
+\end{aligned}
+$$
+For $\Delta t \gtrsim b$, both $\operatorname{Ci}(\Delta t)$ and $\operatorname{Ci}(\Delta t / b)$ behave as $\frac{\sin x}{x}$, producing sign inversions of amplitude $O(b / (\Delta t \ln b))$.
+:::
+
+For arbitrary non-aligned content vectors with bounded adjacent-band variations, Abel partial summation bounds the inner product by the partial exponential sums $\sum_{i=0}^{m-1} |\sum_{r=0}^i e^{-\mathrm{i}\theta_r \Delta t}|$ [@su2024roformer], preserving the same qualitative long-range attenuation while still permitting individual heads to disable decay by placing content energy exclusively in the lowest-frequency pairs ($\theta_i \Delta t \ll 1$). That flexibility comes at a specific structural price: as @prp-ch03-rope-decay warns, RoPE's phase geometry fails abruptly when test lags exceed the training horizon $T_{\mathrm{train}}$ and drive low-frequency pairs into unseen quadrants.
+
+### Linear Recency and Implicit Position {#sec-ch03-alibi-nope}
+
+Two alternative mechanisms bypass rotational phase geometry altogether, trading spectral richness for monotonic extrapolation or architectural minimalism.
+
+**Attention with Linear Biases (ALiBi)** [@press2022alibi] removes multiplicative rotations on $\mathbf{q}_t, \mathbf{k}_j$ and sets the additive logit bias in @eq-ch03-logits to a fixed, head-specific linear lag penalty:
+$$
+b_{tj}^{(h)} = -m_h (t - j), \qquad m_h = 2^{-8 h / n_h} > 0, \qquad h = 1, \dots, n_h.
+$$ {#eq-ch03-alibi}
+In unnormalized kernel space, ALiBi multiplies the content kernel by a rigid exponential recency factor:
+$$
+\kappa_{\mathrm{ALiBi}}^{(h)}(\mathbf{q}_t, \mathbf{k}_j; \Delta t) = \exp\left(\frac{\mathbf{q}_{t,h}^\top \mathbf{k}_{j,h}}{\sqrt{d_k}}\right) \gamma_h^{\Delta t}, \qquad \gamma_h = e^{-m_h} \in (0, 1).
+$$ {#eq-ch03-alibi-kernel}
+ALiBi resolves RoPE's out-of-distribution phase failure completely: every unseen lag $\Delta t > T_{\mathrm{train}}$ receives a strictly stronger negative bias, preventing spurious distant keys from disrupting local predictions during length extrapolation. The cost is a hard **exponential retrieval cutoff**. For a target needle with maximum achievable content logit margin $\delta_t$, the effective retrieval horizon of head $h$ is bounded by $\Delta t_{\mathrm{eff}}^{(h)} \approx \delta_t / m_h$; past that distance, the linear penalty overwhelms the content match regardless of relevance. Even for the slowest head ($m_{n_h} = 2^{-8} \approx 3.9 \times 10^{-3}$), a lag of $\Delta t = 10{,}000$ imposes a logit penalty of $-39.1$, annihilating distant retrieval unless the head allocates an extreme logit norm. Furthermore, because $\gamma_h^{\Delta t}$ is strictly monotonic and real, ALiBi cannot natively synthesize oscillatory lag filters for periodic continuous processes (an exact parallel to fixed scalar-decay linear recurrences such as RetNet [@sun2023retnet] analyzed in @sec-ch04).
+
+**No Positional Encoding (NoPE)** [@kazemnejad2023nope] sets both $\mathbf{R}_t = \mathbf{I}$ and $b_{tj} = 0$, leaving the lower-triangular causal mask $M_{tj} = \mathbb{I}[j \le t]$ as the sole symmetry-breaking object. Despite lacking explicit position parameters, a two-layer causal Transformer with NoPE can recover absolute and relative positions constructively. Suppose the first layer uses a uniform key projection across non-initial tokens ($\mathbf{k}_j = \mathbf{k}_0$ for $j \ge 2$) and a distinguished initial state $\mathbf{k}_1$ with logit advantage $\Delta = (\mathbf{q}_t^\top (\mathbf{k}_1 - \mathbf{k}_0))/\sqrt{d_k}$, together with values $\mathbf{v}_1 = \mathbf{e}_1$ and $\mathbf{v}_j = \mathbf{0}$ for $j \ge 2$. Then the first coordinate of the Layer 1 readout at step $t$ equals
+$$
+o_{t,1}^{(1)} = a_{t1}^{(1)} = \frac{e^\Delta}{e^\Delta + (t - 1)},
+$$ {#eq-ch03-nope-position}
+which is a strictly decreasing bijection of the absolute index $t$ that downstream LayerNorm and feed-forward blocks can invert into arbitrary positional features [@kazemnejad2023nope]. NoPE eliminates every hand-tuned frequency base and rigid decay slope, making it insensitive to mismatched sampling rates or irregular calendars (@sec-ch02). Yet @eq-ch03-nope-position reveals two sharp limitations. First, implicit position recovery requires at least one layer of depth and relies completely on the survival of the initial boundary token $j = 1$; evicting $j = 1$ in a sliding window destroys the positional coordinate frame immediately. Second, the spacing between adjacent position codes shrinks as $|o_{t+1,1}^{(1)} - o_{t,1}^{(1)}| = \Theta(t^{-2})$, so finite-precision BF16 arithmetic loses single-step lag discrimination at long horizons and cannot maintain sharp periodic phase coherence over thousands of steps.
+
+### Phase Aliasing and Context Extension {#sec-ch03-extrapolation}
+
+Deploying a RoPE model trained at maximum context $T_{\mathrm{train}}$ on an extended horizon $T_{\mathrm{ext}} = s T_{\mathrm{train}}$ ($s > 1$) exposes an anisotropic frequency defect [@peng2024yarn]. Define the number of complete rotational cycles executed by frequency pair $i$ across the training horizon:
+$$
+r(i) = \frac{T_{\mathrm{train}}}{\lambda_i} = \frac{T_{\mathrm{train}} \theta_i}{2\pi}.
+$$ {#eq-ch03-cycle-count}
+High-frequency pairs satisfying $r(i) \gg 1$ sweep $[0, 2\pi)$ repeatedly during training; extending the lag to $s T_{\mathrm{train}}$ leaves their phase angles strictly inside the observed training support. Low-frequency pairs satisfying $r(i) < 1$ traverse only the partial arc $[0, 2\pi r(i)) \subsetneq [0, 2\pi)$ during training. Evaluating such pairs at lags $\Delta t \in (T_{\mathrm{train}}, s T_{\mathrm{train}}]$ forces them into unseen quadrants—producing the negative phase-aliasing dip seen for Base RoPE in @fig-ch03-rope-spectrum(a)—and corrupts downstream linear combinations that assumed those coordinates varied monotonically over $[0, T_{\mathrm{train}}]$.
+
+Three frequency-rescaling transformations address this extrapolation failure with distinct spectral trade-offs:
+
+1. **Linear Position Interpolation (PI)** divides every angular frequency uniformly by the extension ratio: $\theta_i^{\mathrm{PI}} = \theta_i / s$, equivalently scaling every lag $\Delta t \mapsto \Delta t / s$. While PI maps the entire extended interval $[0, s T_{\mathrm{train}}]$ inside the training phase support of all $m$ bands, it inflates the shortest wavelengths by $s\times$ ($\lambda_0^{\mathrm{PI}} = 2\pi s$). As @fig-ch03-rope-spectrum(a) confirms at $s = 8$, PI flattens the short-lag kernel near unity ($K_{\mathrm{PI}}(1) = 0.9996$ versus $K_{\mathrm{PI}}(4) = 0.9915$), blinding the model to high-frequency local differences and lag-1 autoregressive structure.
+2. **NTK-Aware Scaling** modifies the frequency base rather than scaling positions linearly, setting
+   $$
+   b' = b \cdot s^{d_k / (d_k - 2)}, \qquad
+   \theta_i^{\mathrm{NTK}} = (b')^{-2i / d_k}.
+   $$ {#eq-ch03-ntk-scaling}
+   Inspecting the endpoints explains the exponent $d_k / (d_k - 2)$: at $i = 0$, $\theta_0^{\mathrm{NTK}} = 1 = \theta_0$ leaves the highest frequency intact, whereas at $i = m - 1 = d_k / 2 - 1$, $\theta_{m-1}^{\mathrm{NTK}} = b^{-(d_k - 2)/d_k} s^{-1} = \theta_{m-1} / s$ applies full factor-$s$ interpolation to the lowest frequency. NTK-aware scaling reduces the logarithmic decay slope in @prp-ch03-rope-decay from $-1/\ln b$ to $-1/\ln b'$ without crushing short-lag selectivity, though intermediate dimensions with $r(i)$ slightly below $1$ still experience partial phase extrapolation unless $s$ is conservatively over-scaled.
+3. **YaRN (Yet another RoPE extensioN)** [@peng2024yarn] partitions the spectrum explicitly using the cycle count $r(i)$ in @eq-ch03-cycle-count and a piecewise-linear ramp $\gamma(r) \in [0, 1]$ parameterized by thresholds $0 < \alpha < \beta$ (canonically $\alpha = 1, \beta = 32$):
+   $$
+   \begin{aligned}
+   \gamma(r) &= \begin{cases}
+   0, & r < \alpha, \\
+   \dfrac{r - \alpha}{\beta - \alpha}, & \alpha \le r \le \beta, \\
+   1, & r > \beta,
+   \end{cases} \\
+   \theta_i^{\mathrm{YaRN}} &= (1 - \gamma(r(i))) \frac{\theta_i}{s} + \gamma(r(i)) \theta_i.
+   \end{aligned}
+   $$ {#eq-ch03-yarn-freq}
+   High-frequency pairs ($r(i) > \beta$) remain completely unscaled, preserving local dynamics identically to Base RoPE; low-frequency pairs ($r(i) < \alpha$) receive exact factor-$s$ linear interpolation so no band enters unseen quadrants; and the transition band $\alpha \le r(i) \le \beta$ interpolates smoothly between the two regimes (@fig-ch03-rope-spectrum(b)). To counter the $\ln s$ entropy growth of the softmax partition function at length $s T_{\mathrm{train}}$ (anticipated by @prp-ch03-needle), YaRN multiplies the pre-softmax logits by a logarithmic inverse-temperature scale:
+   $$
+   \begin{aligned}
+   s_{tj} &= \frac{1}{\tau_{\mathrm{YaRN}} \sqrt{d_k}} (\mathbf{R}_t^{\mathrm{YaRN}} \mathbf{q}_t)^\top (\mathbf{R}_j^{\mathrm{YaRN}} \mathbf{k}_j), \\
+   \frac{1}{\sqrt{\tau_{\mathrm{YaRN}}}} &= 1 + 0.1 \ln s.
+   \end{aligned}
+   $$ {#eq-ch03-yarn-temp}
+
+![RoPE inner-product lag decay envelope (continuous-band limit $K(\Delta t) = \int_0^1 \cos(\theta'(u)\Delta t)\,du$ for $b = 10^4$, $T_{\mathrm{train}} = 4096$, extension factor $s = 8$) and per-band wavelength schedule $\lambda_i = 2\pi/\theta_i'$ for $d_k = 128$. Base RoPE undergoes negative phase aliasing past $T_{\mathrm{train}}$, Linear PI destroys short-lag sharpness, and NTK-aware scaling and YaRN extend long-range decay while preserving high-frequency resolution.](../figures/ch03/fig03_03_rope_lag_spectrum){#fig-ch03-rope-spectrum width="96%"}
+
+Even when YaRN eliminates rotational phase aliasing completely, frequency rescaling solves only the *geometric* half of horizon extension. Stretching low-frequency wavelengths cannot increase the finite number of orthogonal phase bins beyond $m = d_k / 2$, cannot prevent the $O(1/T)$ low-SNR partition-function dilution established in @thm-ch03-dilution, and leaves the $O(T)$ KV-cache memory growth intact.
+
+## Attention Sinks and Bounded Windows {#sec-ch03-sinks}
+
+### Simplex Normalization and Anchor Mass {#sec-ch03-simplex-sink}
+
+The probability simplex constraint $\sum_{j=1}^t a_{tj} = 1$ in @eq-ch03-attn-readout enforces a rigid conservation law: at every time step $t$ and every head $h$, the operator must distribute $100\%$ of its attention mass across cached keys $\{1, \dots, t\}$. On both discrete sequences and continuous streams, however, specialized attention heads frequently encounter steps where no historical token is informative—for example, a regime-change detector operating during a stationary plateau, or a syntactic induction head encountering an unprecedented token. At such steps, the desired residual update from that head is the zero vector $\mathbf{o}_t^\star = \mathbf{0}$.
+
+Because softmax cannot output the all-zero weight vector $\mathbf{a}_t = \mathbf{0}$, gradient descent systematically repurposes the earliest positions in the sequence as dedicated "no-op" receptacles known as **attention sinks** [@xiao2024streamingllm]. The following proposition proves why simplex normalization forces this phenomenon and why strict causality singles out the initial tokens uniquely.
+
+::: {#prp-ch03-sink}
+## Simplex-Forced Attention Sinks
+
+Consider a causal attention head operating over horizon $T$ that minimizes expected squared readout distortion $\mathbb{E}[\|\mathbf{o}_t - \mathbf{o}_t^\star\|_2^2]$. Suppose that on an irrelevant-context event $\mathcal{E}_0$ of positive probability $p_0 > 0$, the target readout is the null update $\mathbf{o}_t^\star = \mathbf{0}$.
+
+1. **(Simplex barrier against null output)** If all cached values lie in a convex set $\mathcal{C} \subset \mathbb{R}^{d_v}$ bounded away from the origin with $\nu = \inf_{\mathbf{v} \in \mathcal{C}} \|\mathbf{v}\|_2 > 0$, then every simplex weight vector $\mathbf{a}_t \in \Delta^{t-1}$ incurs strictly positive distortion $\|\mathbf{o}_t\|_2 \ge \nu$ on $\mathcal{E}_0$.
+2. **(Causal visibility uniqueness)** Under strict causality, the set of key positions visible to all query steps $t \in \{s, s + 1, \dots, T\}$ is precisely $\bigcap_{t=s}^T \{1, \dots, t\} = \{1, \dots, s\}$; uniquely for $s = 1$, only token $j = 1$ is visible at every step $t \ge 1$.
+3. **(Anchor concentration and margin scaling)** Suppose a single designated anchor $j = 1$ learns a vanishing value $\mathbf{v}_1 = \mathbf{0}$, while the remaining $t - 1$ non-anchor values are uncorrelated zero-mean vectors with $\mathbb{E}[\|\mathbf{v}_j\|_2^2] = \sigma_v^2 > 0$ independent of the weights on $\mathcal{E}_0$. Then
+   $$
+   \mathbb{E}\left[\|\mathbf{o}_t\|_2^2 \,\middle|\, \mathcal{E}_0\right]
+   = \sigma_v^2 \sum_{j=2}^t a_{tj}^2
+   \ge \frac{\sigma_v^2 (1 - a_{t1})^2}{t - 1},
+   $$ {#eq-ch03-sink-distortion}
+   which is uniquely minimized over $\Delta^{t-1}$ at $a_{t1} = 1$. Furthermore, if non-anchor logits satisfy $s_{tj} \le s_{\max}$ for $2 \le j \le t$, forcing $\mathbb{E}[\|\mathbf{o}_t\|_2^2 \mid \mathcal{E}_0] \le \varepsilon^2$ for every distribution over non-anchor weights requires $1 - a_{t1} \le \varepsilon / \sigma_v$, which holds whenever the anchor logit satisfies
+   $$
+   s_{t1} - s_{\max} \ge \ln(t - 1) + \ln\left(\frac{\sigma_v}{\varepsilon}\right).
+   $$ {#eq-ch03-sink-margin}
+:::
+
+::: {.proof}
+For part 1, $\mathbf{a}_t \in \Delta^{t-1}$ implies $\mathbf{o}_t = \sum_{j=1}^t a_{tj} \mathbf{v}_j$ is a convex combination of points in $\mathcal{C}$. By convexity of $\mathcal{C}$, $\mathbf{o}_t \in \mathcal{C}$, so $\|\mathbf{o}_t\|_2 \ge \inf_{\mathbf{v} \in \mathcal{C}} \|\mathbf{v}\|_2 = \nu > 0$.
+
+Part 2 follows directly from set intersection: an index $j$ satisfies $j \le t$ for all $t \in \{s, \dots, T\}$ if and only if $j \le \min_{t \in \{s, \dots, T\}} t = s$.
+
+For part 3, setting $\mathbf{v}_1 = \mathbf{0}$ yields $\mathbf{o}_t = \sum_{j=2}^t a_{tj} \mathbf{v}_j$. By zero mean and uncorrelation of $\{\mathbf{v}_j\}_{j=2}^t$,
+$$
+\mathbb{E}\left[\|\mathbf{o}_t\|_2^2 \,\middle|\, \mathcal{E}_0\right]
+= \sum_{j=2}^t a_{tj}^2 \mathbb{E}[\|\mathbf{v}_j\|_2^2]
+= \sigma_v^2 \sum_{j=2}^t a_{tj}^2.
+$$
+By Cauchy-Schwarz, $(t - 1) \sum_{j=2}^t a_{tj}^2 \ge (\sum_{j=2}^t a_{tj})^2 = (1 - a_{t1})^2$, yielding @eq-ch03-sink-distortion, with strict equality to zero if and only if $a_{t1} = 1$. Conversely, since $\sum_{j=2}^t a_{tj}^2 \le (\sum_{j=2}^t a_{tj})^2 = (1 - a_{t1})^2$, guaranteeing $\sigma_v^2 (1 - a_{t1})^2 \le \varepsilon^2$ is sufficient to bound the expected squared distortion by $\varepsilon^2$ regardless of how non-anchor mass is concentrated. From the softmax identity,
+$$
+1 - a_{t1}
+= \frac{\sum_{j=2}^t e^{s_{tj} - s_{t1}}}{1 + \sum_{j=2}^t e^{s_{tj} - s_{t1}}}
+\le (t - 1) e^{s_{\max} - s_{t1}}.
+$$
+Setting $(t - 1) e^{s_{\max} - s_{t1}} \le \varepsilon / \sigma_v$ and taking logarithms establishes @eq-ch03-sink-margin.
+:::
+
+@prp-ch03-sink explains the empirical geometry observed across virtually all trained causal Transformers [@xiao2024streamingllm]: initial tokens develop unusually large key projections (producing large default inner products $s_{t1}$ across queries whenever no stronger content key matches) paired with near-zero value projections $\|\mathbf{v}_1\|_2 \ll \|\mathbf{v}_j\|_2$. In continuous foundation models without a dedicated beginning-of-sequence token, the very first temporal patch assumes this sink role unless the architecture explicitly supplies a learnable virtual zero-slot—equivalently adding a constant $+1$ to the softmax denominator, $\operatorname{softmax}_1(\mathbf{s})_j = e^{s_j} / (1 + \sum_{i=1}^t e^{s_i})$, which corresponds to appending a fixed dummy pair $(\mathbf{k}_0, \mathbf{v}_0) = (\mathbf{0}, \mathbf{0})$ to every cache.
+
+### Bounded Window Eviction Dynamics {#sec-ch03-sliding-window}
+
+To cap per-step compute and KV-cache memory at $O(1)$ with respect to sequence length $T$, sliding-window attention [@beltagy2020longformer] retains only the $w$ most recent key-value pairs $\mathcal{W}_t = \{\max(1, t - w + 1), \dots, t\}$. When a model trained with full causal attention—or even a model trained with sinks emerging on initial tokens—is deployed under naive first-in-first-out (FIFO) sliding-window eviction, performance collapses abruptly the exact step $t = w + 1$ at which token $j = 1$ is evicted.
+
+The algebraic cause follows immediately from @prp-ch03-sink. At step $t \le w$ on a low-signal query where the sink carries probability mass $a_{t1} = 1 - \eta$ ($\eta \in (0, 1)$ small) and $\mathbf{v}_1 \approx \mathbf{0}$, the true partition function satisfies
+$$
+Z_t = e^{s_{t1}} + \sum_{j=2}^t e^{s_{tj}}, \qquad
+\sum_{j=2}^t e^{s_{tj}} = \eta Z_t.
+$$
+Upon evicting $j = 1$ at $t = w + 1$, the remaining weights renormalize over the truncated denominator $\widetilde{Z}_t = \sum_{j=2}^{w+1} e^{s_{tj}} \approx \eta Z_t$:
+$$
+\tilde{a}_{tj} = \frac{a_{tj}}{1 - a_{t1}} = \frac{a_{tj}}{\eta}, \qquad
+\tilde{\mathbf{o}}_t = \frac{\mathbf{o}_t - a_{t1} \mathbf{v}_1}{1 - a_{t1}} \approx \frac{1}{\eta} \mathbf{o}_t.
+$$ {#eq-ch03-eviction-shock}
+When a sink absorbs $a_{t1} = 0.95$ ($\eta = 0.05$), evicting that single key amplifies the remaining noisy readout $\mathbf{o}_t$ instantaneously by a factor of $20\times$. Downstream normalization layers and feed-forward blocks receive severely out-of-distribution activation distributions, triggering runaway perplexity divergence across all subsequent steps $t > w$.
+
+**Sink-preserving sliding-window attention** (StreamingLLM [@xiao2024streamingllm]) resolves this instability by partitioning the bounded KV cache into $s$ permanent initial sink slots (typically $s = 4$) and a rolling local window of width $w$ (@fig-ch03-masks(b)):
+$$
+\mathcal{I}_t = \{1, \dots, s\} \cup \{\max(s + 1,\, t - w + 1), \dots, t\}, \qquad |\mathcal{I}_t| \le s + w.
+$$ {#eq-ch03-streaming-set}
+To prevent RoPE phase wraparound as $t \to \infty$, positional indices are assigned relative to the *cache slot* ($0, 1, \dots, |\mathcal{I}_t| - 1$) rather than absolute stream time $t$, keeping all rotary lags bounded inside $[0, s + w - 1]$.
+
+Evaluating this operator rigorously clarifies its exact boundary of usefulness. Sink preservation fixes both unbounded $O(T)$ memory growth and the $1/\eta$ eviction shock of @eq-ch03-eviction-shock, sustaining stable streaming generation over millions of steps in $O((s + w) n_h d_k)$ memory. The new cost is **irreversible hard truncation**: any state strictly between the sinks and the window boundary ($s < j \le t - w$) is permanently discarded. Although stacking $L$ sliding-window layers expands the nominal receptive field to $L \cdot w$ via multi-hop residual mixing [@beltagy2020longformer], that indirect propagation acts as a diffuse low-pass filter that cannot execute single-needle retrieval past lag $w$. Recovering long-horizon recall while breaking the KV-cache wall requires compressing the *representation* of cached keys and values or routing attention sparsely across the full history.
+
+## Latent and Sparse Attention {#sec-ch03-latent-sparse}
+
+### Decode Bandwidth and Grouped Queries {#sec-ch03-kv-wall}
+
+During training and prompt prefill over a long sequence of length $T$, causal attention performs matrix-matrix multiplications (`GEMM`) whose arithmetic intensity scales with sequence length and saturates GPU Tensor Cores. Autoregressive decoding flips this performance regime completely. Consider generating one new step $t$ across batch size $B$, $L$ layers, $n_h$ heads, $d_k = d_v$, and scalar storage precision $p$ bytes per element ($p = 2$ for BF16/FP16). The persistent KV cache occupies
+$$
+M_{\mathrm{KV}} = 2 p B L T n_h d_k \quad \text{bytes}.
+$$ {#eq-ch03-kv-bytes}
+To compute the attention readout for a single query step per sequence, the accelerator must stream the entire cache $M_{\mathrm{KV}}$ from high-bandwidth memory (HBM) into on-chip SRAM while executing only two matrix-vector products per head ($\mathbf{q}_{t,h}^\top \mathbf{K}_{1:t,h}^\top$ and $\mathbf{a}_{t,h} \mathbf{V}_{1:t,h}$), totaling $4 B L T n_h d_k$ floating-point operations. Applying the roofline performance model [@williams2009roofline], the arithmetic intensity of standard multi-head attention (MHA) decoding is independent of batch size, depth, and sequence length:
+$$
+\mathcal{I}_{\mathrm{MHA}} = \frac{4 B L T n_h d_k}{2 p B L T n_h d_k} = \frac{2}{p} \quad \text{FLOPs/byte}.
+$$ {#eq-ch03-mha-ai}
+In BF16 ($p = 2$), $\mathcal{I}_{\mathrm{MHA}} = 1.0\;\text{FLOP/byte}$—more than two orders of magnitude below the $\sim 295\;\text{FLOPs/byte}$ compute ridge point of modern datacenter accelerators. Consequently, autoregressive attention decoding spends nearly all wall-clock latency stalled on HBM memory transfers while Tensor Cores sit idle.
+
+**Grouped-Query Attention (GQA)** [@ainslie2023gqa] attacks @eq-ch03-mha-ai by partitioning the $n_h$ query heads into $n_{kv}$ groups ($1 \le n_{kv} \le n_h$, group size $g = n_h / n_{kv}$), forcing all $g$ query heads in a group to share a single cached key-value head. Multi-Query Attention (MQA) is the extreme case $n_{kv} = 1$ ($g = n_h$). Because each cached key-value vector fetched from HBM is now reused across $g$ query heads inside SRAM, GQA reduces KV-cache storage by factor $g$ to $2 n_{kv} d_k$ scalars per token per layer and multiplies decode arithmetic intensity by the exact same factor:
+$$
+\mathcal{I}_{\mathrm{GQA}} = \frac{4 B L T n_h d_k}{2 p B L T n_{kv} d_k} = \frac{2 g}{p} \quad \text{FLOPs/byte}.
+$$ {#eq-ch03-gqa-ai}
+GQA resolves MHA's severe memory-bandwidth bottleneck with zero extra matrix multiplications, yet it imposes a rigid structural constraint: forcing $g$ query heads to share identical key and value matrices collapses the stacked per-layer key subspace rank from $\min(d, n_h d_k)$ down to $\min(d, n_{kv} d_k)$. When aggressive cache compression demands small $n_{kv}$, distinct heads lose the ability to attend along specialized key features or extract orthogonal value subspaces from the same cached token, degrading multi-attribute associative retrieval.
+
+### Multi Head Latent Attention {#sec-ch03-mla}
+
+Multi-Head Latent Attention (MLA) [@deepseek2024v2; @deepseek2024v3] breaks GQA's rigid coupling between KV-cache width and head diversity. Rather than tying identical keys across head groups, MLA projects the residual state $\mathbf{u}_t \in \mathbb{R}^d$ into a single shared low-rank **joint KV latent vector** $\mathbf{c}_t \in \mathbb{R}^{d_c}$ (denoted $\mathbf{c}_t^{KV}$ in @deepseek2024v2), and restores head-specific keys and values through per-head up-projections that can be absorbed algebraically into the query and output weights during decoding.
+
+In stacked matrix notation ($\mathbf{U} \in \mathbb{R}^{T \times d}$), define the joint KV down-projection $\mathbf{W}_{DKV} \in \mathbb{R}^{d \times d_c}$ and optional query down-projection $\mathbf{W}_{DQ} \in \mathbb{R}^{d \times d_c^Q}$ (used to trim training activation memory):
+$$
+\mathbf{C} = \mathbf{U} \mathbf{W}_{DKV} \in \mathbb{R}^{T \times d_c}, \qquad
+\mathbf{C}^Q = \mathbf{U} \mathbf{W}_{DQ} \in \mathbb{R}^{T \times d_c^Q},
+$$ {#eq-ch03-mla-down}
+where $\operatorname{RMSNorm}$ is applied to $\mathbf{C}$ and $\mathbf{C}^Q$ in practice before up-projection. For each head $h \in \{1, \dots, n_h\}$, per-head content queries, keys, and values are generated via $\mathbf{W}_{UQ,h} \in \mathbb{R}^{d_c^Q \times d_k}$, $\mathbf{W}_{UK,h} \in \mathbb{R}^{d_c \times d_k}$, and $\mathbf{W}_{UV,h} \in \mathbb{R}^{d_c \times d_v}$:
+$$
+\mathbf{Q}_h^C = \mathbf{C}^Q \mathbf{W}_{UQ,h} = \mathbf{U} \mathbf{W}_{Q,h}, \qquad
+\mathbf{K}_h^C = \mathbf{C} \mathbf{W}_{UK,h}, \qquad
+\mathbf{V}_h^C = \mathbf{C} \mathbf{W}_{UV,h},
+$$ {#eq-ch03-mla-up}
+where $\mathbf{W}_{Q,h} = \mathbf{W}_{DQ} \mathbf{W}_{UQ,h} \in \mathbb{R}^{d \times d_k}$ denotes the composite content-query projection when $\mathbf{C}^Q$ normalization is folded or omitted.
+
+A subtle algebraic obstruction arises immediately if RoPE is applied directly to $\mathbf{K}_h^C$. With standard RoPE, the score between step $t$ and cached step $j$ becomes
+$$
+(\mathbf{R}_t \mathbf{q}_{t,h}^C)^\top (\mathbf{R}_j \mathbf{k}_{j,h}^C)
+= (\mathbf{q}_{t,h}^C)^\top \mathbf{R}_{t-j}^\top \mathbf{W}_{UK,h}^\top \mathbf{c}_j.
+$$
+Because the lag rotation $\mathbf{R}_{t-j}^\top \in \mathbb{R}^{d_k \times d_k}$ depends on every historical index $j$ and does not commute across the rectangular up-projection $\mathbf{W}_{UK,h}^\top \in \mathbb{R}^{d_k \times d_c}$, $\mathbf{W}_{UK,h}$ cannot be folded offline into $\mathbf{W}_{Q,h}$; decoding would have to rematerialize $\mathbf{k}_{j,h}^C = \mathbf{W}_{UK,h}^\top \mathbf{c}_j$ for every cached step $j$ and every head $h$, destroying the bandwidth savings.
+
+MLA eliminates this obstruction via **decoupled RoPE**: relative position is carried in a separate low-dimensional subspace of width $d_r$ (typically $d_r = d_k / 2 = 64$) with head-specific rotary queries $\mathbf{q}_{t,h}^R = \mathbf{R}_t (\mathbf{W}_{QR,h}^\top \mathbf{c}_t^Q) \in \mathbb{R}^{d_r}$ and a **single shared rotary key** across all $n_h$ heads, $\mathbf{k}_t^R = \mathbf{R}_t (\mathbf{W}_{KR}^\top \mathbf{u}_t) \in \mathbb{R}^{d_r}$ ($\mathbf{W}_{KR} \in \mathbb{R}^{d \times d_r}$). Concatenating content and rotary coordinates produces the head logit
+$$
+s_{tj}^{(h)} = \frac{1}{\sqrt{d_k + d_r}} \left( (\mathbf{q}_{t,h}^C)^\top \mathbf{k}_{j,h}^C + (\mathbf{q}_{t,h}^R)^\top \mathbf{k}_j^R \right).
+$$ {#eq-ch03-mla-score}
+With positional rotations isolated from $\mathbf{c}_j$, both up-projections $\mathbf{W}_{UK,h}$ and $\mathbf{W}_{UV,h}$ fold algebraically out of the decode loop.
+
+::: {#prp-ch03-mla-absorption}
+## Exact Matrix Absorption in MLA
+
+During autoregressive decoding at step $t$ given cached history $\mathbf{C}_{1:t} \in \mathbb{R}^{t \times d_c}$ and shared rotary keys $\mathbf{K}_{1:t}^R \in \mathbb{R}^{t \times d_r}$, the exact multi-head output $\mathbf{y}_t \in \mathbb{R}^d$ of @eq-ch03-mla-up–@eq-ch03-mla-score is computed without materializing $\mathbf{K}_{1:t,h}^C$ or $\mathbf{V}_{1:t,h}^C$ by precomputing two absorbed per-head operators:
+$$
+\widetilde{\mathbf{W}}_{Q,h} = \mathbf{W}_{Q,h} \mathbf{W}_{UK,h}^\top \in \mathbb{R}^{d \times d_c}, \qquad
+\widetilde{\mathbf{W}}_{O,h} = \mathbf{W}_{UV,h} \mathbf{W}_{O,h} \in \mathbb{R}^{d_c \times d}
+$$ {#eq-ch03-mla-absorbed-weights}
+(or $\mathbf{W}_{UQ,h} \mathbf{W}_{UK,h}^\top \in \mathbb{R}^{d_c^Q \times d_c}$ when acting on normalized $\mathbf{c}_t^Q$). Defining the absorbed query $\widetilde{\mathbf{q}}_{t,h}^{C\top} = \mathbf{u}_t^\top \widetilde{\mathbf{W}}_{Q,h} \in \mathbb{R}^{1 \times d_c}$ and the latent-space attention readout $\widetilde{\mathbf{o}}_{t,h}^\top = \sum_{j=1}^t a_{tj}^{(h)} \mathbf{c}_j^\top \in \mathbb{R}^{1 \times d_c}$ yields exact equivalence:
+$$
+\begin{aligned}
+(\widetilde{\mathbf{q}}_{t,h}^C)^\top \mathbf{c}_j &= (\mathbf{q}_{t,h}^C)^\top \mathbf{k}_{j,h}^C, \\
+\mathbf{y}_t^\top &= \sum_{h=1}^{n_h} \widetilde{\mathbf{o}}_{t,h}^\top \widetilde{\mathbf{W}}_{O,h} = \sum_{h=1}^{n_h} \mathbf{o}_{t,h}^\top \mathbf{W}_{O,h}.
+\end{aligned}
+$$ {#eq-ch03-mla-equiv}
+The persistent KV cache stores $d_c + d_r$ scalars per token per layer (independent of $n_h$), achieving decode arithmetic intensity
+$$
+\mathcal{I}_{\mathrm{MLA}} = \frac{2 n_h (2 d_c + d_r)}{p (d_c + d_r)} \quad \text{FLOPs/byte}.
+$$ {#eq-ch03-mla-ai}
+:::
+
+::: {.proof}
+Because row $j$ of $\mathbf{K}_h^C = \mathbf{C} \mathbf{W}_{UK,h}$ is $\mathbf{k}_{j,h}^{C\top} = \mathbf{c}_j^\top \mathbf{W}_{UK,h}$ (so $\mathbf{k}_{j,h}^C = \mathbf{W}_{UK,h}^\top \mathbf{c}_j$) and row $t$ of $\mathbf{Q}_h^C = \mathbf{U} \mathbf{W}_{Q,h}$ is $\mathbf{q}_{t,h}^{C\top} = \mathbf{u}_t^\top \mathbf{W}_{Q,h}$, associativity of matrix multiplication yields
+$$
+(\mathbf{q}_{t,h}^C)^\top \mathbf{k}_{j,h}^C
+= \mathbf{u}_t^\top \mathbf{W}_{Q,h} \mathbf{W}_{UK,h}^\top \mathbf{c}_j
+= \left(\mathbf{u}_t^\top \widetilde{\mathbf{W}}_{Q,h}\right) \mathbf{c}_j
+= (\widetilde{\mathbf{q}}_{t,h}^C)^\top \mathbf{c}_j.
+$$
+Hence the pre-softmax logits $s_{tj}^{(h)}$ and attention weights $a_{tj}^{(h)}$ are identical in both views. Similarly, row $j$ of $\mathbf{V}_h^C = \mathbf{C} \mathbf{W}_{UV,h}$ is $\mathbf{v}_{j,h}^{C\top} = \mathbf{c}_j^\top \mathbf{W}_{UV,h}$, so linearity of summation across $j = 1, \dots, t$ gives
+$$
+\begin{aligned}
+\mathbf{o}_{t,h}^\top \mathbf{W}_{O,h}
+&= \left(\sum_{j=1}^t a_{tj}^{(h)} \mathbf{c}_j^\top \mathbf{W}_{UV,h}\right) \mathbf{W}_{O,h} \\
+&= \left(\sum_{j=1}^t a_{tj}^{(h)} \mathbf{c}_j^\top\right) (\mathbf{W}_{UV,h} \mathbf{W}_{O,h})
+= \widetilde{\mathbf{o}}_{t,h}^\top \widetilde{\mathbf{W}}_{O,h}.
+\end{aligned}
+$$
+Summing over $h = 1, \dots, n_h$ establishes @eq-ch03-mla-equiv. For arithmetic intensity, reading $(\mathbf{c}_j, \mathbf{k}_j^R)$ once per cached token transfers $p(d_c + d_r)$ bytes from HBM, while all $n_h$ heads execute $2 d_c$ FLOPs for $(\widetilde{\mathbf{q}}_{t,h}^C)^\top \mathbf{c}_j$, $2 d_r$ FLOPs for $(\mathbf{q}_{t,h}^R)^\top \mathbf{k}_j^R$, and $2 d_c$ FLOPs for accumulating $a_{tj}^{(h)} \mathbf{c}_j$, totaling $2 n_h (2 d_c + d_r)$ FLOPs per cached token and yielding @eq-ch03-mla-ai.
+:::
+
+@fig-ch03-mla contrasts the two algebraic views of MLA side by side. At the DeepSeek-V3 configuration ($n_h = 128$, $d_k = d_v = 128$, $d_c = 512$, $d_r = 64$, BF16 $p = 2$) [@deepseek2024v3], standard MHA caches $2 n_h d_k = 32{,}768$ scalars per token per layer, whereas MLA caches only $d_c + d_r = 576$ scalars—a **$56.9\times$ memory reduction**—while lifting decode arithmetic intensity from $1.0\;\text{FLOP/byte}$ to $241.8\;\text{FLOPs/byte}$, nearly saturating H100 Tensor Cores even at batch size $B = 1$.
+
+![Dual execution views of Multi-Head Latent Attention (MLA). During training and prefill (a), per-head keys and values are materialized to keep $O(T^2)$ attention FLOPs proportional to $d_k + d_r$. During autoregressive decoding (b), $\mathbf{W}_{UK,h}$ and $\mathbf{W}_{UV,h}$ are absorbed offline into $\mathbf{W}_{Q,h}$ and $\mathbf{W}_{O,h}$, compressing the persistent KV cache from $2 n_h d_k$ to $d_c + d_r$ scalars per step.](../figures/ch03/fig03_02_mla_absorption_diagram){#fig-ch03-mla width="98%"}
+
+The exact tensor contraction structure of MLA—and why dual materialized-versus-absorbed execution is mandatory—is illustrated in the following PyTorch listing:
+
+```python
+import torch
+import torch.nn.functional as F
+
+def mla_prefill_vs_decode(
+    u_hist,         # [B, T, d]        historical residual inputs
+    u_t,            # [B, 1, d]        current decode-step input
+    W_dkv,          # [d, d_c]         shared KV down-projection
+    W_q,            # [n_h, d, d_k]    per-head content query weights
+    W_uk,           # [n_h, d_c, d_k]  per-head key up-projection
+    W_uv,           # [n_h, d_c, d_v]  per-head value up-projection
+    W_o,            # [n_h, d_v, d]    per-head output projection
+    q_r,            # [B, n_h, 1, d_r] rotated query RoPE at step t
+    k_r_hist,       # [B, 1, T, d_r]   cached shared rotated RoPE keys
+):
+    d_k, d_r = W_q.shape[-1], q_r.shape[-1]
+    scale = (d_k + d_r) ** -0.5
+
+    # Persistent compressed cache: ONLY C [B, T, d_c] and k_r_hist [B, 1, T, d_r]
+    C = u_hist @ W_dkv                                  # [B, T, d_c]
+    k_r = k_r_hist[:, 0]                                # [B, T, d_r] (shared)
+
+    # --- Path (a): Materialized (compute-bound prefill / training) ---
+    q_c = torch.einsum("btd,hdk->bhtk", u_t, W_q)       # [B, n_h, 1, d_k]
+    K_c = torch.einsum("bjc,hck->bhjk", C, W_uk)        # [B, n_h, T, d_k]
+    V_c = torch.einsum("bjc,hcv->bhjv", C, W_uv)        # [B, n_h, T, d_v]
+    logits_mat = (torch.einsum("bhtk,bhjk->bhtj", q_c, K_c)
+                  + torch.einsum("bhtr,bjr->bhtj", q_r, k_r)) * scale
+    attn_mat = F.softmax(logits_mat, dim=-1)            # [B, n_h, 1, T]
+    o_mat = torch.einsum("bhtj,bhjv->bhtv", attn_mat, V_c)
+    y_mat = torch.einsum("bhtv,hvd->btd", o_mat, W_o)   # [B, 1, d]
+
+    # --- Path (b): Absorbed (memory-bound autoregressive decode) ---
+    W_q_abs = torch.einsum("hdk,hck->hdc", W_q, W_uk)   # [n_h, d, d_c] (offline)
+    W_o_abs = torch.einsum("hcv,hvd->hcd", W_uv, W_o)   # [n_h, d_c, d] (offline)
+    q_abs = torch.einsum("btd,hdc->bhtc", u_t, W_q_abs) # [B, n_h, 1, d_c]
+    logits_abs = (torch.einsum("bhtc,bjc->bhtj", q_abs, C)
+                  + torch.einsum("bhtr,bjr->bhtj", q_r, k_r)) * scale
+    attn_abs = F.softmax(logits_abs, dim=-1)            # [B, n_h, 1, T]
+    o_lat = torch.einsum("bhtj,bjc->bhtc", attn_abs, C) # [B, n_h, 1, d_c]
+    y_abs = torch.einsum("bhtc,hcd->btd", o_lat, W_o_abs)  # [B, 1, d]
+    return y_mat, y_abs  # algebraically identical up to floating-point rounding
+```
+
+Critical examination of the two paths highlights the exact trade-off MLA introduces. Absorbed decoding operates in dimension $d_c$ rather than $d_k$ inside the attention inner products, which *increases* raw attention FLOPs per cached token by a factor of $(2 d_c + d_r) / (d_k + d_v) \approx d_c / d_k$ ($4.25\times$ at $d_c = 512, d_k = 128$). During memory-bound decoding, trading surplus idle Tensor-Core FLOPs for a $56.9\times$ reduction in HBM bytes produces substantial wall-clock acceleration. During compute-bound training or long-context prefill, executing the absorbed path would quadruple $O(T^2)$ attention compute, forcing implementations to switch back to the materialized path (`Path (a)`) whenever query block lengths are large. Moreover, MLA compresses only the *per-token constant* from $2 n_h d_k$ to $d_c + d_r$: both cache storage $O(T(d_c + d_r))$ and prefill compute $O(T^2)$ still scale unfavorably with sequence length $T$, and every head's key-value content per step must pass through a single rank-$d_c$ bottleneck.
+
+### Hardware Aligned Sparse Routing {#sec-ch03-nsa}
+
+Reducing the *asymptotic dependence on sequence length $T$* inside the attention operator itself requires skipping irrelevant blocks of history rather than merely shrinking per-token dimensionality. Classical static sparse masks such as Longformer [@beltagy2020longformer] combine fixed local bands with pre-selected global tokens, sacrificing content-dependent long-range retrieval. Conversely, post-hoc token-level KV pruning selects scattered non-contiguous indices across HBM, shattering memory coalescing, failing to fill GPU Tensor-Core tiles, and providing zero speedup during pre-training because gradients are never routed through the sparsity structure.
+
+**Native Sparse Attention (NSA)** [@yuan2025nsa] resolves both defects by co-designing a natively trainable, hardware-aligned three-branch routing operator around contiguous KV memory blocks and GQA head groups. For each query step $t$, NSA produces three parallel attention readouts—compressed coarse blocks ($\mathrm{cmp}$), dynamically selected fine blocks ($\mathrm{slc}$), and a local sliding window ($\mathrm{win}$)—combined via input-dependent per-head scalar gates $g_t^c \in (0, 1)$ computed from $\mathbf{u}_t$:
+$$
+\mathbf{o}_t = \sum_{c \in \{\mathrm{cmp},\, \mathrm{slc},\, \mathrm{win}\}}
+g_t^c \, \operatorname{Attn}\left(\mathbf{q}_t,\, \widetilde{\mathbf{K}}_t^c,\, \widetilde{\mathbf{V}}_t^c\right).
+$$ {#eq-ch03-nsa-combine}
+Each branch serves a distinct mathematical role (@fig-ch03-masks(c)):
+
+1. **Coarse block compression ($\mathrm{cmp}$)**: Partition historical keys and values into contiguous blocks of length $l$ at stride $d_s$ ($d_s \le l$), applying a learnable intra-block MLP $\varphi_{\mathrm{cmp}}$ with local positional encodings to compress each completed causal block $b$ ($b d_s + l - d_s \le t$) into one coarse key-value summary:
+   $$
+   \begin{aligned}
+   \widetilde{\mathbf{k}}_b^{\mathrm{cmp}} &= \varphi_{\mathrm{cmp}}\left(\mathbf{K}_{(b-1)d_s + 1 : (b-1)d_s + l}\right), \\
+   \widetilde{\mathbf{v}}_b^{\mathrm{cmp}} &= \varphi_{\mathrm{cmp}}^V\left(\mathbf{V}_{(b-1)d_s + 1 : (b-1)d_s + l}\right).
+   \end{aligned}
+   $$ {#eq-ch03-nsa-cmp}
+   This branch preserves global context across the entire causal prefix while shrinking active key count from $t$ to $N_{\mathrm{cmp}}(t) = \lfloor (t - l) / d_s \rfloor + 1 = O(t / d_s)$.
+2. **Hardware-aligned top-$k$ fine block selection ($\mathrm{slc}$)**: Rather than computing an auxiliary router over raw tokens, NSA reuses the coarse attention probabilities $\mathbf{p}_t^{\mathrm{cmp}}$ to score candidate fine selection blocks of contiguous size $l'$ (e.g., $l' = 64$, matching FlashAttention SRAM tile widths). To guarantee Tensor-Core utilization during both training and decoding, NSA aggregates selection scores across all $g = n_h / n_{kv}$ query heads inside each GQA group:
+   $$
+   \mathbf{p}_t^{\mathrm{slc,grp}} = \sum_{h \in \mathcal{G}} \mathbf{M}_{\mathrm{map}}\, \mathbf{p}_{t,h}^{\mathrm{cmp}},
+   $$ {#eq-ch03-nsa-slc}
+   where $\mathbf{M}_{\mathrm{map}}$ sums overlapping compression blocks onto each fine selection block, and selects the identical top-$k$ block indices $\mathcal{I}_t^{\mathrm{slc}}$ for every query head in group $\mathcal{G}$. Loading one contiguous fine block of $l'$ key-value pairs into SRAM immediately feeds a dense $g \times l'$ matrix multiplication across the entire head group—preventing the scattered-read stall of token-level sparsity—while reading only $k l'$ fine keys per step.
+3. **Dedicated local sliding window ($\mathrm{win}$)**: Maintains the most recent $w$ tokens verbatim with separate branch projection parameters, preventing strong local autocorrelation gradients (especially ubiquitous in high-frequency continuous streams) from collapsing the coarse-to-fine long-range routing parameters.
+
+![Comparison of causal attention memory topologies over horizon $T = 12$. (a) Full causal attention retains every historical state verbatim ($O(T)$ cache). (b) Sliding-window attention with retained initial sinks ($s = 2, w = 4$) bounds cache size to $O(s + w)$ while avoiding eviction shock, at the cost of permanent truncation outside the window. (c) Native Sparse Attention combines coarse compressed block summaries ($\widetilde{\mathbf{k}}_b$), dynamically routed top-$k$ fine blocks, and a local sliding window via learned per-head gates.](../figures/ch03/fig03_01_attention_memory_taxonomy){#fig-ch03-masks width="96%"}
+
+Inspecting NSA's failure regimes exposes the exact trade-offs of block-sparse attention. First, although NSA reduces per-step HBM bandwidth and FLOPs to $O(t / d_s + k l' + w)$—delivering real wall-clock speedups on both prefill and decode at $T \ge 32\text{k}$—the **full fine KV cache of size $O(T n_{kv} d_k)$ must still reside in memory** (or tiered host memory) because future queries may dynamically route to arbitrary historical blocks. Second, top-$k$ block selection is piecewise constant and inherits the fidelity of the coarse scorer $\mathbf{p}_t^{\mathrm{cmp}}$: on a low-SNR continuous stream where an isolated extreme regime shock or anomaly spike sits inside an otherwise quiet block of $l = 32$ bars, the block compressor $\varphi_{\mathrm{cmp}}$ can average out the spike, causing the coarse branch to assign a low importance score and permanently miss the needle in the fine branch. Third, the coarse branch still scales linearly as $O(t / d_s)$, so asymptotic scaling remains super-constant as $T \to \infty$.
+
+### Cross Layer Cache Compression {#sec-ch03-cross-layer}
+
+All compression operators analyzed above act *within* a single attention layer—either across head groups (GQA), across feature dimensions (MLA), or across sequence time (sliding windows and NSA). An orthogonal axis compresses the KV cache **across network depth $L$**.
+
+**Cross-Layer Attention (CLA)** [@brandon2024cla] groups consecutive decoder blocks into sharing clusters of depth $r$ (typically $r \in \{2, 4\}$). Only the first layer in each cluster projects and caches $(\mathbf{K}^{(\ell)}, \mathbf{V}^{(\ell)})$; the subsequent $r - 1$ layers retain independent query projections $\mathbf{W}_Q^{(\ell + i)}$ and feed-forward blocks while attending over the shared KV cache from layer $\ell$. Because CLA operates along the depth axis, it composes multiplicatively with GQA or MLA, cutting total $L$-layer KV footprint by an additional factor of $r$.
+
+**You Only Cache Once (YOCO)** [@sun2024yoco] pushes depth-wise sharing to its structural extreme by splitting an $L$-layer backbone into two halves. The lower $L/2$ layers form a **self-decoder** built strictly from $O(1)$-state operators—either sliding-window attention or a gated linear recurrence of the family studied in @sec-ch04—requiring constant cache across time. At layer $L/2$, the model constructs a single global key-value cache $(\mathbf{K}^{\mathrm{global}}, \mathbf{V}^{\mathrm{global}})$, and all upper $L/2$ layers operate as a **cross-decoder** attending solely to that single shared cache. Total global KV memory drops by a factor of $L$ relative to standard MHA—scaling as $O(T n_{kv} d_k)$ independent of depth $L$—while preserving full-horizon access to every past token.
+
+The structural limitation of both CLA and YOCO lies in **multi-hop key refinement**. Exact multi-step associative algorithms such as induction heads [@olsson2022induction] require Layer $\ell$ to write contextualized intermediate state into the residual stream so that Layer $\ell + 1$ can re-project updated keys $\mathbf{k}_j^{(\ell + 1)}$ reflecting multi-token context. Freezing keys across $r$ consecutive layers (CLA) or across the entire upper half of the network (YOCO) caps the number of iterative key-rewriting hops available to deep retrieval circuits, trading multi-hop reasoning depth for linear depth-wise memory savings.
+
+| Mechanism | KV Cache / Token / Layer | Active Keys / Step | Decode Intensity (FLOPs/byte) | Global Retrieval | Primary Structural Bottleneck |
+|---|---|---|---|---|---|
+| Standard MHA [@vaswani2017attention] | $n_h (d_k + d_v)$ | $t$ | $\dfrac{2}{p}$ | Exact | $O(T n_h)$ HBM bandwidth wall; $O(1/T)$ low-SNR dilution |
+| GQA ($n_{kv}$ groups) [@ainslie2023gqa] | $n_{kv} (d_k + d_v)$ | $t$ | $\dfrac{2 n_h}{p n_{kv}}$ | Exact | Reduced per-layer KV subspace rank ($\le n_{kv} d_k$) |
+| Sliding Window + Sinks [@xiao2024streamingllm] | $n_h (d_k + d_v)$ ($\le s{+}w$ steps) | $\min(t,\, s + w)$ | $\dfrac{2}{p}$ (capped) | None past $w$ | Hard irreversible truncation beyond lag $w$ |
+| MLA [@deepseek2024v2; @deepseek2024v3] | $d_c + d_r$ | $t$ | $\dfrac{2 n_h (2 d_c + d_r)}{p (d_c + d_r)}$ | Exact | $O(T)$ horizon growth; $\approx d_c / d_k$ extra decode FLOPs |
+| NSA [@yuan2025nsa] | $n_{kv} (d_k + d_v)$ (full); $O(t/d_s)$ coarse | $\lfloor t/d_s \rfloor + k l' + w$ | $\dfrac{2 n_h}{p n_{kv}}$ (sparse read) | Approximate | Coarse-block aliasing can miss isolated fine needles |
+| CLA ($r$ layers) / YOCO [@brandon2024cla; @sun2024yoco] | $\dfrac{n_{kv}(d_k + d_v)}{r}$ or $\dfrac{1}{L}$ global | $t$ (global layers) | Depth-reduced read | Exact (1-hop) | Restricted multi-hop key refinement across shared layers |
+
+: Canonical comparison of causal attention memory architectures in unified `NOTATION.md` symbols ($d_k = d_v$ assumed in arithmetic-intensity ratios; $p$ bytes per scalar; $n_h$ query heads; $n_{kv}$ KV groups; $d_c, d_r$ MLA latent and decoupled RoPE widths; $s, w$ sink and local window widths; $d_s, l', k$ NSA stride, selection block width, and top-$k$ block budget). {#tbl-ch03-kv-comparison}
+
+Every mechanism in @tbl-ch03-kv-comparison improves the constants or sparsity profile of nonparametric attention, yet none resolves the two deeper limits exposed in this chapter. First, retaining exact arbitrary-lag retrieval still forces either $O(T)$ storage (MHA, GQA, MLA, NSA, YOCO) or lossy hard truncation (sliding windows). Second, even constant-depth full causal attention remains confined to the parallel circuit class $\mathsf{TC}^0$ [@merrill2024illusion]—unable to track exact deterministic finite-state transitions over unbounded horizons without scaling depth, a limitation dissected in @sec-ch06. Breaking free of the $O(T)$ cache altogether requires compressing history continuously into a fixed-dimensional matrix state $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$, the subject of @sec-ch04.
+
+## Bibliographic Notes {.unnumbered}
+
+Scaled dot-product causal multi-head attention was introduced in @vaswani2017attention; its exact interpretation as a Nadaraya-Watson kernel smoother over an explicit empirical memory underpins both kernelized linear attention [@katharopoulos2020transformers] (analyzed in @sec-ch04) and modern stability fixes such as QK-Norm [@dehghani2023qknorm]. IO-aware exact tiling in FlashAttention [@dao2022flashattention] and FlashAttention-2 [@dao2024flashattention2] eliminated $O(T^2)$ HBM activation materialization during training and prefill, exposing the autoregressive decode KV-cache wall analyzed via the roofline framework of @williams2009roofline. Formal retrieval-versus-compression separations comparing causal attention against fixed-state models on copying and associative recall appear in @olsson2022induction, @arora2024zoology, and @jelassi2024repeat, while the empirical fragility of permutation-invariant attention on noisy continuous forecasting series was highlighted by @zeng2023dlinear.
+
+Relative positional geometry via planar orthogonal rotations (RoPE) was introduced in @su2024roformer, which proved the Abel-summation decay bound; @prp-ch03-rope-decay complements that discrete upper bound with the exact continuous-band cosine-integral decay law $1 - (\ln \Delta t + \gamma_E)/\ln b$. ALiBi [@press2022alibi] and NoPE [@kazemnejad2023nope] established the two boundary alternatives—hard exponential lag bias versus depthwise causal-mask asymmetry—while YaRN [@peng2024yarn] unified NTK-aware base rescaling, per-band wavelength interpolation, and logarithmic logit-temperature scaling for horizon extrapolation. Attention sinks and the $1/\eta$ sliding-window eviction collapse were identified and remedied via sink-preserving rolling caches in StreamingLLM [@xiao2024streamingllm], building on static local-plus-global masks pioneered in Longformer [@beltagy2020longformer].
+
+On the KV-cache compression side, GQA [@ainslie2023gqa] generalized Multi-Query Attention to group-shared KV caches, while Multi-Head Latent Attention (MLA) was introduced in DeepSeek-V2 [@deepseek2024v2] and scaled in DeepSeek-V3 [@deepseek2024v3]. Readers consulting those primary reports should note a minor notation translation: DeepSeek-V2 writes $\mathbf{c}_t^{KV} \in \mathbb{R}^{d_c}$, $\mathbf{c}_t^Q \in \mathbb{R}^{d_c'}$, and decoupled rotary dimension $d_h^R$, corresponding respectively to $\mathbf{c}_t \in \mathbb{R}^{d_c}$, $\mathbf{c}_t^Q \in \mathbb{R}^{d_c^Q}$, and $d_r$ in our canonical notation. Hardware-aligned, natively trainable three-branch block sparsity (NSA) was introduced in @yuan2025nsa, and orthogonal depth-wise KV sharing was developed in CLA [@brandon2024cla] and YOCO [@sun2024yoco]. Two fundamental questions remain open for continuous foundation models: whether coarse-to-fine sparse routing can avoid aliasing isolated heavy-tailed regime shocks inside noisy blocks, and where the optimal hybrid boundary sits between compressed sparse attention (@sec-ch08) and error-correcting recurrent states (@sec-ch06–@sec-ch07).

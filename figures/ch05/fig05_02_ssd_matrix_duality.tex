@@ -1,0 +1,143 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}[node distance=0.8cm]
+
+% =========================================================================
+% LEFT PANEL: RECURRENT STATE-SPACE VIEW O(T d_v d_k)
+% =========================================================================
+\begin{scope}[local bounding box=leftpanel]
+  % Title
+  \node[font=\small\sffamily\bfseries, text=dlBlue] (ltitle) at (-0.1, 3.35)
+    {Recurrent State-Space View: $O(T d_v d_k)$};
+
+  % Previous state
+  \node[dlblockTeal, minimum width=1.45cm, minimum height=0.95cm] (Sprev) at (-2.45, 0.95)
+    {$\mathbf{S}_{t-1}$\\[-1pt]{\scriptsize $\mathbb{R}^{d_v \times d_k}$}};
+
+  % Scalar decay gate
+  \node[dlop, draw=dlAmber, fill=dlAmberFill, text=dlAmber, minimum size=0.68cm] (mul) at (-0.82, 0.95)
+    {$\times$};
+  \node[font=\scriptsize\sffamily, text=dlAmber, align=center] (albl) at (-0.82, 2.02)
+    {$\alpha_t = e^{-\Delta_t a}$\\[-1pt]$\in (0, 1)$};
+  \draw[dlarrow, draw=dlAmber] (albl.south) -- (mul.north);
+
+  % Addition node
+  \node[dlop, minimum size=0.62cm] (add) at (0.55, 0.95) {$+$};
+
+  % Current state
+  \node[dlblockTeal, minimum width=1.45cm, minimum height=0.95cm] (Scurr) at (2.25, 0.95)
+    {$\mathbf{S}_{t}$\\[-1pt]{\scriptsize $\mathbb{R}^{d_v \times d_k}$}};
+
+  % Outer product write from below
+  \node[dlblockAmber, minimum width=2.45cm, minimum height=0.82cm] (write) at (0.55, -0.82)
+    {$\mathbf{v}_t \mathbf{k}_t^\top$\\[-1pt]{\scriptsize $\mathbf{v}_t = \Delta_t \mathbf{x}_t,\; \mathbf{k}_t = \mathbf{b}_t$}};
+
+  % Readout above S_t
+  \node[dlblock, minimum width=1.95cm, minimum height=0.78cm] (out) at (2.25, 2.48)
+    {$\mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t$\\[-1pt]{\scriptsize $\mathbf{q}_t = \mathbf{c}_t \in \mathbb{R}^{d_k}$}};
+
+  % Connections
+  \draw[dlarrow] (Sprev.east) -- (mul.west);
+  \draw[dlarrow] (mul.east) -- (add.west);
+  \draw[dlarrow] (add.east) -- (Scurr.west);
+  \draw[dlarrow] (write.north) -- (add.south);
+  \draw[dlarrow] (Scurr.north) -- (out.south);
+
+  % Recurrence summary box
+  \node[rectangle, rounded corners=3pt, draw=dlLightGray, fill=dlSlateFill, inner sep=5pt,
+        text width=6.45cm, align=center, font=\scriptsize\sffamily, text=dlSlate] (leq) at (-0.1, -2.18)
+    {$\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$, \quad $\mathbf{S}_t$: \texttt{[B,n\_h,d\_v,d\_k]}\\[2pt]
+     Streaming inference: $O(1)$ per step, fixed state $d_v d_k$};
+\end{scope}
+
+% Frame around left panel
+\begin{scope}[on background layer]
+  \node[dlframe, fit=(leftpanel), inner sep=8pt] (lframe) {};
+\end{scope}
+
+% =========================================================================
+% RIGHT PANEL: QUADRATIC 1-SEMISEPARABLE MASKED ATTENTION VIEW O(T^2 d_k)
+% =========================================================================
+\begin{scope}[shift={(10.65, 0)}, local bounding box=rightpanel]
+  % Title
+  \node[font=\small\sffamily\bfseries, text=dlBlue] (rtitle) at (0.55, 3.35)
+    {Masked Attention View: $O(T^2 d_k)$};
+
+  % Explicit 4x4 1-semiseparable matrix L
+  \matrix (Lmat) [
+    matrix of math nodes,
+    left delimiter=(, right delimiter=),
+    nodes={minimum width=1.04cm, minimum height=0.56cm, anchor=center,
+           font=\scriptsize, inner sep=1pt},
+    column sep=1.5pt, row sep=1.5pt,
+    ampersand replacement=\&
+  ] at (-2.15, 0.95) {
+    |[fill=dlAmberFill]| 1 \& |[text=dlLightGray]| 0 \& |[text=dlLightGray]| 0 \& |[text=dlLightGray]| 0 \\
+    |[fill=dlAmberFill]| \alpha_2 \& |[fill=dlAmberFill]| 1 \& |[text=dlLightGray]| 0 \& |[text=dlLightGray]| 0 \\
+    |[fill=dlAmberFill]| \alpha_3\alpha_2 \& |[fill=dlAmberFill]| \alpha_3 \& |[fill=dlAmberFill]| 1 \& |[text=dlLightGray]| 0 \\
+    |[fill=dlAmberFill]| \alpha_4\alpha_3\alpha_2 \& |[fill=dlAmberFill]| \alpha_4\alpha_3 \& |[fill=dlAmberFill]| \alpha_4 \& |[fill=dlAmberFill]| 1 \\
+  };
+
+  % Highlight lower-triangular rank-1 subblock (rows 3-4, cols 1-2)
+  \draw[dlCoral, dashed, line width=0.95pt, rounded corners=1.5pt]
+    ($(Lmat-3-1.north west)+(-1.5pt,1pt)$) rectangle ($(Lmat-4-2.south east)+(1.5pt,-1pt)$);
+
+  \node[font=\footnotesize\sffamily\bfseries, text=dlAmber] at (-2.15, 2.52)
+    {$\mathbf{L} \in \mathbb{R}^{T \times T}$ ($1$-SSS)};
+  \node[font=\scriptsize\sffamily, text=dlCoral, align=center] (ranknote) at (-2.15, -0.82)
+    {Every lower subblock has rank $\le 1$};
+  \draw[->, dlCoral, line width=0.7pt] (ranknote.north) -- ($(Lmat-4-1.south east)+(0,-0.08)$);
+
+  % Hadamard product circle with generous margin from Lmat delimiter
+  \node[dlop, minimum size=0.54cm] (had) at (0.78, 0.95) {$\odot$};
+
+  % Q K^T matrix product graphic
+  \node[rectangle, draw=dlBlue, fill=dlBlueFill, line width=0.8pt,
+        minimum width=0.68cm, minimum height=1.78cm, font=\footnotesize\bfseries, text=dlBlue]
+        (Qmat) at (1.72, 0.95) {$\mathbf{Q}$};
+  \node[rectangle, draw=dlBlue, fill=dlBlueFill, line width=0.8pt,
+        minimum width=1.45cm, minimum height=0.68cm, font=\footnotesize\bfseries, text=dlBlue]
+        (Ktmat) at (2.92, 1.50) {$\mathbf{K}^\top$};
+  \node[font=\scriptsize\sffamily, text=dlGray] at (1.72, -0.18) {$T \times d_k$};
+  \node[font=\scriptsize\sffamily, text=dlGray] at (2.92, 0.92) {$d_k \times T$};
+
+  \node[font=\footnotesize\sffamily\bfseries, text=dlBlue] at (2.42, 2.52)
+    {Gram $\mathbf{Q}\mathbf{K}^\top$};
+
+  % Multiplication dot between (L o QK^T) and V
+  \node[font=\small\bfseries, text=dlSlate] at (3.85, 0.95) {$\cdot$};
+
+  % Value matrix V
+  \node[rectangle, draw=dlTeal, fill=dlTealFill, line width=0.8pt,
+        minimum width=0.78cm, minimum height=1.78cm, font=\footnotesize\bfseries, text=dlTeal]
+        (Vmat) at (4.42, 0.95) {$\mathbf{V}$};
+  \node[font=\scriptsize\sffamily, text=dlGray] at (4.42, -0.18) {$T \times d_v$};
+  \node[font=\footnotesize\sffamily\bfseries, text=dlTeal] at (4.42, 2.52) {Values};
+
+  % Matrix summary box
+  \node[rectangle, rounded corners=3pt, draw=dlLightGray, fill=dlSlateFill, inner sep=5pt,
+        text width=9.15cm, align=center, font=\scriptsize\sffamily, text=dlSlate] (req) at (0.45, -2.18)
+    {$\mathbf{O} = \bigl(\mathbf{L} \odot (\mathbf{Q}\mathbf{K}^\top)\bigr)\mathbf{V}$, \quad $L_{tj} = \prod_{s=j+1}^{t}\alpha_s \cdot \mathbb{I}[t \ge j]$\\[2pt]
+     Chunkwise dual (Ch.\ 9): intra-chunk \mbox{$B_c \times B_c$} GEMMs + inter-chunk state chain};
+\end{scope}
+
+% Frame around right panel
+\begin{scope}[on background layer]
+  \node[dlframe, fit=(rightpanel), inner sep=8pt] (rframe) {};
+\end{scope}
+
+% =========================================================================
+% CENTER BRIDGE: COMPUTED CLEANLY BETWEEN FRAME EDGES
+% =========================================================================
+\coordinate (bridgeL) at ($(lframe.east)+(0.16, 0.35)$);
+\coordinate (bridgeR) at ($(rframe.west)+(-0.16, 0.35)$);
+\draw[<->, draw=dlBlue, line width=1.45pt] (bridgeL) -- (bridgeR);
+\node[font=\footnotesize\sffamily\bfseries, text=dlBlue, align=center] at ($(bridgeL)!0.5!(bridgeR)+(0,0.52)$)
+  {SSD\\Duality};
+\node[font=\scriptsize\sffamily, text=dlGray, align=center] at ($(bridgeL)!0.5!(bridgeR)+(0,-0.48)$)
+  {Exact\\Identity};
+
+\end{tikzpicture}
+\end{document}

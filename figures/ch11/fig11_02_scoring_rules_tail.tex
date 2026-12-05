@@ -1,0 +1,124 @@
+\documentclass[tikz,border=6pt]{standalone}
+\input{../../styles/tikz-styles.tex}
+
+\begin{document}
+\begin{tikzpicture}
+
+% --- Panel (a): Location Gradient Magnitude |dL / d mu_hat| ---
+\begin{axis}[
+  name=ax1,
+  dlplot,
+  width=7.8cm,
+  height=5.8cm,
+  title={\small\sffamily\bfseries (a) Location Residual Influence $|\partial \ell / \partial \hat{\mu}|$},
+  xlabel={Standardized residual $|z| = |y - \hat{\mu}| / \hat{\sigma}$},
+  ylabel={Gradient magnitude $|\partial \ell / \partial \hat{\mu}|$ ($\hat{\sigma}=1$)},
+  xmin=0, xmax=9.8,
+  ymin=0, ymax=4.6,
+  xtick={0,2,4,6,8},
+  ytick={0,1,2,3,4},
+  legend style={
+    at={(0.98, 0.97)},
+    anchor=north east,
+    font=\scriptsize\sffamily,
+    fill=white,
+    fill opacity=0.95,
+    inner sep=2.5pt,
+    cells={anchor=west}
+  }
+]
+
+% MSE / Gaussian NLL (sigma = 1): |z|
+\addplot[color=dlCoral, solid, line width=1.45pt, domain=0:4.6, samples=80] {x};
+\addlegendentry{MSE / Gaussian}
+
+% Huber loss (delta = 1.5)
+\addplot[color=dlAmber, dashed, line width=1.4pt, domain=0:9.8, samples=180]
+  {min(x, 1.5)};
+\addlegendentry{Huber ($\delta = 1.5$)}
+
+% Student-t NLL (nu = 3): (nu+1)*z / (nu + z^2)
+\addplot[color=dlBlue, solid, line width=1.55pt, domain=0:9.8, samples=200]
+  {(4*x)/(3 + x^2)};
+\addlegendentry{Student-$t$ ($\nu = 3$)}
+
+% Student-t NLL (nu = 5)
+\addplot[color=dlPurple, dashdotted, line width=1.35pt, domain=0:9.8, samples=200]
+  {(6*x)/(5 + x^2)};
+\addlegendentry{Student-$t$ ($\nu = 5$)}
+
+% Pinball quantile loss (tau = 0.9, positive residual -> 0.9)
+\addplot[color=dlTeal, densely dotted, line width=1.5pt, domain=0.02:9.8, samples=60] {0.9};
+\addlegendentry{Pinball ($\tau = 0.9$)}
+
+% Mark Student-t (nu = 3) peak at z = sqrt(3) = 1.732, y = 2/sqrt(3) = 1.155
+\addplot[only marks, mark=*, mark size=2.1pt, color=dlBlue] coordinates {(1.732, 1.155)};
+\node[font=\scriptsize\sffamily, text=dlBlue, anchor=west, align=left] at (axis cs:2.55, 0.38)
+  {Peak $z = \sqrt{\nu}$,\\[-1pt] redescends $O(|z|^{-1})$};
+\draw[->, draw=dlBlue, line width=0.75pt] (axis cs:2.52, 0.58) -- (axis cs:1.82, 1.08);
+
+% Unbounded annotation cleanly left of the legend
+\node[font=\scriptsize\sffamily, text=dlCoral, rotate=50, anchor=south] at (axis cs:2.65, 2.95)
+  {Unbounded ($|z|$)};
+
+\end{axis}
+
+% --- Panel (b): Scale Gradient Magnitude |dL / d log sigma_hat| ---
+\begin{axis}[
+  name=ax2,
+  at={($(ax1.east)+(1.85cm,0)$)},
+  anchor=west,
+  dlplot,
+  width=7.8cm,
+  height=5.8cm,
+  title={\small\sffamily\bfseries (b) Log-Scale Influence $|\partial \ell / \partial \log \hat{\sigma}|$},
+  xlabel={Standardized residual $|z| = |y - \hat{\mu}| / \hat{\sigma}$},
+  ylabel={Gradient magnitude $|\partial \ell / \partial \log \hat{\sigma}|$},
+  xmin=0, xmax=6.2,
+  ymin=0, ymax=12.8,
+  xtick={0,1,2,3,4,5,6},
+  ytick={0,2,4,6,8,10,12},
+  legend style={
+    at={(0.02, 0.98)},
+    anchor=north west,
+    font=\scriptsize\sffamily,
+    fill=white,
+    fill opacity=0.95,
+    inner sep=2pt,
+    legend image post style={scale=0.65},
+    cells={anchor=west}
+  }
+]
+
+% Gaussian NLL: |1 - z^2|
+\addplot[color=dlCoral, solid, line width=1.45pt, domain=0:3.71, samples=120] {abs(1 - x^2)};
+\addlegendentry{Gaussian NLL}
+
+% Student-t NLL (nu = 5): |5*(1 - z^2)/(5 + z^2)|
+\addplot[color=dlPurple, dashdotted, line width=1.4pt, domain=0:6.2, samples=180]
+  {abs(5*(1 - x^2)/(5 + x^2))};
+\addlegendentry{Student-$t$ ($\nu = 5$)}
+
+% Student-t NLL (nu = 3): |3*(1 - z^2)/(3 + z^2)|
+\addplot[color=dlBlue, solid, line width=1.55pt, domain=0:6.2, samples=180]
+  {abs(3*(1 - x^2)/(3 + x^2))};
+\addlegendentry{Student-$t$ ($\nu = 3$)}
+
+% Horizontal asymptotes at nu=3 and nu=5
+\addplot[color=dlBlue!55, dashed, line width=0.75pt, domain=0:6.2, forget plot] {3};
+\addplot[color=dlPurple!55, dashed, line width=0.75pt, domain=0:6.2, forget plot] {5};
+
+\node[font=\scriptsize\sffamily, text=dlPurple, anchor=south east] at (axis cs:6.05, 5.20)
+  {Asymptote $\nu = 5$};
+
+\node[font=\scriptsize\sffamily, text=dlBlue, anchor=east] at (axis cs:6.05, 1.32)
+  {Asymptote $\nu = 3$};
+\draw[->, draw=dlBlue, line width=0.7pt] (axis cs:5.35, 1.68) -- (axis cs:5.35, 2.90);
+
+\node[font=\scriptsize\sffamily, text=dlCoral, anchor=west, align=left] at (axis cs:3.82, 9.6)
+  {Quadratic explosion\\[-1pt] ($|1 - z^2|$)};
+
+\end{axis}
+
+\end{tikzpicture}
+\end{document}

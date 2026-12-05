@@ -1,0 +1,736 @@
+# The Delta Rule {#sec-ch06}
+
+Additive and diagonally gated linear recurrences cannot overwrite a stored key-value association without perturbing every co-stored memory whose key shares coordinates with the incoming vector. Because scalar and diagonal transition matrices $\mathbf{A}_t \in \mathbb{R}^{d_k \times d_k}$ commute with the canonical basis, their forgetting operators are structurally blind to arbitrary key directions $\mathbf{k}_t \in \mathbb{R}^{d_k}$. Replacing blind additive accumulation with a rank-one error-correcting transition resolves both the key-superposition bottleneck proved in @sec-ch04 and the circuit-complexity ceiling of positive-eigenvalue state-space models analyzed in @sec-ch05.
+
+The mathematical shift is concise: rather than adding $\mathbf{v}_t \mathbf{k}_t^\top$ unconditionally onto the prior state $\mathbf{S}_{t-1}$, the recurrence first queries its own memory to predict $\hat{\mathbf{v}}_t = \mathbf{S}_{t-1} \mathbf{k}_t$ and updates $\mathbf{S}_{t-1}$ in proportion to the prediction residual $\mathbf{v}_t - \hat{\mathbf{v}}_t$. This single innovation—inherited from classical adaptive filtering [@widrow1960adaptive] and lifted into matrix-valued sequence layers [@schlag2021linear; @yang2024deltanet]—replaces diagonal decay with a non-commutative, data-dependent rank-one update $\mathbf{A}_t = \alpha_t (\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top)$. Its spectral geometry separates two qualitatively distinct dynamical regimes: monotonic directional erasure for $\beta_t \in [0, 1]$ and isometric sign-flipping Householder reflections at $\beta_t = 2$, which generate the full orthogonal group $\mathrm{O}(d_k)$ and break the $\mathsf{TC}^0$ expressivity barrier governing both constant-depth Transformers and diagonal state-space models [@merrill2024illusion; @grazzi2025negative].
+
+## Error Correcting State Updates {#sec-ch06-derivation}
+
+Let $\mathbf{S}_{t-1} \in \mathbb{R}^{d_v \times d_k}$ denote the per-head associative memory state after processing steps $1, \dots, t-1$, following the canonical row-key and column-value layout of the monograph. Under the additive recurrence $\mathbf{S}_t = \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$ of @sec-ch04-linear-attn, querying the memory with the unit key $\mathbf{k}_t$ immediately after writing yields
+
+$$
+\mathbf{S}_t \mathbf{k}_t = \mathbf{S}_{t-1}\mathbf{k}_t + \mathbf{v}_t,
+$$ {#eq-ch06-additive-clash}
+
+which superposes the newly arrived value $\mathbf{v}_t$ onto whatever stale vector $\mathbf{S}_{t-1}\mathbf{k}_t$ was already stored along $\mathbf{k}_t$. Introducing a scalar gate $\alpha_t \in (0, 1)$ attenuates the stale retrieval to $\alpha_t \mathbf{S}_{t-1}\mathbf{k}_t$, but only by attenuating every unrelated association $\mathbf{S}_{t-1}\mathbf{u}$ ($\mathbf{u} \perp \mathbf{k}_t$) by the identical factor $\alpha_t$. Diagonal gating $\operatorname{diag}(\boldsymbol{\alpha}_t)$ relaxes isotropic shrinkage to coordinatewise shrinkage, yet still cannot cancel $\mathbf{S}_{t-1}\mathbf{k}_t$ selectively when $\mathbf{k}_t$ is dense across coordinates (@sec-ch04-erasure).
+
+### Online Least Squares Derivation {#sec-ch06-lms-derivation}
+
+Viewing $\mathbf{S} \in \mathbb{R}^{d_v \times d_k}$ as the parameter matrix of a linear associative predictor $\mathbf{k} \mapsto \mathbf{S}\mathbf{k}$ turns state evolution into an online regression problem. Upon observing the pair $(\mathbf{k}_t, \mathbf{v}_t) \in \mathbb{R}^{d_k} \times \mathbb{R}^{d_v}$, define the instantaneous squared-error objective
+
+$$
+\ell_t(\mathbf{S}) = \frac{1}{2} \|\mathbf{S}\mathbf{k}_t - \mathbf{v}_t\|_2^2.
+$$ {#eq-ch06-lms-loss}
+
+Because $\ell_t(\mathbf{S}) = \frac{1}{2}\operatorname{tr}((\mathbf{S}\mathbf{k}_t - \mathbf{v}_t)(\mathbf{S}\mathbf{k}_t - \mathbf{v}_t)^\top)$ is a convex quadratic functional of $\mathbf{S}$, its Euclidean gradient with respect to $\mathbf{S}$ is the rank-one outer product
+
+$$
+\nabla_{\mathbf{S}} \ell_t(\mathbf{S}) = (\mathbf{S}\mathbf{k}_t - \mathbf{v}_t)\mathbf{k}_t^\top.
+$$ {#eq-ch06-lms-grad}
+
+Taking a single step of online gradient descent from $\mathbf{S}_{t-1}$ with data-dependent step size $\beta_t \in \mathbb{R}$ yields the Widrow-Hoff least mean squares (LMS) update [@widrow1960adaptive; @haykin2002adaptive], introduced into neural sequence models as the Delta Fast Weight Programmer (DFW; original paper writes state $\mathbf{W}_t$ with transposed key-value layout) [@schlag2021linear] and parallelized at scale as DeltaNet [@yang2024deltanet].
+
+::: {#def-ch06-delta-rule}
+### Delta Rule State Recurrence
+
+Given unit-normalized keys $\mathbf{k}_t \in \mathbb{R}^{d_k}$ ($\|\mathbf{k}_t\|_2 = 1$), values $\mathbf{v}_t \in \mathbb{R}^{d_v}$, queries $\mathbf{q}_t \in \mathbb{R}^{d_k}$, and scalar step sizes $\beta_t \in \mathbb{R}$, the **delta-rule recurrence** evolves $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ from $\mathbf{S}_0 = \mathbf{0}$ according to
+
+$$
+\begin{aligned}
+\mathbf{S}_t &= \mathbf{S}_{t-1} - \beta_t \nabla_{\mathbf{S}} \ell_t(\mathbf{S}_{t-1}) \\
+&= \mathbf{S}_{t-1}(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top) + \beta_t \mathbf{v}_t \mathbf{k}_t^\top,
+\end{aligned}
+$$ {#eq-ch06-delta-update}
+
+with linear readout $\mathbf{o}_t = \mathbf{S}_t \mathbf{q}_t \in \mathbb{R}^{d_v}$.
+:::
+
+Expanding @eq-ch06-delta-update in innovation form reveals a direct structural parallel to the discrete-time Kalman filter of @sec-ch01-kalman [@kalman1960new]:
+
+$$
+\hat{\mathbf{v}}_t = \mathbf{S}_{t-1}\mathbf{k}_t, \qquad \mathbf{e}_t = \mathbf{v}_t - \hat{\mathbf{v}}_t, \qquad \mathbf{S}_t = \mathbf{S}_{t-1} + \beta_t \mathbf{e}_t \mathbf{k}_t^\top.
+$$ {#eq-ch06-innovation-form}
+
+At every step, the state first generates an internal prediction $\hat{\mathbf{v}}_t$ for the incoming key $\mathbf{k}_t$, forms the prediction innovation $\mathbf{e}_t = \mathbf{v}_t - \hat{\mathbf{v}}_t$, and writes only the scaled error $\beta_t \mathbf{e}_t \mathbf{k}_t^\top$ back into memory. If the association $(\mathbf{k}_t, \mathbf{v}_t)$ is already encoded accurately ($\hat{\mathbf{v}}_t = \mathbf{v}_t$), the innovation vanishes and $\mathbf{S}_t = \mathbf{S}_{t-1}$ leaves the memory untouched; an additive recurrence would instead double-count the entry and inflate its norm linearly with repetition count.
+
+### Exact Orthogonal Overwrite {#sec-ch06-orthogonal-overwrite}
+
+The geometric meaning of @eq-ch06-delta-update becomes exact once keys are constrained to the unit sphere $\|\mathbf{k}_t\|_2 = 1$. Every input direction $\mathbf{x} \in \mathbb{R}^{d_k}$ splits orthogonally into $\mathbf{x} = \mathbf{x}_\parallel + \mathbf{x}_\perp$, where $\mathbf{x}_\parallel = (\mathbf{k}_t^\top \mathbf{x})\mathbf{k}_t$ lies along $\mathbf{k}_t$ and $\mathbf{x}_\perp \in \mathbf{k}_t^\perp$ satisfies $\mathbf{k}_t^\top \mathbf{x}_\perp = 0$. The delta-rule transition $\mathbf{H}_t(\beta_t) = \mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top$ acts strictly along $\mathbf{k}_t$ while acting as the identity on $\mathbf{k}_t^\perp$.
+
+::: {#thm-ch06-overwrite}
+### Exact Orthogonal Overwrite
+
+Let $\mathbf{k}_t \in \mathbb{R}^{d_k}$ satisfy $\|\mathbf{k}_t\|_2 = 1$, and let $\mathbf{S}_t$ be defined by @eq-ch06-delta-update for arbitrary $\mathbf{S}_{t-1} \in \mathbb{R}^{d_v \times d_k}$, $\mathbf{v}_t \in \mathbb{R}^{d_v}$, and $\beta_t \in \mathbb{R}$. Then:
+
+1. **Directional update**: Querying along $\mathbf{k}_t$ produces the affine combination
+   $$
+   \mathbf{S}_t \mathbf{k}_t = (1 - \beta_t)\mathbf{S}_{t-1}\mathbf{k}_t + \beta_t \mathbf{v}_t,
+   $$ {#eq-ch06-key-readout}
+   and the retrieval residual scales geometrically as
+   $$
+   \mathbf{S}_t \mathbf{k}_t - \mathbf{v}_t = (1 - \beta_t)(\mathbf{S}_{t-1}\mathbf{k}_t - \mathbf{v}_t).
+   $$ {#eq-ch06-residual-contraction}
+2. **Orthogonal invariance**: For every $\mathbf{u} \in \mathbf{k}_t^\perp$,
+   $$
+   \mathbf{S}_t \mathbf{u} = \mathbf{S}_{t-1}\mathbf{u}.
+   $$ {#eq-ch06-orth-invariance}
+3. **Minimal-disturbance projection**: At $\beta_t = 1$, the state achieves exact single-step overwrite $\mathbf{S}_t \mathbf{k}_t = \mathbf{v}_t$, and $\mathbf{S}_t$ is the unique solution to the constrained Frobenius projection problem
+   $$
+   \mathbf{S}_t = \arg\min_{\mathbf{S} \in \mathbb{R}^{d_v \times d_k}} \frac{1}{2}\|\mathbf{S} - \mathbf{S}_{t-1}\|_F^2 \quad \text{subject to} \quad \mathbf{S}\mathbf{k}_t = \mathbf{v}_t.
+   $$ {#eq-ch06-kaczmarz-opt}
+:::
+
+::: {.proof}
+Right-multiplying @eq-ch06-delta-update by $\mathbf{k}_t$ and invoking $\mathbf{k}_t^\top \mathbf{k}_t = \|\mathbf{k}_t\|_2^2 = 1$ gives
+
+$$
+\begin{aligned}
+\mathbf{S}_t \mathbf{k}_t &= \mathbf{S}_{t-1}(\mathbf{k}_t - \beta_t \mathbf{k}_t (\mathbf{k}_t^\top \mathbf{k}_t)) + \beta_t \mathbf{v}_t (\mathbf{k}_t^\top \mathbf{k}_t) \\
+&= (1 - \beta_t)\mathbf{S}_{t-1}\mathbf{k}_t + \beta_t \mathbf{v}_t.
+\end{aligned}
+$$
+
+Subtracting $\mathbf{v}_t$ from both sides yields $\mathbf{S}_t \mathbf{k}_t - \mathbf{v}_t = (1 - \beta_t)(\mathbf{S}_{t-1}\mathbf{k}_t - \mathbf{v}_t)$, proving (1). For any $\mathbf{u} \in \mathbf{k}_t^\perp$, $\mathbf{k}_t^\top \mathbf{u} = 0$, so
+
+$$
+\mathbf{S}_t \mathbf{u} = \mathbf{S}_{t-1}(\mathbf{u} - \beta_t \mathbf{k}_t (\mathbf{k}_t^\top \mathbf{u})) + \beta_t \mathbf{v}_t (\mathbf{k}_t^\top \mathbf{u}) = \mathbf{S}_{t-1}\mathbf{u},
+$$
+
+proving (2). For (3), let $\mathbf{S} \in \mathbb{R}^{d_v \times d_k}$ be any matrix satisfying $\mathbf{S}\mathbf{k}_t = \mathbf{v}_t$, and let $\mathbf{S}_t^{(1)} = \mathbf{S}_{t-1}(\mathbf{I} - \mathbf{k}_t \mathbf{k}_t^\top) + \mathbf{v}_t \mathbf{k}_t^\top$ denote @eq-ch06-delta-update at $\beta_t = 1$. Setting $\boldsymbol{\Delta} = \mathbf{S} - \mathbf{S}_t^{(1)}$, we observe that $\boldsymbol{\Delta}\mathbf{k}_t = \mathbf{v}_t - \mathbf{v}_t = \mathbf{0}$, whereas $\mathbf{S}_t^{(1)} - \mathbf{S}_{t-1} = (\mathbf{v}_t - \mathbf{S}_{t-1}\mathbf{k}_t)\mathbf{k}_t^\top$. Their Frobenius inner product therefore vanishes:
+
+$$
+\begin{aligned}
+\operatorname{tr}\left(\boldsymbol{\Delta}^\top (\mathbf{S}_t^{(1)} - \mathbf{S}_{t-1})\right) &= \operatorname{tr}\left(\boldsymbol{\Delta}^\top (\mathbf{v}_t - \mathbf{S}_{t-1}\mathbf{k}_t)\mathbf{k}_t^\top\right) \\
+&= (\mathbf{v}_t - \mathbf{S}_{t-1}\mathbf{k}_t)^\top (\boldsymbol{\Delta}\mathbf{k}_t) = 0.
+\end{aligned}
+$$
+
+By the Pythagorean theorem in the Frobenius inner product,
+
+$$
+\|\mathbf{S} - \mathbf{S}_{t-1}\|_F^2 = \|\mathbf{S} - \mathbf{S}_t^{(1)}\|_F^2 + \|\mathbf{S}_t^{(1)} - \mathbf{S}_{t-1}\|_F^2 \ge \|\mathbf{S}_t^{(1)} - \mathbf{S}_{t-1}\|_F^2,
+$$
+
+with equality if and only if $\mathbf{S} = \mathbf{S}_t^{(1)}$.
+:::
+
+![Geometric action of the delta-rule update for unit key $\|\mathbf{k}_t\|_2 = 1$. (a) In value space, $\mathbf{S}_t \mathbf{k}_t$ moves along the innovation ray $\mathbf{e}_t = \mathbf{v}_t - \mathbf{S}_{t-1}\mathbf{k}_t$, reaching exact overwrite at $\beta_t = 1$ and sign-flipped reflection at $\beta_t = 2$, whereas additive accumulation superposes $\mathbf{S}_{t-1}\mathbf{k}_t + \mathbf{v}_t$. (b) In key space, $\mathbf{H}_t(\beta_t) = \mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top$ preserves $\mathbf{k}_t^\perp$, projects orthogonally onto $\mathbf{k}_t^\perp$ at $\beta_t = 1$, and reflects isometrically across $\mathbf{k}_t^\perp$ at $\beta_t = 2$.](../figures/ch06/fig06_01_delta_geometry){#fig-ch06-delta-geometry width="96%"}
+
+@fig-ch06-delta-geometry displays both halves of @thm-ch06-overwrite simultaneously. In value space, varying $\beta_t \in [0, 2]$ sweeps $\mathbf{S}_t \mathbf{k}_t$ linearly along the residual ray $\mathbf{e}_t = \mathbf{v}_t - \mathbf{S}_{t-1}\mathbf{k}_t$: values $\beta_t \in (0, 1)$ perform convex interpolation between the prior prediction and the new observation, $\beta_t = 1$ annihilates the error exactly, and $\beta_t \in (1, 2]$ overshoots $\mathbf{v}_t$ and flips the residual sign. In key space, the right-multiplying operator $\mathbf{H}_t(\beta_t) = \mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top$ leaves the $(d_k - 1)$-dimensional hyperplane $\mathbf{k}_t^\perp$ pointwise fixed while scaling the component along $\mathbf{k}_t$ by $1 - \beta_t$. At $\beta_t = 1$, $\mathbf{H}_t(1)$ is the orthogonal projector onto $\mathbf{k}_t^\perp$; at $\beta_t = 2$, $\mathbf{H}_t(2)$ is the orthogonal Householder reflection across $\mathbf{k}_t^\perp$.
+
+### Resolving Key Superposition Interference {#sec-ch06-interference}
+
+The associative recall analysis of @sec-ch04-capacity [@arora2024zoology; @welch1974lower] established that additive linear memory suffers two distinct forms of degradation: value collision whenever a key is updated over time, and cross-talk interference whenever $K \le d_k$ stored keys are non-orthogonal ($\mathbf{k}_i^\top \mathbf{k}_j \neq 0$). @thm-ch06-overwrite immediately eliminates value collision on repeated keys: if a unit key $\mathbf{k}$ is associated sequentially with $\mathbf{v}^{(1)}, \dots, \mathbf{v}^{(m)}$, an additive recurrence outputs $\sum_{r=1}^m \mathbf{v}^{(r)}$, whereas the delta rule with $\beta_t = 1$ outputs $\mathbf{v}^{(m)}$ with zero error for every $m \ge 1$.
+
+More subtly, error-correcting updates also resolve non-orthogonal key interference across $K \le d_k$ linearly independent keys. Suppose a context presents pairs $\{(\mathbf{k}_i, \mathbf{v}_i)\}_{i=1}^K$ stacked as rows of $\mathbf{K} \in \mathbb{R}^{K \times d_k}$ and $\mathbf{V} \in \mathbb{R}^{K \times d_v}$, with $\|\mathbf{k}_i\|_2 = 1$ and $\operatorname{rank}(\mathbf{K}) = K \le d_k$. The Gram matrix $\mathbf{G} = \mathbf{K}\mathbf{K}^\top \in \mathbb{R}^{K \times K}$ is symmetric positive definite with minimum eigenvalue $\sigma_{\min}^2(\mathbf{K}) > 0$, so there exists a unique minimum-Frobenius-norm exact associative memory
+
+$$
+\mathbf{S}^\star = \mathbf{V}^\top (\mathbf{K}\mathbf{K}^\top)^{-1}\mathbf{K} \in \mathbb{R}^{d_v \times d_k}
+$$ {#eq-ch06-exact-interpolant}
+
+satisfying $\mathbf{S}^\star \mathbf{k}_i = \mathbf{v}_i$ for all $i = 1, \dots, K$. Additive accumulation instead forms $\mathbf{S}_{\mathrm{add}} = \mathbf{V}^\top \mathbf{K}$, omitting the inverse Gram whitener $(\mathbf{K}\mathbf{K}^\top)^{-1}$ and incurring an irreducible cross-talk error
+
+$$
+\mathbf{S}_{\mathrm{add}}\mathbf{k}_j - \mathbf{v}_j = \sum_{i \neq j} (\mathbf{k}_i^\top \mathbf{k}_j)\mathbf{v}_i
+$$ {#eq-ch06-additive-crosstalk}
+
+that never diminishes even if the pairs are observed repeatedly. The delta rule, by contrast, iteratively applies Kaczmarz projections toward the exact solution manifold $\{\mathbf{S} : \mathbf{S}\mathbf{K}^\top = \mathbf{V}^\top\}$.
+
+::: {#thm-ch06-kaczmarz}
+### Geometric Error Contraction Under Nonorthogonal Keys
+
+Let $\mathbf{K} \in \mathbb{R}^{K \times d_k}$ have unit rows $\|\mathbf{k}_i\|_2 = 1$ and full row rank $K \le d_k$, and let $\mathbf{S}^\star$ be the exact interpolant in @eq-ch06-exact-interpolant. Suppose the delta-rule recurrence @eq-ch06-delta-update is initialized at $\mathbf{S}_0 = \mathbf{0}$ and at each step $t \ge 1$ receives a pair $(\mathbf{k}_{i_t}, \mathbf{v}_{i_t})$ with step size $\beta_t \in (0, 2)$. Define the state error $\mathbf{E}_t = \mathbf{S}_t - \mathbf{S}^\star$. Then:
+
+1. **Per-step Lyapunov identity**: For every deterministic sequence of indices $i_t \in \{1, \dots, K\}$,
+   $$
+   \|\mathbf{E}_t\|_F^2 = \|\mathbf{E}_{t-1}\|_F^2 - \beta_t(2 - \beta_t)\|\mathbf{E}_{t-1}\mathbf{k}_{i_t}\|_2^2.
+   $$ {#eq-ch06-lyapunov}
+2. **Geometric convergence under uniform sampling**: If $i_t$ is drawn independently and uniformly from $\{1, \dots, K\}$ with constant step size $\beta_t = \beta \in (0, 2)$, then
+   $$
+   \mathbb{E}\left[\|\mathbf{S}_t - \mathbf{S}^\star\|_F^2\right] \le \left(1 - \frac{\beta(2 - \beta)\sigma_{\min}^2(\mathbf{K})}{K}\right)^t \|\mathbf{S}^\star\|_F^2,
+   $$ {#eq-ch06-kaczmarz-rate}
+   where the contraction factor is strictly less than $1$ and is minimized at $\beta = 1$.
+:::
+
+::: {.proof}
+Because $\mathbf{S}^\star \mathbf{k}_{i_t} = \mathbf{v}_{i_t}$, substituting $\mathbf{v}_{i_t} = \mathbf{S}^\star \mathbf{k}_{i_t}$ into @eq-ch06-delta-update gives the homogeneous error recursion
+
+$$
+\begin{aligned}
+\mathbf{E}_t &= \mathbf{S}_t - \mathbf{S}^\star \\
+&= (\mathbf{S}_{t-1} - \mathbf{S}^\star)(\mathbf{I} - \beta_t \mathbf{k}_{i_t}\mathbf{k}_{i_t}^\top) \\
+&= \mathbf{E}_{t-1}(\mathbf{I} - \beta_t \mathbf{k}_{i_t}\mathbf{k}_{i_t}^\top).
+\end{aligned}
+$$
+
+Using $\|\mathbf{k}_{i_t}\|_2 = 1$, the squared transition factor simplifies to
+
+$$
+\begin{aligned}
+(\mathbf{I} - \beta_t \mathbf{k}_{i_t}\mathbf{k}_{i_t}^\top)^2 &= \mathbf{I} - 2\beta_t \mathbf{k}_{i_t}\mathbf{k}_{i_t}^\top + \beta_t^2 \mathbf{k}_{i_t}(\mathbf{k}_{i_t}^\top \mathbf{k}_{i_t})\mathbf{k}_{i_t}^\top \\
+&= \mathbf{I} - \beta_t(2 - \beta_t)\mathbf{k}_{i_t}\mathbf{k}_{i_t}^\top.
+\end{aligned}
+$$
+
+Taking the squared Frobenius norm $\operatorname{tr}(\mathbf{E}_t \mathbf{E}_t^\top)$ gives
+
+$$
+\begin{aligned}
+\|\mathbf{E}_t\|_F^2 &= \operatorname{tr}\left(\mathbf{E}_{t-1}(\mathbf{I} - \beta_t(2 - \beta_t)\mathbf{k}_{i_t}\mathbf{k}_{i_t}^\top)\mathbf{E}_{t-1}^\top\right) \\
+&= \|\mathbf{E}_{t-1}\|_F^2 - \beta_t(2 - \beta_t)\operatorname{tr}\left(\mathbf{E}_{t-1}\mathbf{k}_{i_t}\mathbf{k}_{i_t}^\top \mathbf{E}_{t-1}^\top\right) \\
+&= \|\mathbf{E}_{t-1}\|_F^2 - \beta_t(2 - \beta_t)\|\mathbf{E}_{t-1}\mathbf{k}_{i_t}\|_2^2,
+\end{aligned}
+$$
+
+establishing (1). For (2), observe by induction from $\mathbf{S}_0 = \mathbf{0}$ and @eq-ch06-exact-interpolant that every row of $\mathbf{S}_{t-1}$ and of $\mathbf{S}^\star$ lies in $\operatorname{row}(\mathbf{K}) = \operatorname{span}\{\mathbf{k}_1, \dots, \mathbf{k}_K\}$; hence every row $\mathbf{r}^\top$ of $\mathbf{E}_{t-1}$ lies in $\operatorname{row}(\mathbf{K})$ and satisfies $\|\mathbf{K}\mathbf{r}\|_2^2 \ge \sigma_{\min}^2(\mathbf{K})\|\mathbf{r}\|_2^2$. Summing over the $d_v$ rows of $\mathbf{E}_{t-1}$ yields $\|\mathbf{E}_{t-1}\mathbf{K}^\top\|_F^2 \ge \sigma_{\min}^2(\mathbf{K})\|\mathbf{E}_{t-1}\|_F^2$. Taking conditional expectation over $i_t \sim \operatorname{Unif}\{1, \dots, K\}$ in @eq-ch06-lyapunov gives
+
+$$
+\begin{aligned}
+\mathbb{E}\left[\|\mathbf{E}_t\|_F^2 \mid \mathbf{E}_{t-1}\right] &= \|\mathbf{E}_{t-1}\|_F^2 - \frac{\beta(2 - \beta)}{K}\|\mathbf{E}_{t-1}\mathbf{K}^\top\|_F^2 \\
+&\le \left(1 - \frac{\beta(2 - \beta)\sigma_{\min}^2(\mathbf{K})}{K}\right)\|\mathbf{E}_{t-1}\|_F^2.
+\end{aligned}
+$$
+
+Applying the tower property inductively from $\|\mathbf{E}_0\|_F^2 = \|\mathbf{S}^\star\|_F^2$ proves @eq-ch06-kaczmarz-rate. Because $\beta(2 - \beta) = 1 - (1 - \beta)^2$ attains its unique maximum of $1$ at $\beta = 1$ and $\sigma_{\min}^2(\mathbf{K}) \le \frac{1}{K}\operatorname{tr}(\mathbf{K}\mathbf{K}^\top) = 1$, the contraction factor lies strictly in $[0, 1)$ for all $\beta \in (0, 2)$.
+:::
+
+@thm-ch06-kaczmarz makes the exact architectural trade-off of DeltaNet transparent:
+
+1. **Defect resolved**: DeltaNet eliminates stale-value collision on repeated keys in one step and eliminates non-orthogonal cross-talk interference among any $K \le d_k$ linearly independent keys by driving $\mathbf{S}_t$ toward the exact whitened interpolant $\mathbf{V}^\top(\mathbf{K}\mathbf{K}^\top)^{-1}\mathbf{K}$, directly overcoming the superposition ceiling of @sec-ch04-capacity [@arora2024zoology].
+2. **New costs introduced**: First, the state transition $\mathbf{A}_t = \mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top$ is dense and non-commutative ($\mathbf{A}_t \mathbf{A}_s \neq \mathbf{A}_s \mathbf{A}_t$ whenever $0 < |\mathbf{k}_t^\top \mathbf{k}_s| < 1$), breaking the scalar semiseparable duality of @sec-ch05-ssd and requiring triangular WY/UT matrix factorizations for chunkwise training (@sec-ch09-wy-transform). Second, enforcing $\|\mathbf{k}_t\|_2 = 1$ via explicit $L_2$ normalization strips key magnitude as an implicit write-importance weight, shifting write gating entirely onto $\beta_t$ and $\|\mathbf{v}_t\|_2$.
+3. **Failure regimes**: First, when keys are strongly collinear—typical of densely sampled continuous time streams where consecutive patch embeddings satisfy $\mathbf{k}_t^\top \mathbf{k}_{t-1} \approx 1$—the smallest singular value $\sigma_{\min}(\mathbf{K})$ collapses toward zero, slowing first-order LMS convergence as $O(K / \sigma_{\min}^2(\mathbf{K}))$; single-pass recall over correlated keys cannot complete the Kaczmarz iterations, motivating the second-order inverse-covariance updates of @sec-ch07-rls. Second, @eq-ch06-exact-interpolant requires $K \le d_k$: storing more than $d_k$ distinct arbitrary associations still exceeds the rank ceiling of $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ [@jelassi2024repeat]. Third, as we prove next, pure DeltaNet cannot flush obsolete memory rapidly across a sudden global regime change.
+
+## Gated and Generalized Delta Transitions {#sec-ch06-gated-delta}
+
+Error-correcting rank-one updates excel at surgical edits: modifying the value stored at $\mathbf{k}_t$ while preserving everything orthogonal to $\mathbf{k}_t$. That exact invariance property becomes a severe liability whenever an entire historical regime turns obsolete at once—such as a structural break in volatility or mean dynamics in a continuous stream (@sec-ch01-nonstationarity), or a hard context switch between unrelated documents.
+
+### Global Regime Flushing {#sec-ch06-regime-flushing}
+
+Suppose the memory holds a full-rank stale state $\mathbf{S}_{t_0} \in \mathbb{R}^{d_v \times d_k}$ immediately before an abrupt regime shift at step $t_0 + 1$. Under pure DeltaNet ($\alpha_t = 1$), the homogeneous part of the state evolves by right-multiplying $\mathbf{S}_{t_0}$ by $\mathbf{P}_{t_0+1 \to t_0+m} = \prod_{s=t_0+1}^{t_0+m} (\mathbf{I} - \beta_s \mathbf{k}_s \mathbf{k}_s^\top)$. The following rank bound proves that pure DeltaNet cannot erase stale memory in fewer than $d_k$ steps.
+
+::: {#prp-ch06-rank-erasure}
+### Subspace Persistence of Pure Delta Updates
+
+Let $\mathbf{S}_t$ evolve under @eq-ch06-delta-update from any state $\mathbf{S}_{t_0} \in \mathbb{R}^{d_v \times d_k}$ across $m$ subsequent steps with keys $\mathbf{k}_{t_0+1}, \dots, \mathbf{k}_{t_0+m} \in \mathbb{R}^{d_k}$ and arbitrary step sizes $\beta_s \in \mathbb{R}$. Define the unvisited orthogonal complement
+
+$$
+\begin{aligned}
+\mathcal{U}_m &= \bigcap_{s=t_0+1}^{t_0+m} \mathbf{k}_s^\perp \\
+&= \left\{\mathbf{u} \in \mathbb{R}^{d_k} : \mathbf{k}_s^\top \mathbf{u} = 0 \text{ for } s = t_0+1, \dots, t_0+m\right\}.
+\end{aligned}
+$$ {#eq-ch06-unvisited-subspace}
+
+Then $\dim(\mathcal{U}_m) \ge \max(0, d_k - m)$, and for every $\mathbf{u} \in \mathcal{U}_m$,
+
+$$
+\mathbf{S}_{t_0+m}\mathbf{u} = \mathbf{S}_{t_0}\mathbf{u}.
+$$ {#eq-ch06-stale-persistence}
+
+In particular, clearing a full-rank stale state ($\operatorname{rank}(\mathbf{S}_{t_0}) = d_k$, assuming $d_v \ge d_k$) requires at least $m \ge d_k$ post-shift steps with spanning keys.
+:::
+
+::: {.proof}
+Because $\mathcal{U}_m = \ker(\mathbf{K}_{t_0+1:t_0+m})$ where $\mathbf{K}_{t_0+1:t_0+m} \in \mathbb{R}^{m \times d_k}$ stacks the $m$ post-shift keys as rows, the rank-nullity theorem gives $\dim(\mathcal{U}_m) = d_k - \operatorname{rank}(\mathbf{K}_{t_0+1:t_0+m}) \ge \max(0, d_k - m)$. Applying part (2) of @thm-ch06-overwrite inductively for $s = t_0+1, \dots, t_0+m$, every $\mathbf{u} \in \mathcal{U}_m$ satisfies $\mathbf{k}_s^\top \mathbf{u} = 0$ at every step $s$, so $\mathbf{S}_{t_0+m}\mathbf{u} = \mathbf{S}_{t_0+m-1}\mathbf{u} = \cdots = \mathbf{S}_{t_0}\mathbf{u}$. If $m < d_k$, then $\dim(\mathcal{U}_m) \ge d_k - m \ge 1$; for any nonzero $\mathbf{u} \in \mathcal{U}_m$, a full-column-rank $\mathbf{S}_{t_0}$ satisfies $\mathbf{S}_{t_0+m}\mathbf{u} = \mathbf{S}_{t_0}\mathbf{u} \neq \mathbf{0}$, so the stale state cannot be annihilated.
+:::
+
+In practice, per-head state width is typically $d_k \in \{64, 128, 256\}$. Requiring at least $128$ orthogonal post-shift keys to erase an outdated regime—when real continuous streams occupy low-dimensional manifolds whose post-shift keys rarely span all of $\mathbb{R}^{d_k}$—leaves obsolete energy permanently trapped in $\mathcal{U}_m$. Whenever a later query $\mathbf{q}_t$ projects weakly onto $\mathcal{U}_m$, the readout $\mathbf{S}_t \mathbf{q}_t$ retrieves unattenuated pre-shift interference.
+
+### Gated Delta Transitions {#sec-ch06-gated-deltanet}
+
+@prp-ch06-rank-erasure exposes an exact complementarity between Mamba-2 (@sec-ch05-ssd) and DeltaNet: scalar gating $\alpha_t \mathbf{I}$ flushes all $d_k$ directions simultaneously in a single step whenever $\alpha_t \approx 0$ but cannot selectively edit a single key, whereas the rank-one delta operator $(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top)$ edits $\mathbf{k}_t$ surgically but cannot globally flush stale memory. Composing the two operations sequentially yields **Gated DeltaNet** [@yang2025gateddeltanet].
+
+At step $t$, apply two-stage operator splitting to the prior state $\mathbf{S}_{t-1}$:
+
+1. **Global exponential forgetting**: Attenuate the entire memory isotropically to $\widetilde{\mathbf{S}}_{t-1} = \alpha_t \mathbf{S}_{t-1}$, where $\alpha_t \in (0, 1]$ is a data-dependent scalar retention gate per head.
+2. **Selective delta correction**: Perform one LMS step on $\ell_t(\mathbf{S}) = \frac{1}{2}\|\mathbf{S}\mathbf{k}_t - \mathbf{v}_t\|_2^2$ starting from the decayed state $\widetilde{\mathbf{S}}_{t-1}$ with step size $\beta_t \in (0, 2)$ and unit key $\|\mathbf{k}_t\|_2 = 1$:
+
+$$
+\begin{aligned}
+\mathbf{S}_t &= \widetilde{\mathbf{S}}_{t-1} - \beta_t(\widetilde{\mathbf{S}}_{t-1}\mathbf{k}_t - \mathbf{v}_t)\mathbf{k}_t^\top \\
+&= \alpha_t \mathbf{S}_{t-1}(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top) + \beta_t \mathbf{v}_t \mathbf{k}_t^\top.
+\end{aligned}
+$$ {#eq-ch06-gated-deltanet}
+
+The factorization order in @eq-ch06-gated-deltanet is essential. Had the scalar decay been added without factoring through the rank-one term—writing $\mathbf{S}_{t-1}(\alpha_t \mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top) + \beta_t \mathbf{v}_t \mathbf{k}_t^\top$—then setting $\beta_t = 1$ would yield $\mathbf{S}_t \mathbf{k}_t = (\alpha_t - 1)\mathbf{S}_{t-1}\mathbf{k}_t + \mathbf{v}_t \neq \mathbf{v}_t$, reintroducing stale-value contamination whenever $\alpha_t < 1$, and driving the key-direction eigenvalue $\alpha_t - \beta_t$ below $-1$ whenever $\beta_t > 1 + \alpha_t$. In the factored form @eq-ch06-gated-deltanet, querying along $\mathbf{k}_t$ and along $\mathbf{u} \in \mathbf{k}_t^\perp$ gives
+
+$$
+\mathbf{S}_t \mathbf{k}_t = \alpha_t(1 - \beta_t)\mathbf{S}_{t-1}\mathbf{k}_t + \beta_t \mathbf{v}_t, \qquad \mathbf{S}_t \mathbf{u} = \alpha_t \mathbf{S}_{t-1}\mathbf{u}.
+$$ {#eq-ch06-gated-action}
+
+Exact overwrite $\mathbf{S}_t \mathbf{k}_t = \mathbf{v}_t$ holds at $\beta_t = 1$ for *every* choice of $\alpha_t \in (0, 1]$, while setting $\alpha_t \to 0^+$ at a regime boundary flushes the entire orthogonal complement $\mathbf{k}_t^\perp$ in one step without shrinking the freshly written value $\mathbf{v}_t$. Moreover, @eq-ch06-gated-deltanet smoothly subsumes its predecessors as boundary limits: setting $\alpha_t = 1$ recovers pure DeltaNet [@yang2024deltanet], while suppressing the erasure term $-\alpha_t \beta_t \mathbf{S}_{t-1}\mathbf{k}_t \mathbf{k}_t^\top$ recovers Mamba-2's scalar-gated recurrence $\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1} + \tilde{\mathbf{v}}_t \mathbf{k}_t^\top$ [@dao2024mamba2].
+
+![Gated DeltaNet layer architecture with explicit canonical tensor shapes. Input projections feed depthwise causal convolutions ($k = 4$) and $\operatorname{SiLU}$ activations, followed by $L_2$ normalization on both queries and keys ($\|\mathbf{k}_t\|_2 = 1$) to enforce spectral stability. Data-dependent scalar gates $\alpha_t \in (0, 1)$ and $\beta_t \in (0, 2)$ parameterize the state transition inside the recurrent core (executed sequentially during streaming inference or via chunkwise WY factorizations during training), before per-head $\operatorname{RMSNorm}$ and $\operatorname{SiLU}$ output gating.](../figures/ch06/fig06_03_gated_deltanet_block){#fig-ch06-gated-deltanet-block width="98%"}
+
+@fig-ch06-gated-deltanet-block illustrates the complete macro-block of Gated DeltaNet [@yang2025gateddeltanet]. Mirroring the Mamba-2 front-end of @sec-ch05-mamba1, linear projections produce queries, keys, and values passed through short causal depthwise convolutions (kernel width $k = 4$, providing local n-gram lag shifts without consuming recurrent state rank; see @sec-ch08-short-conv) and $\operatorname{SiLU}$ nonlinearities, followed by $L_2$ normalization on $\mathbf{q}_t$ and $\mathbf{k}_t$. Per-head decay gates follow the continuous-time exponential parameterization $\alpha_t = \exp(-g_t \operatorname{Softplus}(\mathbf{w}_\alpha^\top \mathbf{u}_t + b_\alpha)) \in (0, 1)$ with learnable positive rate $g_t > 0$, while step sizes are parameterized as $\beta_t = \sigma(\mathbf{w}_\beta^\top \mathbf{u}_t + b_\beta) \in (0, 1)$ for monotonic erasure or $\beta_t = 2\sigma(\mathbf{w}_\beta^\top \mathbf{u}_t + b_\beta) \in (0, 2)$ to admit negative eigenvalues (@sec-ch06-spectral). Per-head $\operatorname{RMSNorm}$ followed by multiplicative output gating $\mathbf{z}_t \odot \operatorname{RMSNorm}(\mathbf{o}_t)$ stabilizes activation variance across long horizons (@sec-ch08-stability).
+
+```python
+def gated_deltanet_recurrent_step(
+    S: Tensor,      # [B, n_h, d_v, d_k]  prior matrix state S_{t-1}
+    q_t: Tensor,    # [B, n_h, d_k]       L2-normalized query
+    k_t: Tensor,    # [B, n_h, d_k]       L2-normalized key (||k_t||_2 = 1)
+    v_t: Tensor,    # [B, n_h, d_v]       value vector
+    alpha_t: Tensor,# [B, n_h, 1, 1]      decay gate in (0, 1]
+    beta_t: Tensor, # [B, n_h, 1, 1]      step gate in (0, 2)
+) -> tuple[Tensor, Tensor]:
+    # 1. Global isotropic decay of prior memory
+    S_decayed = alpha_t * S                                 # [B, n_h, d_v, d_k]
+    # 2. Retrieve current prediction along k_t: v_hat = S_decayed @ k_t
+    v_hat = torch.einsum("bhvk,bhk->bhv", S_decayed, k_t)   # [B, n_h, d_v]
+    # 3. Innovation-driven rank-1 correction: S_t = S_decayed + beta_t (v_t - v_hat) k_t^T
+    err = v_t - v_hat                                       # [B, n_h, d_v]
+    S_next = S_decayed + beta_t * torch.einsum(
+        "bhv,bhk->bhvk", err, k_t
+    )                                                       # [B, n_h, d_v, d_k]
+    # 4. Linear associative readout: o_t = S_t @ q_t
+    o_t = torch.einsum("bhvk,bhk->bhv", S_next, q_t)        # [B, n_h, d_v]
+    return S_next, o_t
+```
+
+Implementing the step in innovation form (`err = v_t - v_hat`) avoids materializing the dense $d_k \times d_k$ transition matrix $\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top$, reducing per-step recurrent work from $O(d_v d_k^2)$ to $O(d_v d_k)$ multiply-adds—identical asymptotically to diagonal linear attention. During training over long sequences $T$, executing this loop sequentially fails to saturate Tensor Cores; @sec-ch09-wy-transform derives the exact chunkwise decay-weighted WY representation that computes the identical output using block matrix multiplications of arithmetic intensity $\Theta(B_c)$.
+
+Even with global decay restored, Gated DeltaNet incurs a specific structural limitation: its decay gate $\alpha_t$ is a single scalar per head. All $(d_k - 1)$ directions in $\mathbf{k}_t^\perp$ must therefore decay at one shared timescale within each head. On multivariate continuous streams exhibiting simultaneous slow trend factors and rapid high-frequency oscillations within the same feature subspace, isotropic per-head decay forces the network either to split timescales strictly across separate heads or to compromise retention against adaptation speed.
+
+### Diagonal Plus Low Rank Dynamics {#sec-ch06-dplr}
+
+Replacing the isotropic decay $\alpha_t \mathbf{I}$ of Gated DeltaNet with a coordinatewise diagonal decay $\operatorname{diag}(\boldsymbol{\alpha}_t)$—while also lifting the scalar step size $\beta_t$ to a coordinatewise vector $\boldsymbol{\beta}_t \in \mathbb{R}^{d_k}$ and decoupling the key erased from the key written—yields the **Diagonal-Plus-Low-Rank (DPLR)** state evolution of **RWKV-7** ("Goose"; original paper writes decay $\mathbf{w}_t$, in-context learning rate $\mathbf{a}_t$, removal key $\boldsymbol{\kappa}_t$, and replacement key $\tilde{\mathbf{k}}_t$) [@peng2025rwkv7]:
+
+$$
+\mathbf{S}_t = \mathbf{S}_{t-1}\left(\operatorname{diag}(\boldsymbol{\alpha}_t) - \hat{\mathbf{k}}_t (\boldsymbol{\beta}_t \odot \hat{\mathbf{k}}_t)^\top\right) + \mathbf{v}_t \tilde{\mathbf{k}}_t^\top,
+$$ {#eq-ch06-rwkv7}
+
+where $\boldsymbol{\alpha}_t \in (0, 1)^{d_k}$ is a vector decay gate, $\hat{\mathbf{k}}_t \in \mathbb{R}^{d_k}$ is an $L_2$-normalized removal key ($\|\hat{\mathbf{k}}_t\|_2 = 1$), $\boldsymbol{\beta}_t \in \mathbb{R}_{\ge 0}^{d_k}$ is an elementwise erasure-rate vector, and $\tilde{\mathbf{k}}_t \in \mathbb{R}^{d_k}$ is a separate replacement key.
+
+Two distinct architectural degrees of freedom separate @eq-ch06-rwkv7 from @eq-ch06-gated-deltanet:
+
+1. **Anisotropic timescales and vector erasure**: Because $\operatorname{diag}(\boldsymbol{\alpha}_t)$ varies across all $d_k$ coordinates, a single head can preserve low-frequency state components ($\alpha_{t,j} \approx 1$) simultaneously while flushing high-frequency components ($\alpha_{t,j'} \ll 1$), combining the channel-wise gating flexibility of GLA (@sec-ch04-gating) with directional rank-one erasure.
+2. **Decoupled removal and replacement keys**: In DeltaNet and Gated DeltaNet, erasing along $\mathbf{k}_t$ forces the new value $\mathbf{v}_t$ to be written onto that exact same vector $\mathbf{k}_t$. Decoupling $\hat{\mathbf{k}}_t$ from $\tilde{\mathbf{k}}_t$ permits the operator to delete stale information along one direction while allocating the freshly written value onto a distinct target key—a mechanism that breaks the strict gradient-descent coupling of @eq-ch06-lms-loss in favor of a more general affine state transition.
+
+This extra flexibility comes with two concrete mathematical and systems costs. First, whenever $\boldsymbol{\alpha}_t$ or $\boldsymbol{\beta}_t$ is non-uniform across coordinates, the DPLR transition matrix $\mathbf{A}_t = \operatorname{diag}(\boldsymbol{\alpha}_t) - \hat{\mathbf{k}}_t (\boldsymbol{\beta}_t \odot \hat{\mathbf{k}}_t)^\top$ is in general **non-symmetric** ($\mathbf{A}_t^\top \neq \mathbf{A}_t$). Non-symmetry allows complex conjugate eigenvalues (enriching oscillatory dynamics), but destroys the automatic spectral-norm contraction enjoyed by Gated DeltaNet.
+
+::: {#prp-ch06-dplr-stability}
+### Stability and Nonnormal Amplification in DPLR
+
+Let $\mathbf{A}_t = \operatorname{diag}(\boldsymbol{\alpha}_t) - \hat{\mathbf{k}}_t (\boldsymbol{\beta}_t \odot \hat{\mathbf{k}}_t)^\top$ with $\|\hat{\mathbf{k}}_t\|_2 = 1$ and $\boldsymbol{\alpha}_t \in (0, 1]^{d_k}$.
+
+1. **Factored sufficient condition**: If the erasure vector is tied proportionally to the diagonal decay as $\boldsymbol{\beta}_t = \beta_t \boldsymbol{\alpha}_t$ with scalar $\beta_t \in [0, 2]$, then $\mathbf{A}_t = (\mathbf{I} - \beta_t \hat{\mathbf{k}}_t \hat{\mathbf{k}}_t^\top)\operatorname{diag}(\boldsymbol{\alpha}_t)$ and
+   $$
+   \|\mathbf{A}_t\|_2 \le \max_{1 \le j \le d_k} \alpha_{t,j} \le 1.
+   $$ {#eq-ch06-dplr-factored}
+2. **Unfactored nonnormal amplification**: If $\boldsymbol{\beta}_t$ is allowed to vary freely subject only to $0 \le \beta_{t,j} \le 2\alpha_{t,j}$, the spectral norm $\|\mathbf{A}_t\|_2$ can strictly exceed $1$ even when $\alpha_{t,j} \le 1$ and the spectral radius satisfies $\rho(\mathbf{A}_t) \le 1$.
+:::
+
+::: {.proof}
+For (1), direct expansion gives $(\mathbf{I} - \beta_t \hat{\mathbf{k}}_t \hat{\mathbf{k}}_t^\top)\operatorname{diag}(\boldsymbol{\alpha}_t) = \operatorname{diag}(\boldsymbol{\alpha}_t) - \hat{\mathbf{k}}_t ((\beta_t \boldsymbol{\alpha}_t) \odot \hat{\mathbf{k}}_t)^\top$. Submultiplicativity of the operator $2$-norm yields
+
+$$
+\begin{aligned}
+\|\mathbf{A}_t\|_2 &\le \|\mathbf{I} - \beta_t \hat{\mathbf{k}}_t \hat{\mathbf{k}}_t^\top\|_2 \, \|\operatorname{diag}(\boldsymbol{\alpha}_t)\|_2 \\
+&= \max(1, |1 - \beta_t|) \max_{1 \le j \le d_k} \alpha_{t,j}.
+\end{aligned}
+$$
+
+For $\beta_t \in [0, 2]$, $\max(1, |1 - \beta_t|) = 1$, establishing @eq-ch06-dplr-factored. For (2), consider $d_k = 2$ with $\boldsymbol{\alpha}_t = (1, 1)^\top$, $\hat{\mathbf{k}}_t = (1/\sqrt{2}, 1/\sqrt{2})^\top$, and $\boldsymbol{\beta}_t = (2, 0)^\top$, which satisfies $0 \le \beta_{t,j} \le 2\alpha_{t,j}$ coordinatewise. Then $\boldsymbol{\beta}_t \odot \hat{\mathbf{k}}_t = (\sqrt{2}, 0)^\top$ and
+
+$$
+\mathbf{A}_t = \begin{bmatrix} 1 & 0 \\ 0 & 1 \end{bmatrix} - \begin{bmatrix} 1 & 0 \\ 1 & 0 \end{bmatrix} = \begin{bmatrix} 0 & 0 \\ -1 & 1 \end{bmatrix}.
+$$
+
+Although $\mathbf{A}_t$ is lower triangular with eigenvalues $\{0, 1\}$ (hence $\rho(\mathbf{A}_t) = 1$), applying it to the unit vector $\mathbf{e}_1 = (1, 0)^\top$ and $\mathbf{e}_2 = (0, 1)^\top$ gives $\mathbf{A}_t^\top \mathbf{A}_t = \begin{bmatrix} 1 & -1 \\ -1 & 1 \end{bmatrix}$, whose maximum eigenvalue is $2$, so $\|\mathbf{A}_t\|_2 = \sqrt{2} > 1$.
+:::
+
+@prp-ch06-dplr-stability clarifies why stabilizing RWKV-7 in deep stacks requires tying $\boldsymbol{\beta}_t$ tightly to $\boldsymbol{\alpha}_t$ (in @peng2025rwkv7, parameterization couples the removal vector via $\operatorname{diag}(\boldsymbol{\alpha}_t)$ or bounds $\beta_{t,j}$ strictly relative to $\alpha_{t,j}$ so that transient nonnormal amplification cannot compound across steps). The second cost is computational: whereas Gated DeltaNet's scalar decay $\alpha_t$ factors out of chunkwise key inner products cleanly as a scalar semiseparable mask $L_{tj} = \prod_{s=j+1}^t \alpha_s$, DPLR's vector decay $\operatorname{diag}(\boldsymbol{\alpha}_t)$ prevents scalar factoring across key coordinates, requiring higher-cost chunkwise kernels with coordinatewise cumulative decay scaling (@sec-ch09-wy-transform).
+
+### Unified Canonical Operator Taxonomy {#sec-ch06-taxonomy}
+
+Every fixed-state linear and delta-rule temporal operator developed across Chapters 4, 5, and 6 now sits inside a single algebraic hierarchy parameterized by the structure of its transition operator $\mathbf{A}_t$ (or elementwise Hadamard decay $\mathbf{G}_t$). @tbl-ch06-taxonomy maps all ten canonical architectures into the unified row-key / column-value notation of the monograph.
+
+| Operator | Canonical State Update ($\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$) | Transition Structure | Spectrum of $\mathbf{A}_t$ | Erasure and Circuit Class |
+|---|---|---|---|---|
+| Linear Attention [@katharopoulos2020transformers] | $\mathbf{S}_t = \mathbf{S}_{t-1} + \mathbf{v}_t \phi(\mathbf{k}_t)^\top$ | $\mathbf{A}_t = \mathbf{I}$ | $\{1\}$ | None; $\mathsf{TC}^0$ |
+| RetNet [@sun2023retnet] | $\mathbf{S}_t = \gamma \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$ | Fixed scalar $\gamma \mathbf{I}$ | $\{\gamma\} \subset (0, 1)$ | Global fixed; $\mathsf{TC}^0$ |
+| Gated RFA [@peng2021rfa] | $\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1} + (1 - \alpha_t)\mathbf{v}_t \phi(\mathbf{k}_t)^\top$ | Scalar $\alpha_t \mathbf{I}$ | $\{\alpha_t\} \subset (0, 1)$ | Global adaptive; $\mathsf{TC}^0$ |
+| ABC [@peng2022abc] | $\mathbf{S}_t = \mathbf{S}_{t-1} + \mathbf{v}_t \boldsymbol{\pi}_t^\top$, $\mathbf{Z}_t = \mathbf{Z}_{t-1} + \mathbf{k}_t \boldsymbol{\pi}_t^\top$ | Bounded $M$-slot write | $\{1\}$ (slot normalized) | Soft slot competition; $\mathsf{TC}^0$ |
+| GLA [@yang2024gla] | $\mathbf{S}_t = \mathbf{S}_{t-1}\operatorname{diag}(\boldsymbol{\alpha}_t) + \mathbf{v}_t \mathbf{k}_t^\top$ | Diagonal $\operatorname{diag}(\boldsymbol{\alpha}_t)$ | $\alpha_{t,j} \in (0, 1)$ | Axis-aligned; $\mathsf{TC}^0$ |
+| Mamba-1 (S6) [@gu2024mamba] | $\mathbf{S}_t = \mathbf{G}_t \odot \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$ | Entrywise $\mathbf{G}_t = \exp(-\Delta_t \odot \mathbf{A})$ | $G_{t,ij} \in (0, 1)$ | Per-entry diagonal; $\mathsf{TC}^0$ |
+| Mamba-2 (SSD) [@dao2024mamba2] | $\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1} + \mathbf{v}_t \mathbf{k}_t^\top$ | Scalar $\alpha_t \mathbf{I}$ | $\{\alpha_t\} \subset (0, 1)$ | Global adaptive; $\mathsf{TC}^0$ |
+| DFW / DeltaNet [@schlag2021linear; @yang2024deltanet] | $\mathbf{S}_t = \mathbf{S}_{t-1}(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top) + \beta_t \mathbf{v}_t \mathbf{k}_t^\top$ | Identity + rank-$1$ | $\{1, \, 1 - \beta_t\} \subset [-1, 1]$ | Directional; beyond $\mathsf{TC}^0$ if $\beta_t \in (1, 2]$ |
+| Gated DeltaNet [@yang2025gateddeltanet] | $\mathbf{S}_t = \alpha_t \mathbf{S}_{t-1}(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top) + \beta_t \mathbf{v}_t \mathbf{k}_t^\top$ | Scalar + rank-$1$ | $\{\alpha_t, \, \alpha_t(1 - \beta_t)\}$ | Global + directional; beyond $\mathsf{TC}^0$ if $\beta_t \in (1, 2]$ |
+| RWKV-7 (Goose) [@peng2025rwkv7] | $\mathbf{S}_t = \mathbf{S}_{t-1}(\operatorname{diag}(\boldsymbol{\alpha}_t) - \hat{\mathbf{k}}_t(\boldsymbol{\beta}_t \odot \hat{\mathbf{k}}_t)^\top) + \mathbf{v}_t \tilde{\mathbf{k}}_t^\top$ | Diagonal + rank-$1$ (DPLR) | General (real/complex) | Anisotropic + decoupled; beyond $\mathsf{TC}^0$ |
+
+: Canonical state-transition taxonomy unifying additive, diagonally gated, selective state-space, and error-correcting delta recurrences in the global row-key / column-value convention. All delta-family operators assume unit-normalized removal keys ($\|\mathbf{k}_t\|_2 = 1$ or $\|\hat{\mathbf{k}}_t\|_2 = 1$). Circuit-class entries assume constant layer depth $L = O(1)$ and $O(\log T)$-bit arithmetic [@merrill2024illusion; @grazzi2025negative]. {#tbl-ch06-taxonomy tbl-colwidths="[16,40,14,15,15]"}
+
+Two structural divides stand out in @tbl-ch06-taxonomy. Every model in the first seven rows uses a transition matrix that commutes across time steps (identity, scalar, or diagonal) and restricts all eigenvalues to the nonnegative interval $(0, 1]$. Every model in the bottom three rows introduces a data-dependent rank-one subtraction that breaks commutativity across steps and allows eigenvalues to cross zero into the negative interval $[-1, 0)$ whenever $\beta_t \in (1, 2]$. The next two sections prove exactly why this spectral crossing governs both numerical stability and formal computational power.
+
+## Spectral Geometry and Householder Reflections {#sec-ch06-spectral}
+
+Understanding when the gated delta recurrence @eq-ch06-gated-deltanet remains numerically stable over arbitrarily long horizons—and when it preserves signal energy without decay—requires computing the exact eigenstructure and operator norm of the transition matrix $\mathbf{A}_t = \alpha_t(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top)$.
+
+### Exact Eigenstructure of Delta Transitions {#sec-ch06-eigenstructure}
+
+::: {#thm-ch06-eigenvalues}
+### Spectrum of the Gated Delta Transition
+
+Let $\mathbf{k}_t \in \mathbb{R}^{d_k}$ satisfy $\|\mathbf{k}_t\|_2 = 1$, and let $\alpha_t, \beta_t \in \mathbb{R}$. The transition matrix
+
+$$
+\mathbf{A}_t = \alpha_t(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top) \in \mathbb{R}^{d_k \times d_k}
+$$ {#eq-ch06-transition-matrix}
+
+is real symmetric and orthogonally diagonalizable, with exact spectrum:
+
+1. Eigenvalue $\lambda_\perp = \alpha_t$ of algebraic and geometric multiplicity $d_k - 1$, with eigenspace $\mathbf{k}_t^\perp$.
+2. Eigenvalue $\lambda_\parallel = \alpha_t(1 - \beta_t)$ of multiplicity $1$, with eigenspace $\operatorname{span}\{\mathbf{k}_t\}$.
+3. Trace and determinant given by
+   $$
+   \operatorname{tr}(\mathbf{A}_t) = \alpha_t(d_k - \beta_t), \qquad \det(\mathbf{A}_t) = \alpha_t^{d_k}(1 - \beta_t).
+   $$ {#eq-ch06-trace-det}
+:::
+
+::: {.proof}
+Because $(\mathbf{k}_t \mathbf{k}_t^\top)^\top = \mathbf{k}_t \mathbf{k}_t^\top$, the matrix $\mathbf{A}_t$ is real symmetric and therefore orthogonally diagonalizable over $\mathbb{R}$. Extend the unit vector $\mathbf{k}_t$ to an orthonormal basis $\{\mathbf{k}_t, \mathbf{u}_2, \dots, \mathbf{u}_{d_k}\}$ of $\mathbb{R}^{d_k}$. Direct multiplication yields
+
+$$
+\mathbf{A}_t \mathbf{k}_t = \alpha_t(\mathbf{k}_t - \beta_t \mathbf{k}_t(\mathbf{k}_t^\top \mathbf{k}_t)) = \alpha_t(1 - \beta_t)\mathbf{k}_t,
+$$
+
+and for every $j \in \{2, \dots, d_k\}$, since $\mathbf{k}_t^\top \mathbf{u}_j = 0$,
+
+$$
+\mathbf{A}_t \mathbf{u}_j = \alpha_t(\mathbf{u}_j - \beta_t \mathbf{k}_t(\mathbf{k}_t^\top \mathbf{u}_j)) = \alpha_t \mathbf{u}_j.
+$$
+
+Thus $\{\mathbf{k}_t, \mathbf{u}_2, \dots, \mathbf{u}_{d_k}\}$ is a complete orthonormal eigenbasis of $\mathbf{A}_t$ with eigenvalues $\lambda_\parallel = \alpha_t(1 - \beta_t)$ and $\lambda_\perp = \alpha_t$ (repeated $d_k - 1$ times). Summing and multiplying the $d_k$ eigenvalues gives $\operatorname{tr}(\mathbf{A}_t) = (d_k - 1)\alpha_t + \alpha_t(1 - \beta_t) = \alpha_t(d_k - \beta_t)$ and $\det(\mathbf{A}_t) = \alpha_t^{d_k - 1}\cdot \alpha_t(1 - \beta_t) = \alpha_t^{d_k}(1 - \beta_t)$.
+:::
+
+### Stability and Contraction Bounds {#sec-ch06-stability}
+
+Because $\mathbf{A}_t$ is symmetric, its spectral norm equals its spectral radius: $\|\mathbf{A}_t\|_2 = \max_i |\lambda_i(\mathbf{A}_t)|$. This identity yields a sharp, necessary-and-sufficient stability criterion for both DeltaNet and Gated DeltaNet, and explains precisely why $L_2$ key normalization is mathematically indispensable.
+
+::: {#thm-ch06-stability}
+### Exact Spectral Norm Stability
+
+Let $\mathbf{k}_t \in \mathbb{R}^{d_k}$ satisfy $\|\mathbf{k}_t\|_2 = 1$ and let $\alpha_t \in [0, 1]$, $\beta_t \in \mathbb{R}$. Then the operator $2$-norm of $\mathbf{A}_t = \alpha_t(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top)$ is
+
+$$
+\|\mathbf{A}_t\|_2 = \alpha_t \max(1, |1 - \beta_t|).
+$$ {#eq-ch06-spectral-norm}
+
+In particular:
+
+1. **Exact contraction plateau**: For every $\alpha_t \in [0, 1]$,
+   $$
+   \|\mathbf{A}_t\|_2 = \alpha_t \le 1 \quad \Longleftrightarrow \quad \beta_t \in [0, 2].
+   $$ {#eq-ch06-plateau}
+2. **Sharp stability criterion for pure DeltaNet**: When $\alpha_t = 1$,
+   $$
+   \|\mathbf{A}_t\|_2 \le 1 \quad \Longleftrightarrow \quad \beta_t \in [0, 2].
+   $$ {#eq-ch06-pure-stability}
+3. **Uniform horizon state bound**: If $\alpha_t \in [0, 1]$, $\beta_t \in [0, 2]$, and $\|\mathbf{k}_t\|_2 = 1$ for all $t \ge 1$, then starting from $\mathbf{S}_0 = \mathbf{0}$, the state Frobenius norm satisfies
+   $$
+   \|\mathbf{S}_t\|_F \le \sum_{j=1}^t \left(\prod_{s=j+1}^t \alpha_s\right) \beta_j \|\mathbf{v}_j\|_2.
+   $$ {#eq-ch06-state-bound}
+   If additionally $\alpha_t \le \alpha_{\max} < 1$ and $\|\mathbf{v}_t\|_2 \le V_{\max}$ for all $t$, then $\|\mathbf{S}_t\|_F \le \frac{2 V_{\max}}{1 - \alpha_{\max}}$ uniformly for all $t \ge 1$.
+:::
+
+::: {.proof}
+Because $\mathbf{A}_t$ is real symmetric, $\|\mathbf{A}_t\|_2 = \max(|\lambda_\perp|, |\lambda_\parallel|)$ by @thm-ch06-eigenvalues. Since $\alpha_t \ge 0$,
+
+$$
+\|\mathbf{A}_t\|_2 = \max\left(\alpha_t, \, \alpha_t |1 - \beta_t|\right) = \alpha_t \max(1, |1 - \beta_t|),
+$$
+
+giving @eq-ch06-spectral-norm. Observe that $|1 - \beta_t| \le 1 \iff -1 \le 1 - \beta_t \le 1 \iff 0 \le \beta_t \le 2$, which immediately proves (1) and (2). For (3), right-multiplying any matrix $\mathbf{M} \in \mathbb{R}^{d_v \times d_k}$ by $\mathbf{A}_t$ satisfies $\|\mathbf{M}\mathbf{A}_t\|_F \le \|\mathbf{M}\|_F \|\mathbf{A}_t\|_2$. Applying the triangle inequality and @eq-ch06-plateau to @eq-ch06-gated-deltanet yields
+
+$$
+\|\mathbf{S}_t\|_F \le \|\mathbf{S}_{t-1}\|_F \|\mathbf{A}_t\|_2 + \beta_t \|\mathbf{v}_t \mathbf{k}_t^\top\|_F \le \alpha_t \|\mathbf{S}_{t-1}\|_F + \beta_t \|\mathbf{v}_t\|_2,
+$$
+
+since $\|\mathbf{v}_t \mathbf{k}_t^\top\|_F = \|\mathbf{v}_t\|_2 \|\mathbf{k}_t\|_2 = \|\mathbf{v}_t\|_2$. Unrolling this scalar inequality from $\|\mathbf{S}_0\|_F = 0$ gives @eq-ch06-state-bound. When $\alpha_t \le \alpha_{\max} < 1$, $\beta_t \le 2$, and $\|\mathbf{v}_t\|_2 \le V_{\max}$, summing the geometric series gives $\|\mathbf{S}_t\|_F \le 2 V_{\max} \sum_{r=0}^{t-1} \alpha_{\max}^r \le \frac{2 V_{\max}}{1 - \alpha_{\max}}$.
+:::
+
+![Spectral profile of $\mathbf{A}_t = \alpha_t(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top)$ for unit key $\|\mathbf{k}_t\|_2 = 1$. (a) The key-direction eigenvalue $\lambda_\parallel(\beta_t) = \alpha_t(1 - \beta_t)$ crosses zero at exact orthogonal erasure ($\beta_t = 1$) and reaches the isometric reflection limit $\lambda_\parallel = -1$ at $\beta_t = 2$, partitioning the stable interval into monotonic forgetting ($0 \le \beta_t \le 1$) and sign-flipping state tracking ($1 < \beta_t \le 2$). (b) The spectral norm $\|\mathbf{A}_t\|_2 = \alpha_t \max(1, |1 - \beta_t|)$ remains flat at $\alpha_t \le 1$ across the entire interval $0 \le \beta_t \le 2$ before growing linearly once $\beta_t > 2$.](../figures/ch06/fig06_02_eigenvalue_spectrum){#fig-ch06-eigenvalue-spectrum width="96%"}
+
+@fig-ch06-eigenvalue-spectrum displays the sharp phase transition proved in @thm-ch06-eigenvalues and @thm-ch06-stability. On $\beta_t \in [0, 1]$, the key-direction eigenvalue $\lambda_\parallel = \alpha_t(1 - \beta_t)$ stays nonnegative: memory components along $\mathbf{k}_t$ decay monotonically without reversing sign. On $\beta_t \in (1, 2]$, $\lambda_\parallel$ becomes strictly negative while the spectral norm remains identically pinned to the flat plateau $\|\mathbf{A}_t\|_2 = \alpha_t \le 1$. Once $\beta_t$ crosses $2$, $|1 - \beta_t| = \beta_t - 1 > 1$, so for $\alpha_t = 1$ the transition norm exceeds unity and repeated applications along aligned keys explode exponentially as $(\beta - 1)^t$.
+
+Notice what fails if key normalization is omitted. For an unnormalized key $\mathbf{k}_t \neq \mathbf{0}$, repeating the proof of @thm-ch06-eigenvalues gives $\lambda_\parallel = \alpha_t(1 - \beta_t \|\mathbf{k}_t\|_2^2)$. Even if a sigmoid gate constrains $\beta_t \in (0, 1)$, any key with $\|\mathbf{k}_t\|_2 > \sqrt{2/\beta_t}$ drives $\lambda_\parallel < -\alpha_t$ and violates stability as soon as $\alpha_t(\beta_t \|\mathbf{k}_t\|_2^2 - 1) > 1$. Conversely, keys with $\|\mathbf{k}_t\|_2 \ll 1$ collapse the effective step size $\beta_t \|\mathbf{k}_t\|_2^2 \to 0$, preventing erasure altogether. Explicit $L_2$ normalization of $\mathbf{k}_t$ (as shown in @fig-ch06-gated-deltanet-block) decouples directional addressing from step-size stability and guarantees that @eq-ch06-plateau holds identically at every step.
+
+### Householder Reflections and Composition {#sec-ch06-householder}
+
+The right endpoint of the stable plateau—$\alpha_t = 1$ and $\beta_t = 2$—occupies a distinguished geometric position. Setting $\alpha_t = 1$ and $\beta_t = 2$ produces the classical **Householder reflection matrix**
+
+$$
+\mathbf{H}_t = \mathbf{I} - 2\mathbf{k}_t \mathbf{k}_t^\top.
+$$ {#eq-ch06-householder}
+
+Every property of $\mathbf{H}_t$ follows immediately from @thm-ch06-eigenvalues and direct multiplication:
+
+1. **Symmetry and involutory orthogonality**: $\mathbf{H}_t^\top = \mathbf{H}_t$ and $\mathbf{H}_t^\top \mathbf{H}_t = \mathbf{H}_t^2 = \mathbf{I} - 4\mathbf{k}_t \mathbf{k}_t^\top + 4\mathbf{k}_t(\mathbf{k}_t^\top \mathbf{k}_t)\mathbf{k}_t^\top = \mathbf{I}$. Hence $\mathbf{H}_t \in \mathrm{O}(d_k)$ is an exact Euclidean isometry preserving both lengths ($\|\mathbf{H}_t \mathbf{x}\|_2 = \|\mathbf{x}\|_2$) and inner products ($\mathbf{x}^\top \mathbf{H}_t^\top \mathbf{H}_t \mathbf{y} = \mathbf{x}^\top \mathbf{y}$) with zero dissipation.
+2. **Orientation reversal**: By @eq-ch06-trace-det, $\det(\mathbf{H}_t) = 1 - 2 = -1$, so $\mathbf{H}_t$ lies in the orientation-reversing coset $\mathrm{O}(d_k) \setminus \mathrm{SO}(d_k)$.
+3. **Noncommutativity and plane rotation**: Given two unit keys $\mathbf{k}_1, \mathbf{k}_2 \in \mathbb{R}^{d_k}$ separated by angle $\theta = \arccos(\mathbf{k}_1^\top \mathbf{k}_2)$, the commutator of their Householder reflections is
+   $$
+   \mathbf{H}_1 \mathbf{H}_2 - \mathbf{H}_2 \mathbf{H}_1 = 4(\mathbf{k}_1^\top \mathbf{k}_2)(\mathbf{k}_1 \mathbf{k}_2^\top - \mathbf{k}_2 \mathbf{k}_1^\top),
+   $$ {#eq-ch06-commutator}
+   which vanishes if and only if $\mathbf{k}_1 \perp \mathbf{k}_2$ or $\mathbf{k}_1 = \pm \mathbf{k}_2$. Moreover, the product $\mathbf{H}_1 \mathbf{H}_2 \in \mathrm{SO}(d_k)$ acts as the identity on $\operatorname{span}\{\mathbf{k}_1, \mathbf{k}_2\}^\perp$ and as a rotation through angle $2\theta$ within the plane $\operatorname{span}\{\mathbf{k}_1, \mathbf{k}_2\}$ (having eigenvalues $e^{\pm 2i\theta}$ on that plane). Thus, even though every individual transition $\mathbf{H}_t$ has purely real eigenvalues $\{+1, -1\}$, their sequential composition generates arbitrary complex rotational dynamics on $\mathbb{R}^{d_k}$.
+
+This noncommutativity carries an immediate algorithmic consequence for training parallelization. In Mamba-2 (@sec-ch05-ssd), scalar transitions commute, so any contiguous block product collapses to a scalar cumulative product $\prod_{s=j+1}^t \alpha_s$. In DeltaNet and Gated DeltaNet, the block product $\mathbf{P}_{1 \to B_c} = \prod_{j=1}^{B_c} (\mathbf{I} - \beta_j \mathbf{k}_j \mathbf{k}_j^\top)$ is a non-commutative product of rank-one modifications. Classical numerical linear algebra [@bischof1987wy; @joffrain2006accumulating] resolves this obstruction through the compact **WY / UT representation**, which compresses any product of $B_c$ generalized Householder matrices into a single rank-$B_c$ update controlled by a $B_c \times B_c$ triangular matrix.
+
+::: {#prp-ch06-wy-preview}
+### Compact Triangular Product of Generalized Householder Matrices
+
+Let $\mathbf{K} = [\mathbf{k}_1, \dots, \mathbf{k}_{B_c}]^\top \in \mathbb{R}^{B_c \times d_k}$ and $\boldsymbol{\beta} = (\beta_1, \dots, \beta_{B_c})^\top \in (\mathbb{R} \setminus \{0\})^{B_c}$. Then the ordered product of $B_c$ delta transitions admits the exact factorization
+
+$$
+\mathbf{P}_{1 \to B_c} = \prod_{j=1}^{B_c} (\mathbf{I} - \beta_j \mathbf{k}_j \mathbf{k}_j^\top) = \mathbf{I} - \mathbf{K}^\top \mathbf{T} \mathbf{K},
+$$ {#eq-ch06-wy-product}
+
+where $\mathbf{T} \in \mathbb{R}^{B_c \times B_c}$ is the upper-triangular matrix defined by
+
+$$
+\mathbf{T} = \left(\operatorname{diag}(\boldsymbol{\beta})^{-1} + \operatorname{triu}(\mathbf{K}\mathbf{K}^\top, +1)\right)^{-1},
+$$ {#eq-ch06-wy-T}
+
+with $\operatorname{triu}(\cdot, +1)$ denoting the strictly upper-triangular part. Equivalently, its transpose satisfies $\mathbf{T}^\top = \left(\mathbf{I} + \operatorname{tril}(\operatorname{diag}(\boldsymbol{\beta})\mathbf{K}\mathbf{K}^\top, -1)\right)^{-1}\operatorname{diag}(\boldsymbol{\beta})$.
+:::
+
+::: {.proof}
+We proceed by induction on $m = 1, \dots, B_c$. For $m = 1$, $\mathbf{T}_1 = [\beta_1]$ and $\mathbf{I} - \mathbf{k}_1 \beta_1 \mathbf{k}_1^\top = \mathbf{I} - \beta_1 \mathbf{k}_1 \mathbf{k}_1^\top$. Assuming $\mathbf{P}_{1 \to m} = \mathbf{I} - \mathbf{K}_{1:m}^\top \mathbf{T}_m \mathbf{K}_{1:m}$ with $\mathbf{T}_m^{-1} = \operatorname{diag}(\boldsymbol{\beta}_{1:m})^{-1} + \operatorname{triu}(\mathbf{K}_{1:m}\mathbf{K}_{1:m}^\top, +1)$, right-multiplying by $(\mathbf{I} - \beta_{m+1}\mathbf{k}_{m+1}\mathbf{k}_{m+1}^\top)$ yields
+
+$$
+\begin{aligned}
+\mathbf{P}_{1 \to m+1} &= (\mathbf{I} - \mathbf{K}_{1:m}^\top \mathbf{T}_m \mathbf{K}_{1:m})(\mathbf{I} - \beta_{m+1}\mathbf{k}_{m+1}\mathbf{k}_{m+1}^\top) \\
+&= \mathbf{I} - \mathbf{K}_{1:m}^\top \mathbf{T}_m \mathbf{K}_{1:m} - \beta_{m+1}\mathbf{k}_{m+1}\mathbf{k}_{m+1}^\top \\
+&\quad {} + \beta_{m+1}\mathbf{K}_{1:m}^\top \mathbf{T}_m (\mathbf{K}_{1:m}\mathbf{k}_{m+1})\mathbf{k}_{m+1}^\top \\
+&= \mathbf{I} - \begin{bmatrix} \mathbf{K}_{1:m}^\top & \mathbf{k}_{m+1} \end{bmatrix}
+\begin{bmatrix} \mathbf{T}_m & -\beta_{m+1}\mathbf{T}_m \mathbf{K}_{1:m}\mathbf{k}_{m+1} \\ \mathbf{0}^\top & \beta_{m+1} \end{bmatrix}
+\begin{bmatrix} \mathbf{K}_{1:m} \\ \mathbf{k}_{m+1}^\top \end{bmatrix}.
+\end{aligned}
+$$
+
+Denoting the middle block matrix by $\mathbf{T}_{m+1}$, direct block multiplication verifies
+
+$$
+\begin{bmatrix} \mathbf{T}_m^{-1} & \mathbf{K}_{1:m}\mathbf{k}_{m+1} \\ \mathbf{0}^\top & \beta_{m+1}^{-1} \end{bmatrix}
+\begin{bmatrix} \mathbf{T}_m & -\beta_{m+1}\mathbf{T}_m \mathbf{K}_{1:m}\mathbf{k}_{m+1} \\ \mathbf{0}^\top & \beta_{m+1} \end{bmatrix}
+= \begin{bmatrix} \mathbf{I}_m & \mathbf{0} \\ \mathbf{0}^\top & 1 \end{bmatrix} = \mathbf{I}_{m+1}.
+$$
+
+Since $\mathbf{K}_{1:m}\mathbf{k}_{m+1}$ is the strictly upper-triangular portion of the $(m+1)$-st column of $\mathbf{K}_{1:m+1}\mathbf{K}_{1:m+1}^\top$, we obtain $\mathbf{T}_{m+1}^{-1} = \operatorname{diag}(\boldsymbol{\beta}_{1:m+1})^{-1} + \operatorname{triu}(\mathbf{K}_{1:m+1}\mathbf{K}_{1:m+1}^\top, +1)$. Taking transposes of $\mathbf{T}^{-1} = (\mathbf{I} + \operatorname{triu}(\mathbf{K}\mathbf{K}^\top, +1)\operatorname{diag}(\boldsymbol{\beta}))\operatorname{diag}(\boldsymbol{\beta})^{-1}$ gives $(\mathbf{T}^\top)^{-1} = \operatorname{diag}(\boldsymbol{\beta})^{-1}(\mathbf{I} + \operatorname{tril}(\operatorname{diag}(\boldsymbol{\beta})\mathbf{K}\mathbf{K}^\top, -1))$, and inverting completes the proof.
+:::
+
+@prp-ch06-wy-preview is the algebraic engine behind hardware-efficient DeltaNet and Gated DeltaNet training [@yang2024deltanet; @yang2025gateddeltanet]: @sec-ch09-wy-transform extends @eq-ch06-wy-product with scalar decay masks $\mathbf{L}_{[m]}$ and converts the triangular solves into Tensor-Core-saturated chunkwise matrix multiplications.
+
+## Finite State Tracking {#sec-ch06-state-tracking}
+
+Associative recall (@sec-ch04-capacity) tests whether a sequence operator can store and retrieve static key-value bindings. A fundamentally harder primitive in @sec-ch01-tradeoff is **finite-state tracking**: maintaining an evolving discrete latent state whose transitions depend multiplicatively on the entire ordered history of inputs. Typical manifestations include tracking regime indicators across alternating switches, executing nested code or arithmetic state machines, and composing permutations. Formal circuit-complexity theory reveals a sharp separation between positive-eigenvalue diagonal recurrences and Householder delta recurrences on exactly this axis [@merrill2024illusion; @grazzi2025negative].
+
+::: {#def-ch06-fsm-tracking}
+### Finite State Tracking and Group Word Problems
+
+Let $\mathcal{A} = (\mathcal{Q}, \Sigma, \delta, q_0)$ be a deterministic finite-state automaton with finite state set $\mathcal{Q}$, input alphabet $\Sigma$, transition function $\delta : \mathcal{Q} \times \Sigma \to \mathcal{Q}$, and initial state $q_0 \in \mathcal{Q}$. The **state-tracking problem** for $\mathcal{A}$ maps any input string $x_1 x_2 \cdots x_T \in \Sigma^T$ to the trajectory $q_1 q_2 \cdots q_T \in \mathcal{Q}^T$ defined recursively by $q_t = \delta(q_{t-1}, x_t)$. When $\mathcal{Q} = \Sigma = G$ is a finite group and $\delta(q, g) = q g$, this reduces to the **group word problem** for $G$: computing the prefix products $g_1 g_2 \cdots g_t$ for $t = 1, \dots, T$.
+:::
+
+Two benchmark groups anchor the hierarchy: the cyclic group $\mathbb{Z}_2 = (\{0, 1\}, + \bmod 2)$, whose word problem is **parity** ($\sum_{s=1}^t x_s \bmod 2$), and the symmetric group $S_5$ of all $5! = 120$ permutations on five elements. In circuit complexity, $\mathsf{TC}^0$ denotes the class of languages decided by constant-depth, polynomial-size Boolean circuits with unbounded fan-in threshold (majority) gates, while $\mathsf{NC}^1$ denotes languages decided by $O(\log T)$-depth, polynomial-size bounded fan-in Boolean circuits, with $\mathsf{AC}^0 \subsetneq \mathsf{TC}^0 \subseteq \mathsf{NC}^1$. By Barrington's theorem, the word problem for any non-solvable finite group—in particular $S_5$ (whose commutator subgroup $A_5$ is non-abelian simple)—is $\mathsf{NC}^1$-complete under $\mathsf{AC}^0$ reductions. Consequently, under the standard complexity assumption $\mathsf{TC}^0 \subsetneq \mathsf{NC}^1$, no model family confined to $\mathsf{TC}^0$ can solve the $S_5$ word problem across arbitrary lengths $T$.
+
+### Circuit Complexity of Positive Recurrences {#sec-ch06-tc0}
+
+Both constant-depth causal Transformers and constant-depth diagonal state-space models are provably confined to $\mathsf{TC}^0$ when operating in $O(\log T)$-bit precision [@merrill2024illusion]. In a constant-depth Transformer, each causal attention layer evaluates $O(T^2)$ inner products, exponentiations, and normalized weighted sums over $O(\log T)$-bit scalars; because iterated addition and multiplication of $T$ numbers of $O(\log T)$ bits lie in uniform $\mathsf{TC}^0$, composing $L = O(1)$ layers stays inside $\mathsf{TC}^0$. The same ceiling traps every diagonal linear recurrence in @tbl-ch06-taxonomy—including RetNet, GLA, Mamba-1, and Mamba-2—precisely because diagonal transitions commute.
+
+::: {#thm-ch06-tc0-diagonal}
+### Circuit Complexity Ceiling of Diagonal Recurrences
+
+Consider any fixed-depth ($L = O(1)$), fixed-width ($d, d_k, d_v = O(1)$) sequence model whose temporal mixing layers are diagonal linear recurrences $\mathbf{S}_t = \mathbf{G}_t \odot \mathbf{S}_{t-1} + \mathbf{B}_t$ (with $\mathbf{G}_t, \mathbf{B}_t \in \mathbb{R}^{d_v \times d_k}$ computed pointwise from the previous layer) evaluated in $O(\log T)$-bit floating-point or fixed-point arithmetic. Then every language decided by this model lies in uniform $\mathsf{TC}^0$. Under $\mathsf{TC}^0 \subsetneq \mathsf{NC}^1$, no such model can solve the $S_5$ word problem for all sequence lengths $T$.
+:::
+
+::: {.proof}
+Because $\mathbf{G}_t$ acts elementwise, each scalar entry $s_t = (\mathbf{S}_t)_{ij}$ evolves independently as $s_t = g_t s_{t-1} + b_t$ from $s_0 = 0$. Unrolling this scalar recurrence gives the closed-form sum of prefix products
+
+$$
+s_t = \sum_{j=1}^t \left(\prod_{r=j+1}^t g_r\right) b_j.
+$$ {#eq-ch06-scalar-unroll}
+
+Each product $\prod_{r=j+1}^t g_r$ is an iterated product of at most $T$ numbers of $O(\log T)$ bits, which is computable in uniform $\mathsf{TC}^0$ (via Hesse-Allender-Barrington iterated integer multiplication applied to mantissas together with iterated addition of exponents and parity of signs). For each $t \in \{1, \dots, T\}$, evaluating all $t$ summands in parallel and computing their iterated sum in @eq-ch06-scalar-unroll also lies in uniform $\mathsf{TC}^0$, as do the $O(1)$-width pointwise MLP and gating transformations between layers. Because uniform $\mathsf{TC}^0$ is closed under constant-depth composition, a stack of $L = O(1)$ diagonal recurrent layers remains in uniform $\mathsf{TC}^0$. By Barrington's theorem, the $S_5$ word problem is $\mathsf{NC}^1$-complete; hence no uniform $\mathsf{TC}^0$ circuit family can decide it unless $\mathsf{TC}^0 = \mathsf{NC}^1$.
+:::
+
+@thm-ch06-tc0-diagonal governs *all* diagonal recurrences, regardless of eigenvalue sign, because commutativity allows every prefix product to collapse into independent scalar products. Even before reaching non-solvable groups like $S_5$, however, restricting transition eigenvalues to the nonnegative interval $[0, 1]$—as enforced by the exponential decay parameterizations of RetNet, GLA, Mamba-1, Mamba-2, and standard $\beta_t \in (0, 1)$ DeltaNet—creates a sharper dynamical obstruction on simple periodic tasks such as **parity** ($\mathbb{Z}_2$) [@grazzi2025negative].
+
+::: {#prp-ch06-positive-parity}
+### Absence of Periodic Orbits in Nonnegative Diagonal Recurrences
+
+Consider a single-layer linear recurrence $\mathbf{s}_t = \operatorname{diag}(\boldsymbol{\alpha}(x_t))\mathbf{s}_{t-1} + \mathbf{b}(x_t)$ with $\mathbf{s}_t \in \mathbb{R}^{d_k}$ and nonnegative contractive transitions $\boldsymbol{\alpha}(x) \in [0, 1]^{d_k}$ for all $x \in \Sigma$. Along any constant input stream $x_1 = x_2 = \dots = x_T = 1$, every bounded state trajectory converges monotonically to a fixed point: no periodic orbit of period $p \ge 2$ can exist. Consequently, no fixed-parameter readout with bounded margin $\delta > 0$ can separate even from odd lengths $T$ of the input $1^T$ for arbitrarily large $T$.
+:::
+
+::: {.proof}
+Fix $x_t = 1$ for all $t$, and abbreviate $\alpha_j = \alpha_j(1) \in [0, 1]$ and $b_j = b_j(1)$ for each coordinate $j \in \{1, \dots, d_k\}$. Suppose $\mathbf{s}_{t+p} = \mathbf{s}_t$ for some $p \ge 2$. In each coordinate $j$:
+
+1. If $\alpha_j = 1$, then $s_{t+p, j} = s_{t, j} + p b_j$, so $s_{t+p, j} = s_{t, j}$ forces $b_j = 0$, which yields $s_{t+1, j} = s_{t, j}$ (a period-$1$ fixed point). Moreover, if $b_j \neq 0$, then $|s_{t, j}| = |s_{0, j} + t b_j| \to \infty$ monotonically, so the trajectory is unbounded.
+2. If $\alpha_j \in [0, 1)$, then the coordinate has unique fixed point $s_{\infty, j} = b_j / (1 - \alpha_j)$ and satisfies
+   $$
+   s_{t, j} - s_{\infty, j} = \alpha_j^t (s_{0, j} - s_{\infty, j}),
+   $$
+   which converges monotonically to $0$ as $t \to \infty$ since $\alpha_j^t \ge 0$ and $\alpha_j^t \to 0$. In particular, $s_{t+p, j} - s_{t, j} = (\alpha_j^p - 1)(s_{t, j} - s_{\infty, j}) = 0$ forces $s_{t, j} = s_{\infty, j}$, again a period-$1$ fixed point.
+
+Hence every bounded trajectory satisfies $\lim_{t \to \infty} \|\mathbf{s}_{t+1} - \mathbf{s}_t\|_2 = 0$. For any Lipschitz readout $f : \mathbb{R}^{d_k} \to \mathbb{R}$ with constant $L_f$ attempting to separate even and odd $T$ by margin $|f(\mathbf{s}_{2m}) - f(\mathbf{s}_{2m+1})| \ge 2\delta > 0$, choosing $m$ large enough that $\|\mathbf{s}_{2m+1} - \mathbf{s}_{2m}\|_2 < 2\delta / L_f$ produces a contradiction.
+:::
+
+The same obstruction affects DeltaNet itself whenever $\beta_t$ is restricted to $[0, 1]$. Even though $\mathbf{A}_t = \alpha_t(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top)$ is non-diagonal, constraining $\beta_t \in [0, 1]$ and $\alpha_t \in [0, 1]$ destroys the entire non-trivial orthogonal group.
+
+::: {#prp-ch06-det-obstruction}
+### Determinant and Energy Obstruction for Nonnegative Delta Steps
+
+Let $\mathbf{A}_t = \alpha_t(\mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top)$ with $\|\mathbf{k}_t\|_2 = 1$, $\alpha_t \in [0, 1]$, and $\beta_t \in [0, 1]$. Then $\mathbf{A}_t$ is symmetric positive semidefinite with $\det(\mathbf{A}_t) = \alpha_t^{d_k}(1 - \beta_t) \ge 0$. Furthermore, $\mathbf{A}_t \in \mathrm{O}(d_k)$ if and only if $\alpha_t = 1$ and $\beta_t = 0$ (i.e., $\mathbf{A}_t = \mathbf{I}$). Every non-identity transition strictly contracts energy along $\mathbf{k}_t$ ($\|\mathbf{A}_t \mathbf{k}_t\|_2 < 1$) and becomes singular at $\beta_t = 1$.
+:::
+
+::: {.proof}
+By @thm-ch06-eigenvalues, the eigenvalues of $\mathbf{A}_t$ are $\lambda_\perp = \alpha_t \in [0, 1]$ and $\lambda_\parallel = \alpha_t(1 - \beta_t) \in [0, 1]$, so $\mathbf{A}_t \succeq \mathbf{0}$ and $\det(\mathbf{A}_t) = \alpha_t^{d_k}(1 - \beta_t) \ge 0$. A real symmetric matrix is orthogonal if and only if all of its eigenvalues belong to $\{-1, +1\}$. Because $\lambda_\perp, \lambda_\parallel \in [0, 1]$, orthogonality requires $\lambda_\perp = 1$ and $\lambda_\parallel = 1$, which holds if and only if $\alpha_t = 1$ and $1 - \beta_t = 1$, i.e., $\beta_t = 0$ and $\mathbf{A}_t = \mathbf{I}$. Whenever $\beta_t \in (0, 1]$ or $\alpha_t < 1$, we have $\|\mathbf{A}_t \mathbf{k}_t\|_2 = \alpha_t(1 - \beta_t) < 1$, and at $\beta_t = 1$ the eigenvalue $\lambda_\parallel$ vanishes, rendering $\mathbf{A}_t$ singular.
+:::
+
+@prp-ch06-det-obstruction pinpoints the exact defect of standard $\beta_t \in (0, 1)$ DeltaNet on state tracking: any non-trivial state transition is strictly dissipative and preserves positive orientation, making lossless permutation tracking or period-$2$ parity oscillations impossible without exponentially decaying state norm.
+
+### Orthogonal Generation via Reflections {#sec-ch06-cartan}
+
+Extending the step-size range of DeltaNet and Gated DeltaNet from $(0, 1)$ to $(0, 2)$—for example via $\beta_t = 2\sigma(\mathbf{w}_\beta^\top \mathbf{u}_t + b_\beta)$ [@grazzi2025negative]—admits the isometric Householder boundary $\beta_t = 2$ ($\lambda_\parallel = -1$, $\det(\mathbf{A}_t) = -1$) without violating the norm-stability criterion of @thm-ch06-stability. A classical theorem of orthogonal geometry proves that this single rank-one family generates *every* orthogonal linear transformation in $\mathbb{R}^{d_k}$.
+
+::: {#thm-ch06-cartan-dieudonne}
+### Cartan-Dieudonné Decomposition
+
+Every orthogonal matrix $\mathbf{Q} \in \mathrm{O}(d_k)$ can be written as a product of at most $d_k$ Householder reflections:
+
+$$
+\mathbf{Q} = \mathbf{H}_1 \mathbf{H}_2 \cdots \mathbf{H}_r, \qquad r \le d_k,
+$$ {#eq-ch06-cartan-factor}
+
+where each factor has the exact DeltaNet transition form $\mathbf{H}_j = \mathbf{I} - 2\mathbf{u}_j \mathbf{u}_j^\top$ with unit normal $\|\mathbf{u}_j\|_2 = 1$.
+:::
+
+::: {.proof}
+We proceed by induction on the dimension $d_k \ge 1$. For $d_k = 1$, $\mathrm{O}(1) = \{+1, -1\}$: $+1$ is the empty product ($r = 0 \le 1$) and $-1 = 1 - 2(1)(1)$ is a single reflection ($r = 1$).
+
+Now assume the claim holds in dimension $d_k - 1 \ge 1$, and let $\mathbf{Q} \in \mathrm{O}(d_k)$. Choose any unit vector $\mathbf{e}_1 \in \mathbb{R}^{d_k}$ and examine $\mathbf{Q}\mathbf{e}_1$:
+
+- **Case 1 ($\mathbf{Q}\mathbf{e}_1 = \mathbf{e}_1$)**: Because $\mathbf{Q}$ preserves inner products, for every $\mathbf{y} \in \mathbf{e}_1^\perp$ we have $\mathbf{e}_1^\top (\mathbf{Q}\mathbf{y}) = (\mathbf{Q}\mathbf{e}_1)^\top (\mathbf{Q}\mathbf{y}) = \mathbf{e}_1^\top \mathbf{y} = 0$, so $\mathbf{Q}$ maps $\mathbf{e}_1^\perp$ orthogonally onto itself. Identifying $\mathbf{e}_1^\perp \cong \mathbb{R}^{d_k - 1}$, the induction hypothesis yields at most $d_k - 1$ reflections $\mathbf{H}_1, \dots, \mathbf{H}_r$ whose unit normals lie in $\mathbf{e}_1^\perp$ (so each $\mathbf{H}_j$ fixes $\mathbf{e}_1$) such that $\mathbf{Q} = \mathbf{H}_1 \cdots \mathbf{H}_r$ with $r \le d_k - 1 < d_k$.
+
+- **Case 2 ($\mathbf{Q}\mathbf{e}_1 \neq \mathbf{e}_1$)**: Set $\mathbf{w} = \mathbf{e}_1 - \mathbf{Q}\mathbf{e}_1 \neq \mathbf{0}$ and $\mathbf{u}_1 = \mathbf{w} / \|\mathbf{w}\|_2$. Because $\|\mathbf{Q}\mathbf{e}_1\|_2 = \|\mathbf{e}_1\|_2 = 1$, expanding $\|\mathbf{w}\|_2^2$ gives
+  $$
+  \|\mathbf{w}\|_2^2 = \|\mathbf{e}_1\|_2^2 - 2\mathbf{e}_1^\top \mathbf{Q}\mathbf{e}_1 + \|\mathbf{Q}\mathbf{e}_1\|_2^2 = 2(1 - \mathbf{e}_1^\top \mathbf{Q}\mathbf{e}_1),
+  $$
+  while
+  $$
+  \mathbf{w}^\top (\mathbf{Q}\mathbf{e}_1) = (\mathbf{e}_1 - \mathbf{Q}\mathbf{e}_1)^\top \mathbf{Q}\mathbf{e}_1 = \mathbf{e}_1^\top \mathbf{Q}\mathbf{e}_1 - 1 = -\frac{1}{2}\|\mathbf{w}\|_2^2.
+  $$
+  Applying the Householder reflection $\mathbf{H}_1 = \mathbf{I} - 2\mathbf{u}_1 \mathbf{u}_1^\top$ to $\mathbf{Q}\mathbf{e}_1$ therefore yields
+  $$
+  \mathbf{H}_1 \mathbf{Q}\mathbf{e}_1 = \mathbf{Q}\mathbf{e}_1 - 2\frac{\mathbf{w}^\top (\mathbf{Q}\mathbf{e}_1)}{\|\mathbf{w}\|_2^2}\mathbf{w} = \mathbf{Q}\mathbf{e}_1 + \mathbf{w} = \mathbf{e}_1.
+  $$
+  The orthogonal matrix $\widetilde{\mathbf{Q}} = \mathbf{H}_1 \mathbf{Q} \in \mathrm{O}(d_k)$ now fixes $\mathbf{e}_1$. By Case 1, $\widetilde{\mathbf{Q}} = \mathbf{H}_2 \cdots \mathbf{H}_r$ for $r - 1 \le d_k - 1$ reflections. Multiplying on the left by $\mathbf{H}_1^{-1} = \mathbf{H}_1$ gives $\mathbf{Q} = \mathbf{H}_1 \mathbf{H}_2 \cdots \mathbf{H}_r$ with $r \le d_k$.
+:::
+
+### Parity and Group Word Problems {#sec-ch06-groups}
+
+Combining @thm-ch06-cartan-dieudonne with faithful permutation representations of finite groups demonstrates exactly how negative-eigenvalue delta recurrences solve both parity and the $\mathsf{NC}^1$-complete $S_5$ word problem with constant state width and constant precision [@grazzi2025negative].
+
+::: {#cor-ch06-group-tracking}
+### Exact Parity and Permutation State Tracking
+
+Let the gated delta recurrence @eq-ch06-gated-deltanet admit $\alpha_t \in (0, 1]$ and $\beta_t \in [0, 2]$ (approaching the closed endpoints $\{1\}$ and $\{0, 2\}$).
+
+1. **Exact parity ($\mathbb{Z}_2$) in $d_k = 1$**: With $d_k = d_v = 1$, initial state $s_0 = 1$, $\alpha_t = 1$, $k_t = 1$, $v_t = 0$, and step gate $\beta_t = 2 x_t \in \{0, 2\}$ for $x_t \in \{0, 1\}$, the recurrence computes
+   $$
+   s_t = s_{t-1}(1 - 2 x_t) = (-1)^{\sum_{r=1}^t x_r} \in \{-1, +1\}
+   $$ {#eq-ch06-exact-parity}
+   for arbitrary sequence length $T$ with constant $O(1)$ precision and exact unit norm $|s_t| = 1$.
+2. **Transpositions as single-step Householder transitions**: For any $n \ge 2$, every transposition $\tau_{ij} = (i \; j) \in S_n$ is represented faithfully by the $n \times n$ permutation matrix
+   $$
+   \mathbf{P}_{(i\; j)} = \mathbf{I}_n - 2\mathbf{u}_{ij}\mathbf{u}_{ij}^\top, \qquad \mathbf{u}_{ij} = \frac{\mathbf{e}_i - \mathbf{e}_j}{\sqrt{2}},
+   $$ {#eq-ch06-transposition-householder}
+   which is a single-step DeltaNet transition with $d_k = n$, $\alpha_t = 1$, $\beta_t = 2$, $\mathbf{k}_t = \mathbf{u}_{ij}$, and $\mathbf{v}_t = \mathbf{0}$.
+3. **Full $S_5$ word problem**: Initializing $\mathbf{S}_0 = \mathbf{I}_5 \in \mathbb{R}^{5 \times 5}$ (or via a fixed initialization token at $t = 0$), a single DeltaNet layer tracks any sequence of transpositions $g_1, \dots, g_T \in S_5$ exactly as $\mathbf{S}_t = \mathbf{P}_{g_1}\mathbf{P}_{g_2}\cdots \mathbf{P}_{g_t}$ with entries strictly in $\{0, 1\}$. More generally, because every permutation $\pi \in S_5$ acts orthogonally on the $4$-dimensional zero-sum subspace $\mathbf{1}^\perp \subset \mathbb{R}^5$ and decomposes into at most $4$ transpositions by @thm-ch06-cartan-dieudonne, any sequence of arbitrary permutations $g_1, \dots, g_T \in S_5$ is tracked exactly by encoding each $g_t$ as a fixed $4$-reflection product (four rank-$1$ Householder sub-steps per token, or a product-of-four-reflections transition $\mathbf{A}_t = \prod_{r=1}^4 (\mathbf{I} - \beta_{t,r}\mathbf{k}_{t,r}\mathbf{k}_{t,r}^\top)$).
+:::
+
+::: {.proof}
+Part (1) follows immediately by induction on $t$ from $s_0 = 1$ and $1 - 2x_t = (-1)^{x_t}$. For part (2), observe that $\|\mathbf{u}_{ij}\|_2^2 = \frac{1}{2}(\|\mathbf{e}_i\|_2^2 + \|\mathbf{e}_j\|_2^2) = 1$, and evaluate $\mathbf{P}_{(i\; j)}$ on every standard basis vector $\mathbf{e}_m$:
+
+$$
+\begin{aligned}
+\mathbf{P}_{(i\; j)}\mathbf{e}_i &= \mathbf{e}_i - 2\left(\frac{1}{\sqrt{2}}\right)\frac{\mathbf{e}_i - \mathbf{e}_j}{\sqrt{2}} = \mathbf{e}_j, \\
+\mathbf{P}_{(i\; j)}\mathbf{e}_j &= \mathbf{e}_j - 2\left(-\frac{1}{\sqrt{2}}\right)\frac{\mathbf{e}_i - \mathbf{e}_j}{\sqrt{2}} = \mathbf{e}_i,
+\end{aligned}
+$$
+
+while $\mathbf{u}_{ij}^\top \mathbf{e}_m = 0 \implies \mathbf{P}_{(i\; j)}\mathbf{e}_m = \mathbf{e}_m$ for all $m \notin \{i, j\}$. Thus $\mathbf{P}_{(i\; j)}$ swaps coordinates $i$ and $j$ and fixes all remaining coordinates. For part (3), with $\mathbf{S}_0 = \mathbf{I}_5$ and $\mathbf{v}_t = \mathbf{0}$, @eq-ch06-delta-update gives $\mathbf{S}_t = \mathbf{S}_{t-1}\mathbf{P}_{g_t} = \mathbf{P}_{g_1}\cdots \mathbf{P}_{g_t}$, which stays in the finite set of $5 \times 5$ permutation matrices with exact binary entries $\{0, 1\}$ and zero numerical accumulation error for all $T$. Finally, any permutation $\pi \in S_5$ fixes $\mathbf{1} = (1, 1, 1, 1, 1)^\top$ and restricts to an orthogonal operator on the $4$-dimensional hyperplane $\mathbf{1}^\perp$; decomposing $\pi$ into disjoint cycles of lengths $c_1, \dots, c_m$ ($\sum c_r = 5$) expresses $\pi$ as a product of $\sum_{r=1}^m (c_r - 1) = 5 - m \le 4$ transpositions (matching the bound of @thm-ch06-cartan-dieudonne on $\mathbf{1}^\perp$). Executing those at most $4$ Householder transitions in order (padding unused sub-steps with $\beta = 0$, i.e., $\mathbf{I}_5$) multiplies $\mathbf{S}_{t-1}$ on the right by $\mathbf{P}_\pi$ exactly.
+:::
+
+@exm-ch06-s5-step makes the rank requirement in part (3) concrete: a single rank-one transition $\mathbf{A}_t = \mathbf{I} - \beta_t \mathbf{k}_t \mathbf{k}_t^\top$ satisfies $\operatorname{rank}(\mathbf{I} - \mathbf{A}_t) \le 1$, whereas an arbitrary permutation in $S_5$ can move all five elements simultaneously.
+
+::: {#exm-ch06-s5-step}
+### Tracking a Five Cycle with Reflections
+
+Consider the $5$-cycle $\pi = (1\; 2\; 3\; 4\; 5) \in S_5$, whose permutation matrix $\mathbf{P}_\pi$ satisfies $\operatorname{rank}(\mathbf{I}_5 - \mathbf{P}_\pi) = 4$. No single rank-$1$ DeltaNet transition $\mathbf{A}_t = \mathbf{I}_5 - \beta_t \mathbf{k}_t \mathbf{k}_t^\top$ can equal $\mathbf{P}_\pi$ in one step because $\operatorname{rank}(\mathbf{I}_5 - \mathbf{A}_t) \le 1 < 4$. However, factoring $\pi = (1\; 2)(2\; 3)(3\; 4)(4\; 5)$ expresses $\mathbf{P}_\pi$ as the exact ordered product of four unit-key Householder transitions:
+
+$$
+\begin{aligned}
+\mathbf{P}_\pi &= (\mathbf{I}_5 - 2\mathbf{u}_{12}\mathbf{u}_{12}^\top)(\mathbf{I}_5 - 2\mathbf{u}_{23}\mathbf{u}_{23}^\top) \\
+&\quad \cdot (\mathbf{I}_5 - 2\mathbf{u}_{34}\mathbf{u}_{34}^\top)(\mathbf{I}_5 - 2\mathbf{u}_{45}\mathbf{u}_{45}^\top),
+\end{aligned}
+$$
+
+with $\mathbf{u}_{ij} = (\mathbf{e}_i - \mathbf{e}_j)/\sqrt{2}$. Note that the order is essential: reversing the product yields the inverse cycle $\pi^{-1} = (5\; 4\; 3\; 2\; 1) \neq \pi$, confirming directly why non-commutativity of rank-$1$ Householder transitions is necessary to track non-abelian groups.
+:::
+
+Notice the exact structural distinction revealed by @thm-ch06-tc0-diagonal, @prp-ch06-positive-parity, and @cor-ch06-group-tracking:
+
+- **Nonnegative diagonal recurrences** (RetNet, GLA, Mamba-1, Mamba-2): confined to $\mathsf{TC}^0$ *and* unable to maintain period-$2$ parity oscillations with constant state width.
+- **Signed diagonal recurrences** (extending diagonal gates to $\alpha_{t,j} \in [-1, 1]$ [@grazzi2025negative]): solve parity ($\mathbb{Z}_2$) and any finite abelian group word problem via $\pm 1$ (or complex unit-circle) diagonal phases, yet remain strictly confined to $\mathsf{TC}^0$ by @thm-ch06-tc0-diagonal and therefore still fail $S_5$.
+- **Nonnegative DeltaNet** ($\beta_t \in [0, 1]$): non-commutative, yet trapped in strictly contractive positive-semidefinite transitions by @prp-ch06-det-obstruction, destroying orthogonal group generation.
+- **Signed-eigenvalue DeltaNet / Gated DeltaNet** ($\beta_t \in [0, 2]$) and **RWKV-7 DPLR**: combine *both* non-commutativity and negative eigenvalues, recovering exact Householder reflections that generate $\mathrm{O}(d_k)$ and escape $\mathsf{TC}^0$ on finite-state tracking.
+
+### Optimization and Continuous Regimes {#sec-ch06-optimization}
+
+Expressive completeness on deterministic discrete automata does not imply that setting $\beta_t \in (1, 2]$ is unconditionally beneficial on noisy continuous time streams. On low-signal-to-noise continuous observations (@sec-ch01-processes), operating above $\beta_t = 1$ triggers a sharp statistical penalty: sign-flipping residuals **amplify** observation noise variance.
+
+::: {#prp-ch06-noise-amplification}
+### Steady State Noise Variance Under Step Size Scaling
+
+Suppose a fixed unit key $\mathbf{k} \in \mathbb{R}^{d_k}$ ($\|\mathbf{k}\|_2 = 1$) receives noisy observations $\mathbf{v}_t = \mathbf{v}^\star + \boldsymbol{\varepsilon}_t \in \mathbb{R}^{d_v}$ where $\boldsymbol{\varepsilon}_t$ are independent zero-mean noise vectors with $\mathbb{E}[\|\boldsymbol{\varepsilon}_t\|_2^2] = d_v \sigma^2$. Under the delta rule @eq-ch06-delta-update with $\alpha_t = 1$ and constant step size $\beta_t = \beta \in (0, 2)$, the estimation error $\tilde{\mathbf{e}}_t = \mathbf{S}_t \mathbf{k} - \mathbf{v}^\star$ converges in mean square to
+
+$$
+\lim_{t \to \infty} \mathbb{E}\left[\|\mathbf{S}_t \mathbf{k} - \mathbf{v}^\star\|_2^2\right] = \frac{\beta}{2 - \beta} d_v \sigma^2.
+$$ {#eq-ch06-noise-mse}
+
+In particular, $\beta \in (0, 1)$ denoises the stream below the raw observation variance $d_v \sigma^2$, $\beta = 1$ matches raw observation variance, and $\beta \in (1, 2)$ strictly amplifies observation noise, diverging as $\frac{2}{2 - \beta} d_v \sigma^2 \to +\infty$ as $\beta \to 2^-$.
+:::
+
+::: {.proof}
+From @eq-ch06-key-readout with $\mathbf{v}_t = \mathbf{v}^\star + \boldsymbol{\varepsilon}_t$, subtracting $\mathbf{v}^\star$ from both sides gives the linear stochastic recursion
+
+$$
+\tilde{\mathbf{e}}_t = (1 - \beta)\tilde{\mathbf{e}}_{t-1} + \beta \boldsymbol{\varepsilon}_t.
+$$
+
+Because $\boldsymbol{\varepsilon}_t$ is zero-mean and independent of $\tilde{\mathbf{e}}_{t-1}$, taking the expectation of the squared Euclidean norm eliminates the cross term:
+
+$$
+\mathbb{E}\left[\|\tilde{\mathbf{e}}_t\|_2^2\right] = (1 - \beta)^2 \mathbb{E}\left[\|\tilde{\mathbf{e}}_{t-1}\|_2^2\right] + \beta^2 d_v \sigma^2.
+$$
+
+Since $\beta \in (0, 2)$ implies $(1 - \beta)^2 < 1$, this scalar contraction converges to its unique fixed point
+
+$$
+\operatorname{MSE}_\infty(\beta) = \frac{\beta^2}{1 - (1 - \beta)^2} d_v \sigma^2 = \frac{\beta^2}{2\beta - \beta^2} d_v \sigma^2 = \frac{\beta}{2 - \beta} d_v \sigma^2.
+$$
+
+Checking monotonicity, $\frac{\mathrm{d}}{\mathrm{d}\beta}\left(\frac{\beta}{2 - \beta}\right) = \frac{2}{(2 - \beta)^2} > 0$, with $\frac{\beta}{2 - \beta} < 1$ on $(0, 1)$, equal to $1$ at $\beta = 1$, and strictly exceeding $1$ on $(1, 2)$ with a simple pole at $\beta = 2$.
+:::
+
+@prp-ch06-noise-amplification exposes a fundamental operational tension across sequence domains:
+
+1. **Symbolic state tracking versus continuous filtering**: Lossless discrete state tracking (parity, permutations, deterministic switching regimes) demands $\alpha_t \approx 1$ and $\beta_t \to 2$ so transitions approach exact isometries in $\mathrm{O}(d_k)$. By contrast, filtering a continuous low-SNR stream with additive noise demands small step sizes $\beta_t \ll 1$ to suppress the $\frac{\beta}{2 - \beta}$ variance inflation factor, trading rapid adaptation for statistical smoothing. Parameterizing $\beta_t = 2\sigma(\mathbf{w}_\beta^\top \mathbf{u}_t + b_\beta)$ with a negative initialization bias $b_\beta < 0$ allows the network to default safely to the denoising regime $\beta_t \in (0, 1)$ while still letting individual heads cross $\beta_t > 1$ when the data exhibits genuinely deterministic oscillatory or sign-flipping transitions [@grazzi2025negative].
+2. **Numerical precision near the isometric boundary**: When $\alpha_t = 1$ and $\beta_t = 2$, the transition operator has unit singular values and therefore provides zero contractive damping against finite-precision rounding errors. In BF16 or FP16 recurrences over long streaming horizons ($T \gg 10^4$), rounding perturbations in $\mathbf{k}_t / \|\mathbf{k}_t\|_2$ accumulate linearly rather than decaying, requiring FP32 state accumulation and periodic normalization safeguards (@sec-ch09-streaming).
+3. **Persistent linear rank and first-order limits**: Even with global decay $\alpha_t$ and negative eigenvalues $\beta_t \in (0, 2)$, the Gated DeltaNet state remains a linear map of rank at most $\min(d_v, d_k)$ updated by a first-order steepest-descent step. Two complementary extensions directly address these two remaining defects: replacing first-order LMS with nonlinear inner memories, momentum, and exact second-order Recursive Least Squares in @sec-ch07, and interleaving fixed-state delta layers with periodic non-parametric attention layers in @sec-ch08.
+
+## Bibliographic Notes {.unnumbered}
+
+The error-correcting delta rule originates in adaptive signal processing as the Widrow-Hoff least mean squares (LMS) algorithm [@widrow1960adaptive; @haykin2002adaptive], whose minimal-disturbance geometric interpretation coincides with the Kaczmarz row-action projection method in numerical linear algebra. Within neural sequence modeling, fast-weight associative memories were formulated by @schmidhuber1992learning and connected directly to causal linear Transformers [@katharopoulos2020transformers] by @schlag2021linear, who introduced the Delta Fast Weight Programmer (DFW) to resolve additive key-value saturation. Because sequential rank-one state transitions resisted naive prefix-scan parallelization, @yang2024deltanet introduced **DeltaNet** together with a chunkwise hardware-efficient algorithm built on the classical **WY** and **UT** compact representations of Householder products [@bischof1987wy; @joffrain2006accumulating]; @sec-ch09 develops these chunkwise triangular kernels in full detail.
+
+The inability of pure rank-one delta transitions to flush stale memory rapidly under abrupt context switches motivated **Gated DeltaNet** [@yang2025gateddeltanet], which composes Mamba-2's scalar exponential decay [@dao2024mamba2] with DeltaNet's selective erasure and pairs the recurrent core with short causal convolutions and per-head gated $\operatorname{RMSNorm}$ readouts. **RWKV-7** ("Goose") [@peng2025rwkv7] extends this lineage from RWKV-5/6 [@peng2024eagle] to diagonal-plus-low-rank (DPLR) transitions with coordinatewise decay, vector-valued in-context learning rates, and decoupled removal and replacement keys. Readers comparing primary papers should keep notation differences in mind: @schlag2021linear writes $\mathbf{W}_t \in \mathbb{R}^{d_k \times d_v}$ with left-multiplied keys, @yang2024deltanet and @yang2025gateddeltanet adopt the $\mathbf{S}_t \in \mathbb{R}^{d_v \times d_k}$ convention standardized across this monograph, and @peng2025rwkv7 denotes decay, erasure rate, and removal key by $\mathbf{w}_t, \mathbf{a}_t, \boldsymbol{\kappa}_t$ respectively.
+
+Formal analyses of associative recall and copying ceilings appear in @arora2024zoology and @jelassi2024repeat. On finite-state tracking, @merrill2024illusion proved that constant-depth log-precision Transformers and diagonal state-space models lie inside uniform $\mathsf{TC}^0$ and therefore cannot track non-solvable group compositions such as $S_5$. @grazzi2025negative identified nonnegative eigenvalue constraints as the exact dynamical bottleneck blocking parity and periodic tracking in Mamba, GLA, and standard DeltaNet, and proved that expanding DeltaNet's step-size gate to $\beta_t \in (0, 2)$ recovers exact Householder reflections and group state tracking via Cartan-Dieudonné decomposition. Open questions remain regarding how to balance $\beta_t \in (1, 2]$ expressivity against @prp-ch06-noise-amplification's variance amplification on low-SNR continuous streams, and whether rank-$r$ generalized Householder updates ($r > 1$) can match multi-step $S_5$ composition without sacrificing the hardware throughput of rank-$1$ chunkwise kernels. The online-regression perspective introduced in @sec-ch06-derivation is generalized in @sec-ch07 to nonlinear test-time training [@sun2024ttt], momentum-augmented memory [@behrouz2025titans], and second-order recursive least squares [@wang2025testtimeregression; @vonoswald2026mesanet].
